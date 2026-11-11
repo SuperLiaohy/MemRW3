@@ -41,7 +41,12 @@ src/
 │   └── fonts.rs               # 系统中文字体加载
 ├── i18n.rs                    # 中英双语：Lang、全局当前语言、tr! 宏
 ├── dwarf/
-│   ├── extract.rs             # 静态变量 ELF/DWARF 解析
+│   ├── extract/               # 静态变量 ELF/DWARF 解析
+│   │   ├── mod.rs             # 入口、ELF 加载与源码行表
+│   │   ├── cus.rs             # 编译单元扫描
+│   │   ├── variables.rs       # 变量/字段节点构建
+│   │   ├── resolve.rs         # 类型解析（数组/结构体/指针）
+│   │   └── fields.rs          # 属性取值、成员偏移与基础类型映射
 │   └── types.rs               # 静态变量树和 Extend 类型
 ├── model/
 │   ├── debug.rs               # 可跨线程的调试命令和快照 DTO

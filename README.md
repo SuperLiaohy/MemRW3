@@ -235,7 +235,12 @@ src/
 ├── dwarf/
 │   ├── mod.rs           # DWARF 模块入口
 │   ├── types.rs         # TreeNode / DwarfState / ExtendConfig / ExtendType
-│   └── extract.rs       # ELF + DWARF 解析
+│   └── extract/
+│       ├── mod.rs       # ELF 加载与源码行表
+│       ├── cus.rs       # 编译单元扫描
+│       ├── variables.rs # 变量/字段节点构建
+│       ├── resolve.rs   # 类型解析
+│       └── fields.rs    # 属性取值、成员偏移、基础类型映射
 ├── model/
 │   ├── debug.rs         # 调试命令、目标状态、断点/栈/局部变量/汇编快照 DTO
 │   ├── mod.rs           # Model 模块入口
