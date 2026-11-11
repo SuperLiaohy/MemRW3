@@ -246,7 +246,15 @@ src/
 ├── probe/
 │   ├── mod.rs
 │   ├── session.rs       # ProbeSession (probe-rs 连接/采集/断点)
-│   └── worker.rs        # 唯一 Session owner；运行/暂停双调度策略和调试引擎
+│   └── worker/          # 唯一 Session owner；运行/暂停双调度策略和调试引擎
+│       ├── mod.rs       # 命令/事件类型与主循环
+│       ├── debug.rs     # 调试命令、步进
+│       ├── snapshot.rs  # 目标状态与 Halt 快照
+│       ├── breakpoints.rs # 断点安装/解析
+│       ├── source_step.rs # 源码步进与路径解析
+│       ├── code.rs      # ELF 代码段与反汇编
+│       ├── variables.rs # 变量展开/C++ 局部变量/栈内存
+│       └── tests.rs
 └── ui/
     ├── mod.rs           # UI 模块入口
     ├── control_bar.rs   # 控制栏

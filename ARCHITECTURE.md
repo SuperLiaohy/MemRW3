@@ -51,7 +51,14 @@ src/
 │   └── variable_pool.rs       # 变量池、读取类别和 LatestValue
 ├── probe/
 │   ├── session.rs             # 唯一 probe-rs Session 的硬件原语
-│   └── worker.rs              # 命令循环、双模式调度和 DebugEngine
+│   └── worker/                # 命令循环、双模式调度和 DebugEngine
+│       ├── mod.rs             # 命令/事件类型与 Worker 主循环
+│       ├── debug.rs           # 调试命令与单步执行
+│       ├── snapshot.rs        # 目标状态、Halt 快照与寄存器/局部变量刷新
+│       ├── breakpoints.rs     # 断点安装、解析与临时断点管理
+│       ├── source_step.rs     # 源码步进、路径解析与中断屏蔽
+│       ├── code.rs            # ELF 代码段加载与反汇编
+│       └── variables.rs       # 变量缓存展开、C++ 局部变量与栈内存
 └── ui/
     ├── plugin.rs              # MemRWPlugin、PluginAction、上下文
     ├── dock.rs
@@ -81,7 +88,7 @@ ui.label(tr!("已采集 {} 个变量", "Collected {} variables", count));
 - 只翻译界面文案。egui `Id`、`from_id_salt`、JSON 键、`match` 模式、
   `contains` 判断、SVD/DWARF 名字、单位和协议名保持原样。
 - 语言状态是进程级的，后台线程也可以直接使用 `tr!`；目前
-  `probe/worker.rs` 等后台诊断消息仍是中文，属于后续工作。
+  `probe/worker/` 等后台诊断消息仍是中文，属于后续工作。
 
 ## 插件边界
 
