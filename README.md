@@ -265,7 +265,11 @@ src/
     └── table_plugin/
         ├── panel.rs     # 左侧树形变量表 + 双面板布局
         ├── tree.rs      # 结构体/数组节点、勾选和持久化
-        ├── svd_panel.rs # 右侧 SVD 寄存器浏览器
+        ├── svd_panel/
+        │   ├── mod.rs      # 面板状态、SVD 加载任务与读取节流
+        │   ├── render.rs   # 外设/寄存器树与写入 UI
+        │   ├── register.rs # 读取调度、数值解析与访问校验
+        │   └── tests.rs
         └── svd/
             └── mod.rs   # CMSIS-SVD 解析与轻量寄存器树
 ```
