@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText, Ui};
 use serde::{Deserialize, Serialize};
 
+use super::svd::{SvdField, SvdPeripheral, SvdRegister, SvdTree, load_svd};
 use crate::model::{RegisterData, RegisterReadRequest, RegisterWriteRequest};
-use crate::svd::{SvdField, SvdPeripheral, SvdRegister, SvdTree, load_svd};
 use crate::tr;
 use crate::ui::plugin::{PluginAction, ToastLevel};
 use crate::ui::theme;
@@ -697,8 +697,8 @@ mod tests {
     use eframe::egui;
 
     use crate::model::RegisterData;
-    use crate::svd::{SvdPeripheral, SvdRegister, SvdTree};
     use crate::ui::plugin::PluginAction;
+    use crate::ui::table_plugin::svd::{SvdPeripheral, SvdRegister, SvdTree};
 
     use super::{
         SvdPanelState, parse_register_value, peripheral_matches, register_is_readable,

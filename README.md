@@ -223,7 +223,15 @@ cargo run --release
 ```
 src/
 ├── main.rs              # 入口
-├── app.rs               # 主 App + 采集/连接/插件池/配置编排
+├── app/                 # 主 App 编排
+│   ├── mod.rs           # MemRW3App 结构与构造
+│   ├── probe.rs         # 连接/复位、Worker 事件
+│   ├── acquisition.rs   # 采集控制、变量写入、槽位重建
+│   ├── actions.rs       # PluginAction 处理与 toast
+│   ├── flash.rs         # 固件烧录
+│   ├── shell.rs         # eframe::App 根视图
+│   ├── config.rs        # 配置保存/加载
+│   └── fonts.rs         # 系统中文字体加载
 ├── dwarf/
 │   ├── mod.rs           # DWARF 模块入口
 │   ├── types.rs         # TreeNode / DwarfState / ExtendConfig / ExtendType
@@ -239,8 +247,6 @@ src/
 │   ├── mod.rs
 │   ├── session.rs       # ProbeSession (probe-rs 连接/采集/断点)
 │   └── worker.rs        # 唯一 Session owner；运行/暂停双调度策略和调试引擎
-├── svd/
-│   └── mod.rs           # CMSIS-SVD 解析与轻量寄存器树
 └── ui/
     ├── mod.rs           # UI 模块入口
     ├── control_bar.rs   # 控制栏
@@ -259,7 +265,9 @@ src/
     └── table_plugin/
         ├── panel.rs     # 左侧树形变量表 + 双面板布局
         ├── tree.rs      # 结构体/数组节点、勾选和持久化
-        └── svd_panel.rs # 右侧 SVD 寄存器浏览器
+        ├── svd_panel.rs # 右侧 SVD 寄存器浏览器
+        └── svd/
+            └── mod.rs   # CMSIS-SVD 解析与轻量寄存器树
 ```
 
 ## 许可证

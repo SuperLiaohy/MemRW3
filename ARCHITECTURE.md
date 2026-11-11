@@ -52,12 +52,12 @@ src/
 ├── probe/
 │   ├── session.rs             # 唯一 probe-rs Session 的硬件原语
 │   └── worker.rs              # 命令循环、双模式调度和 DebugEngine
-├── svd/
 └── ui/
     ├── plugin.rs              # MemRWPlugin、PluginAction、上下文
     ├── dock.rs
     ├── chart_plugin/
     ├── table_plugin/
+    │   └── svd/               # CMSIS-SVD 解析与轻量寄存器树
     ├── debug_plugin/
     └── variable_tree_panel.rs # 共享 ELF 入口及静态变量树
 ```

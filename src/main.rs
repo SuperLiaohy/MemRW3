@@ -4,7 +4,6 @@ mod dwarf;
 mod i18n;
 mod model;
 mod probe;
-mod svd;
 mod ui;
 
 use anyhow::{Result, anyhow};
