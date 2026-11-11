@@ -269,8 +269,14 @@ src/
     ├── chart_plugin/
     │   ├── legend.rs    # ChartLegend
     │   ├── fft.rs        # FFT 频谱计算 (自包含)
-    │   ├── panel.rs     # 图表插件实现 (时域+频域)
-    │   └── line_dialog.rs # 曲线属性 Dialog
+    │   ├── line_dialog.rs # 曲线属性 Dialog
+    │   └── panel/
+    │       ├── mod.rs     # 插件状态、配置与 MemRWPlugin 实现
+    │       ├── render.rs  # 工具栏、图表面板与配色
+    │       ├── td_view.rs # 时域曲线与图例叠加
+    │       ├── fft_view.rs # 频谱视图与缩放按钮
+    │       ├── data.rs    # 采样入库、CSV 日志、缩放/游标计算
+    │       └── tests.rs
     └── table_plugin/
         ├── panel.rs     # 左侧树形变量表 + 双面板布局
         ├── tree.rs      # 结构体/数组节点、勾选和持久化
