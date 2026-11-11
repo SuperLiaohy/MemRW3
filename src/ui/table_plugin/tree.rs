@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
 use crate::model::{VariablePool, VariableReadClass};
+use crate::tr;
 use crate::ui::plugin::{FrameData, VariableCandidate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +41,11 @@ impl TableNode {
     ) -> Result<Self, String> {
         let mut root = Self::build(candidate, pool, next_id);
         if root.leaf_count() == 0 {
-            return Err(format!("{} 中没有可读取的标量字段", candidate.name));
+            return Err(tr!(
+                "{} 中没有可读取的标量字段",
+                "{} has no readable scalar fields.",
+                candidate.name
+            ));
         }
         root.label = root_label;
         Ok(root)
@@ -115,7 +120,13 @@ impl TableNode {
                         )
                     })
                     .map(|variable| variable.id)
-                    .ok_or_else(|| format!("表格变量 \"{}\" 匹配失败", saved_leaf.variable_name))?;
+                    .ok_or_else(|| {
+                        tr!(
+                            "表格变量 \"{}\" 匹配失败",
+                            "Table variable \"{}\" could not be matched.",
+                            saved_leaf.variable_name
+                        )
+                    })?;
                 pool.bind(variable_id, saved_leaf.enabled, VariableReadClass::Latest);
                 Some(TableLeaf {
                     variable_id,

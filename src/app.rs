@@ -1,8 +1,10 @@
 use crate::dwarf;
+use crate::i18n::{self, Lang};
 use crate::model::{AppSession, DebugSnapshot, RegisterData, RegisterReadResult, VariablePool};
 use crate::probe::{
     AcqSlot, ProbeCommand, ProbeEvent, ProbeSession, ProbeWorkerHandle, VarSlotMapping, WriteKind,
 };
+use crate::tr;
 use crate::ui;
 use crate::ui::chart_plugin::ChartPluginState;
 use crate::ui::debug_plugin::DebugPluginState;
@@ -145,10 +147,10 @@ impl MemRW3App {
 
     pub fn start_flash_firmware(&mut self, path: std::path::PathBuf) -> Result<(), String> {
         if !self.session.connected {
-            return Err("请先连接目标设备".to_owned());
+            return Err(tr!("请先连接目标设备", "Connect the target device first").to_owned());
         }
         if self.flashing {
-            return Err("已有烧录任务正在执行".to_owned());
+            return Err(tr!("已有烧录任务正在执行", "A flash task is already running").to_owned());
         }
 
         let file_name = path
@@ -332,7 +334,7 @@ impl MemRW3App {
                         Ok(()) => {
                             self.sync_program_to_worker();
                             self.toasts
-                                .success("ELF 与调试信息已加载")
+                                .success(tr!("ELF 与调试信息已加载", "ELF and debug info loaded"))
                                 .duration(Some(Duration::from_secs(3)));
                         }
                         Err(error) => {
@@ -375,13 +377,19 @@ impl MemRW3App {
                 PluginAction::WriteVariable { var_id, value } => {
                     if self.is_flashing() {
                         self.toasts
-                            .error("固件烧录期间不能写变量")
+                            .error(tr!(
+                                "固件烧录期间不能写变量",
+                                "Cannot write variables while flashing"
+                            ))
                             .duration(Some(Duration::from_secs(3)));
                         continue;
                     }
                     if !self.write_variable(var_id, value) {
                         self.toasts
-                            .error("无法提交写入请求")
+                            .error(tr!(
+                                "无法提交写入请求",
+                                "Failed to submit the write request"
+                            ))
                             .duration(Some(Duration::from_secs(3)));
                     }
                 }
@@ -400,13 +408,16 @@ impl MemRW3App {
                 PluginAction::WriteRegister { request } => {
                     if !self.session.connected {
                         self.toasts
-                            .error("请先连接目标设备")
+                            .error(tr!("请先连接目标设备", "Connect the target device first"))
                             .duration(Some(Duration::from_secs(3)));
                         continue;
                     }
                     if self.is_flashing() {
                         self.toasts
-                            .error("固件烧录期间不能写寄存器")
+                            .error(tr!(
+                                "固件烧录期间不能写寄存器",
+                                "Cannot write registers while flashing"
+                            ))
                             .duration(Some(Duration::from_secs(3)));
                         continue;
                     }
@@ -432,7 +443,10 @@ impl MemRW3App {
                 PluginAction::Debug(command) => {
                     if self.is_flashing() {
                         self.toasts
-                            .error("固件烧录期间不能执行调试命令")
+                            .error(tr!(
+                                "固件烧录期间不能执行调试命令",
+                                "Cannot run debug commands while flashing"
+                            ))
                             .duration(Some(Duration::from_secs(3)));
                         continue;
                     }
@@ -488,20 +502,25 @@ impl MemRW3App {
                     self.session.connected = connected;
                     self.toasts
                         .info(format!(
-                            "连接配置: chip:{chip_name},freq:{speed_khz},protocol:{protocol},id:{}",
+                            "{}: chip:{chip_name},freq:{speed_khz},protocol:{protocol},id:{}",
+                            tr!("连接配置", "Connection"),
                             selected_probe_id.as_deref().unwrap_or("auto")
                         ))
                         .duration(Some(Duration::from_secs(5)))
                         .closable(true);
                     if connected {
                         self.toasts
-                            .success("连接成功")
+                            .success(tr!("连接成功", "Connected"))
                             .duration(Some(Duration::from_secs(5)));
                         self.rebuild_slots();
                     } else {
                         self.session.set_running(false);
                         self.toasts
-                            .error(error.unwrap_or_else(|| "连接失败".to_owned()))
+                            .error(
+                                error.unwrap_or_else(|| {
+                                    tr!("连接失败", "Connection failed").to_owned()
+                                }),
+                            )
                             .duration(Some(Duration::from_secs(5)))
                             .closable(true);
                     }
@@ -511,13 +530,13 @@ impl MemRW3App {
                     self.session.connected = false;
                     self.session.timer_was_started = false;
                     self.toasts
-                        .info("已断开连接")
+                        .info(tr!("已断开连接", "Disconnected"))
                         .duration(Some(Duration::from_secs(5)));
                 }
                 ProbeEvent::ResetFinished(result) => match result {
                     Ok(()) => {
                         self.toasts
-                            .success("目标已复位")
+                            .success(tr!("目标已复位", "Target reset"))
                             .duration(Some(Duration::from_secs(2)));
                     }
                     Err(error) => {
@@ -538,7 +557,11 @@ impl MemRW3App {
                     match result {
                         Ok(()) => {
                             self.toasts
-                                .success(format!("固件 {file_name} 烧录并校验成功"))
+                                .success(tr!(
+                                    "固件 {} 烧录并校验成功",
+                                    "Firmware {} flashed and verified",
+                                    file_name
+                                ))
                                 .duration(Some(Duration::from_secs(5)));
                         }
                         Err(error) => {
@@ -562,12 +585,12 @@ impl MemRW3App {
                     match (kind, result) {
                         (WriteKind::Variable, Ok(())) => {
                             self.toasts
-                                .success("写入成功")
+                                .success(tr!("写入成功", "Write succeeded"))
                                 .duration(Some(Duration::from_secs(2)));
                         }
                         (WriteKind::Register, Ok(())) => {
                             self.toasts
-                                .success("寄存器写入成功")
+                                .success(tr!("寄存器写入成功", "Register write succeeded"))
                                 .duration(Some(Duration::from_secs(2)));
                         }
                         (_, Err(error)) => {
@@ -595,7 +618,11 @@ impl MemRW3App {
                     self.session.timer_was_started = false;
                     self.connection_pending = false;
                     self.toasts
-                        .error(format!("Probe 物理链路已断开：{error}"))
+                        .error(tr!(
+                            "Probe 物理链路已断开：{}",
+                            "Probe link lost: {}",
+                            error
+                        ))
                         .duration(Some(Duration::from_secs(8)))
                         .closable(true);
                 }
@@ -796,12 +823,15 @@ fn firmware_flash_modal(ctx: &egui::Context, file_name: &str) {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(18.0));
             ui.vertical(|ui| {
-                ui.strong("正在烧录并校验固件");
+                ui.strong(tr!("正在烧录并校验固件", "Flashing and verifying firmware"));
                 ui.label(file_name);
             });
         });
         ui.add_space(6.0);
-        ui.label("请保持目标板和调试器连接，完成后目标将自动复位。");
+        ui.label(tr!(
+            "请保持目标板和调试器连接，完成后目标将自动复位。",
+            "Keep the target and probe connected; the target resets automatically when done."
+        ));
     });
 }
 
@@ -813,6 +843,9 @@ struct SaveConfig {
     probe_speed_khz: u32,
     variables: Vec<SavedVariable>,
     plugins: Vec<SavedPluginConfig>,
+    /// 界面语言；旧配置文件里没有该字段时保持中文。
+    #[serde(default)]
+    lang: Lang,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -856,24 +889,33 @@ impl MemRW3App {
                     payload: plugin.save_config(&self.session.config.pool),
                 })
                 .collect(),
+            lang: i18n::lang(),
         };
 
         match serde_json::to_string_pretty(&config) {
             Ok(json) => match std::fs::write(&path, json) {
                 Ok(()) => {
                     self.toasts
-                        .success("配置已保存")
+                        .success(tr!("配置已保存", "Configuration saved"))
                         .duration(Some(Duration::from_secs(2)));
                 }
                 Err(e) => {
                     self.toasts
-                        .error(format!("保存配置失败: {e}"))
+                        .error(tr!(
+                            "保存配置失败: {}",
+                            "Failed to save configuration: {}",
+                            e
+                        ))
                         .duration(Some(Duration::from_secs(5)));
                 }
             },
             Err(e) => {
                 self.toasts
-                    .error(format!("序列化配置失败: {e}"))
+                    .error(tr!(
+                        "序列化配置失败: {}",
+                        "Failed to serialize configuration: {}",
+                        e
+                    ))
                     .duration(Some(Duration::from_secs(5)));
             }
         }
@@ -882,7 +924,10 @@ impl MemRW3App {
     pub fn load_config(&mut self) {
         if self.session.connected || self.session.is_running() || self.is_flashing() {
             self.toasts
-                .error("请先停止采集并断开目标设备，再加载配置")
+                .error(tr!(
+                    "请先停止采集并断开目标设备，再加载配置",
+                    "Stop acquisition and disconnect the target before loading a configuration"
+                ))
                 .duration(Some(Duration::from_secs(5)));
             return;
         }
@@ -893,7 +938,10 @@ impl MemRW3App {
 
         let Ok(json) = std::fs::read_to_string(&path) else {
             self.toasts
-                .error("读取配置文件失败")
+                .error(tr!(
+                    "读取配置文件失败",
+                    "Failed to read the configuration file"
+                ))
                 .duration(Some(Duration::from_secs(3)));
             return;
         };
@@ -901,11 +949,13 @@ impl MemRW3App {
             Ok(c) => c,
             Err(e) => {
                 self.toasts
-                    .error(format!("解析 JSON 失败: {e}"))
+                    .error(tr!("解析 JSON 失败: {}", "Failed to parse JSON: {}", e))
                     .duration(Some(Duration::from_secs(5)));
                 return;
             }
         };
+
+        i18n::set_lang(config.lang);
 
         let mut new_pool = VariablePool::default();
         for sv in &config.variables {
@@ -926,7 +976,11 @@ impl MemRW3App {
         for saved_plugin in &config.plugins {
             if !seen_plugin_ids.insert(saved_plugin.plugin_id.as_str()) {
                 self.toasts
-                    .error(format!("配置包含重复插件项: {}", saved_plugin.plugin_id))
+                    .error(tr!(
+                        "配置包含重复插件项: {}",
+                        "Duplicate plugin entry in configuration: {}",
+                        saved_plugin.plugin_id
+                    ))
                     .duration(Some(Duration::from_secs(8)));
                 return;
             }
@@ -974,12 +1028,16 @@ impl MemRW3App {
 
         for plugin_id in skipped_plugins {
             self.toasts
-                .info(format!("跳过未知插件配置: {plugin_id}"))
+                .info(tr!(
+                    "跳过未知插件配置: {}",
+                    "Skipped configuration for unknown plugin: {}",
+                    plugin_id
+                ))
                 .duration(Some(Duration::from_secs(5)));
         }
 
         self.toasts
-            .success("配置已加载")
+            .success(tr!("配置已加载", "Configuration loaded"))
             .duration(Some(Duration::from_secs(2)));
         self.rebuild_slots();
     }
@@ -991,7 +1049,10 @@ pub fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
     if let Some((name, data, family)) = load_chinese_font() {
-        println!("✅ 使用系统字体: {family}");
+        println!(
+            "✅ {}",
+            tr!("使用系统字体: {}", "Using system font: {}", family)
+        );
         fonts.font_data.insert(name.clone(), data);
 
         // 添加为备选字体，不覆盖默认英文字体
@@ -1007,8 +1068,13 @@ pub fn setup_fonts(ctx: &egui::Context) {
             .push(name);
     } else {
         println!(
-            "⚠️ 未找到支持简体中文的系统字体，中文可能无法显示\n\
-             💡 请安装 Noto Sans CJK SC、思源黑体或平台自带的中文字体"
+            "{}",
+            tr!(
+                "⚠️ 未找到支持简体中文的系统字体，中文可能无法显示\n\
+                 💡 请安装 Noto Sans CJK SC、思源黑体或平台自带的中文字体",
+                "⚠️ No Simplified-Chinese-capable system font found; CJK text may not render\n\
+                 💡 Install Noto Sans CJK SC, Source Han Sans SC, or a system CJK font"
+            )
         );
     }
 

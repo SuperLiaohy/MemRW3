@@ -4,6 +4,7 @@ use eframe::egui::{self, Ui};
 
 use crate::dwarf;
 use crate::model::VariablePool;
+use crate::tr;
 use crate::ui::plugin::{MemRWPlugin, PluginAction, ToastLevel, VariableCandidate};
 
 // Keep the sheet above normal panels while reserving Foreground for Toasts and popups.
@@ -207,22 +208,24 @@ impl VariableTreePanel {
         actions: &mut Vec<PluginAction>,
     ) {
         ui.horizontal(|ui| {
-            ui.label("ELF 文件:");
+            ui.label(tr!("ELF 文件:", "ELF file:"));
             ui.add_sized(
                 [(ui.available_width() - 200.0).max(80.0), 20.0],
-                egui::TextEdit::singleline(&mut self.elf_path)
-                    .hint_text("输入 firmware.elf 路径..."),
+                egui::TextEdit::singleline(&mut self.elf_path).hint_text(tr!(
+                    "输入 firmware.elf 路径...",
+                    "Enter a firmware.elf path..."
+                )),
             );
-            if ui.button("浏览").clicked() {
+            if ui.button(tr!("浏览", "Browse")).clicked() {
                 if let Some(path) = crate::ui::file_dialog()
                     .add_filter("ELF/AXF", &["elf", "axf"])
-                    .add_filter("全部", &["*"])
+                    .add_filter(tr!("全部", "All"), &["*"])
                     .pick_file()
                 {
                     self.elf_path = path.display().to_string();
                 }
             }
-            if ui.button("加载").clicked() {
+            if ui.button(tr!("加载", "Load")).clicked() {
                 if let Err(message) = self.load_elf() {
                     actions.push(PluginAction::Toast {
                         level: ToastLevel::Error,
@@ -230,7 +233,7 @@ impl VariableTreePanel {
                     });
                 }
             }
-            if ui.button("追踪").clicked() {
+            if ui.button(tr!("追踪", "Trace")).clicked() {
                 self.trace_variables(pool, actions);
             }
         });
@@ -241,9 +244,9 @@ impl VariableTreePanel {
         let mut close_requested = false;
         let mut pop_requested = None;
         ui.horizontal(|ui| {
-            ui.heading("变量列表 (DWARF Tree)");
+            ui.heading(tr!("变量列表 (DWARF Tree)", "Variables (DWARF Tree)"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("关闭").clicked() {
+                if ui.button(tr!("关闭", "Close")).clicked() {
                     close_requested = true;
                 }
                 let pop_label = if is_popped { "Pop in" } else { "Pop out" };
@@ -311,7 +314,10 @@ impl VariableTreePanel {
         actions: &mut Vec<PluginAction>,
     ) {
         let Some(node_id) = self.dwarf_state.selected_node else {
-            ui.label("选择节点以查看属性");
+            ui.label(tr!(
+                "选择节点以查看属性",
+                "Select a node to view its properties"
+            ));
             return;
         };
         let Some(node) = self.dwarf_state.find_node_ref(node_id) else {
@@ -423,7 +429,11 @@ impl VariableTreePanel {
         if errors.is_empty() {
             Ok(dwarf_state)
         } else {
-            Err(format!("配置中的变量追踪失败:\n{}", errors.join("\n")))
+            Err(tr!(
+                "配置中的变量追踪失败:\n{}",
+                "Variable tracing from the configuration failed:\n{}",
+                errors.join("\n")
+            ))
         }
     }
 
@@ -451,7 +461,11 @@ impl VariableTreePanel {
         if errors.is_empty() {
             actions.push(PluginAction::Toast {
                 level: ToastLevel::Success,
-                message: "追踪完成，所有变量已更新".to_owned(),
+                message: tr!(
+                    "追踪完成，所有变量已更新",
+                    "Trace complete. All variables updated."
+                )
+                .to_owned(),
             });
         } else {
             actions.extend(errors.into_iter().map(|message| PluginAction::Toast {
@@ -510,8 +524,13 @@ fn trace_pool(dwarf_state: &mut dwarf::types::DwarfState, pool: &mut VariablePoo
                     variable.ext_type = ext_type;
                 }
             }
-            [] => errors.push(format!("\"{name}\": 未找到匹配")),
-            matches => errors.push(format!("\"{name}\": 匹配到多个 ({}) 节点", matches.len())),
+            [] => errors.push(tr!("\"{}\": 未找到匹配", "\"{}\": no match found", name)),
+            matches => errors.push(tr!(
+                "\"{}\": 匹配到多个 ({}) 节点",
+                "\"{}\": matched multiple nodes ({})",
+                name,
+                matches.len()
+            )),
         }
     }
     errors
@@ -585,21 +604,36 @@ fn materialize_candidate_node(
     let mut children = Vec::new();
     match &node.basic_type {
         dwarf::types::BasicType::ArrayElem(_, count) => {
-            let prototype = node
-                .children
-                .first()
-                .ok_or_else(|| format!("数组 {name} 缺少元素类型信息"))?;
+            let prototype = node.children.first().ok_or_else(|| {
+                tr!(
+                    "数组 {} 缺少元素类型信息",
+                    "Array {} is missing element type information.",
+                    name
+                )
+            })?;
             let stride = u64::from(prototype.size);
             if *count > 1 && stride == 0 {
-                return Err(format!("数组 {name} 的元素大小为 0，无法展开"));
+                return Err(tr!(
+                    "数组 {} 的元素大小为 0，无法展开",
+                    "Elements of array {} have size 0 and cannot be expanded.",
+                    name
+                ));
             }
             for index in 0..*count {
-                let offset = index
-                    .checked_mul(stride)
-                    .ok_or_else(|| format!("数组 {name} 的元素偏移溢出"))?;
-                let child_address = address
-                    .checked_add(offset)
-                    .ok_or_else(|| format!("数组 {name} 的元素地址溢出"))?;
+                let offset = index.checked_mul(stride).ok_or_else(|| {
+                    tr!(
+                        "数组 {} 的元素偏移溢出",
+                        "Element offset overflow for array {}.",
+                        name
+                    )
+                })?;
+                let child_address = address.checked_add(offset).ok_or_else(|| {
+                    tr!(
+                        "数组 {} 的元素地址溢出",
+                        "Element address overflow for array {}.",
+                        name
+                    )
+                })?;
                 children.push(materialize_candidate_node(
                     prototype,
                     format!("[{index}]"),
@@ -610,9 +644,14 @@ fn materialize_candidate_node(
         }
         _ if !node.children.is_empty() => {
             for child in &node.children {
-                let child_address = address
-                    .checked_add(child.address)
-                    .ok_or_else(|| format!("字段 {name}.{} 的地址溢出", child.name))?;
+                let child_address = address.checked_add(child.address).ok_or_else(|| {
+                    tr!(
+                        "字段 {}.{} 的地址溢出",
+                        "Address overflow for field {}.{}",
+                        name,
+                        child.name
+                    )
+                })?;
                 let child_name = if child.name.starts_with('[') {
                     format!("{name}{}", child.name)
                 } else {

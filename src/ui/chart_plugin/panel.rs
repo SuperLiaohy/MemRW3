@@ -3,6 +3,7 @@ use super::legend::ChartLegend;
 use crate::dwarf::types::ExtendType;
 use crate::model::VariablePool;
 use crate::model::VariableReadClass;
+use crate::tr;
 use crate::ui::plugin::{
     MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, ToastLevel,
     VariableCandidate, temp_text_value,
@@ -209,7 +210,7 @@ impl MemRWPlugin for ChartPluginState {
     }
 
     fn title(&self) -> &'static str {
-        "Chart 实时数据"
+        tr!("Chart 实时数据", "Chart live data")
     }
 
     fn viewport_size(&self) -> egui::Vec2 {
@@ -273,14 +274,14 @@ impl MemRWPlugin for ChartPluginState {
             self.log_started = false;
             actions.push(PluginAction::Toast {
                 level: ToastLevel::Success,
-                message: "Log 开始".to_owned(),
+                message: tr!("Log 开始", "Log started.").to_owned(),
             });
         }
         if self.log_stopped {
             self.log_stopped = false;
             actions.push(PluginAction::Toast {
                 level: ToastLevel::Success,
-                message: "Log 停止".to_owned(),
+                message: tr!("Log 停止", "Log stopped.").to_owned(),
             });
         }
 
@@ -303,7 +304,7 @@ impl MemRWPlugin for ChartPluginState {
         let mut curve_name = temp_text_value(ui, name_id, name_default_id, default_name);
 
         chart_add_config_ui(ui, default_name, &mut curve_name, &mut chart_color);
-        let added = ui.button("添加到 Chart").clicked();
+        let added = ui.button(tr!("添加到 Chart", "Add to Chart")).clicked();
 
         ui.data_mut(|d| {
             d.insert_temp(color_id, chart_color);
@@ -401,7 +402,13 @@ impl MemRWPlugin for ChartPluginState {
                 })
                 .or_else(|| pool.find_by_name_addr(&saved.variable_name, saved.variable_address))
                 .map(|v| v.id)
-                .ok_or_else(|| format!("图表变量 \"{}\" 匹配失败", saved.variable_name))?;
+                .ok_or_else(|| {
+                    tr!(
+                        "图表变量 \"{}\" 匹配失败",
+                        "Chart variable \"{}\" could not be matched.",
+                        saved.variable_name
+                    )
+                })?;
 
             let mut legend = ChartLegend::new(var_id, saved.curve_name);
             legend.color = Color32::from_rgba_premultiplied(
@@ -429,12 +436,12 @@ pub fn chart_add_config_ui(
         *out_name = node_name.to_string();
     }
     ui.horizontal(|ui| {
-        ui.label("曲线名:");
+        ui.label(tr!("曲线名:", "Curve name:"));
         ui.text_edit_singleline(out_name);
     });
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label("颜色:");
+        ui.label(tr!("颜色:", "Color:"));
         color_pick(ui, out_color);
     });
 }
@@ -551,11 +558,11 @@ pub fn chart_panel(
 
         ui.add_enabled_ui(!dialog_is_open, |ui| {
             ui.horizontal(|ui| {
-                ui.heading(RichText::new("📈 实时数据图表").size(16.0));
+                ui.heading(RichText::new(tr!("📈 实时数据图表", "📈 Live data chart")).size(16.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_enabled_ui(!state.logging_active, |ui| {
                         if ui
-                            .button(RichText::new("📋 打开变量树").size(12.0))
+                            .button(RichText::new(tr!("📋 打开变量树", "📋 Open variable tree")).size(12.0))
                             .clicked()
                         {
                             open_tree = true;
@@ -573,7 +580,7 @@ pub fn chart_panel(
             ui.add_space(2.0);
 
             ui.horizontal(|ui| {
-                if ui.button("清空").clicked() {
+                if ui.button(tr!("清空", "Clear")).clicked() {
                     for legend in &mut state.legends {
                         legend.data_history.clear();
                     }
@@ -583,7 +590,7 @@ pub fn chart_panel(
                     state.acq_frame_count = 0;
                     state.reset_timer = true;
                 }
-                if ui.button("回到最新").clicked() {
+                if ui.button(tr!("回到最新", "Go to latest")).clicked() {
                     state.auto_scroll = true;
                     state.td_plot_bounds = None;
                 }
@@ -591,18 +598,21 @@ pub fn chart_panel(
                 if fft_toggle_button(ui, state.show_fft).clicked() {
                     state.show_fft = !state.show_fft;
                 }
-                ui.checkbox(&mut state.show_sparse_points, "标注点")
-                    .on_hover_text("当前 Plot 视图内的点数小于临界值时，在可见曲线上绘制采样点");
+                ui.checkbox(&mut state.show_sparse_points, tr!("标注点", "Point markers"))
+                    .on_hover_text(tr!(
+                        "当前 Plot 视图内的点数小于临界值时，在可见曲线上绘制采样点",
+                        "Draw sampling points on visible lines when the point count in the current Plot view is below the threshold."
+                    ));
                 if state.show_sparse_points {
                     ui.add(
                         egui::DragValue::new(&mut state.sparse_point_threshold)
                             .range(MIN_POINT_MARKER_THRESHOLD..=MAX_POINT_MARKER_THRESHOLD)
-                            .prefix("临界 ")
-                            .suffix(" 点"),
+                            .prefix(tr!("临界 ", "limit "))
+                            .suffix(tr!(" 点", " pts")),
                     );
                 }
                 ui.separator();
-                ui.label("缩放:");
+                ui.label(tr!("缩放:", "Zoom:"));
                 for &mode in &[FftScrollMode::X, FftScrollMode::Y, FftScrollMode::Both] {
                     if zoom_mode_button(ui, state.td_scroll_mode == mode, mode).clicked() {
                         state.td_scroll_mode = mode;
@@ -610,18 +620,21 @@ pub fn chart_panel(
                     }
                 }
                 ui.separator();
-                egui::ComboBox::from_label("X轴")
+                egui::ComboBox::from_label(tr!("X轴", "X axis"))
                     .selected_text(x_mode_label(&state.x_mode))
                     .width(80.0)
                     .show_ui(ui, |ui| {
                         if ui
-                            .selectable_label(state.x_mode == XAxisMode::Auto, "自动")
+                            .selectable_label(state.x_mode == XAxisMode::Auto, tr!("自动", "Auto"))
                             .clicked()
                         {
                             state.x_mode = XAxisMode::Auto;
                         }
                         if ui
-                            .selectable_label(matches!(state.x_mode, XAxisMode::Fixed(_)), "固定")
+                            .selectable_label(
+                                matches!(state.x_mode, XAxisMode::Fixed(_)),
+                                tr!("固定", "Fixed"),
+                            )
                             .clicked()
                         {
                             let xr = visible_history_bounds(&state.legends)
@@ -645,12 +658,12 @@ pub fn chart_panel(
                     }
                     ui.label("s");
                 }
-                egui::ComboBox::from_label("Y轴")
+                egui::ComboBox::from_label(tr!("Y轴", "Y axis"))
                     .selected_text(y_mode_label(&state.y_mode))
                     .width(80.0)
                     .show_ui(ui, |ui| {
                         if ui
-                            .selectable_label(state.y_mode == YAxisMode::Auto, "自动")
+                            .selectable_label(state.y_mode == YAxisMode::Auto, tr!("自动", "Auto"))
                             .clicked()
                         {
                             state.y_mode = YAxisMode::Auto;
@@ -658,7 +671,7 @@ pub fn chart_panel(
                         if ui
                             .selectable_label(
                                 matches!(state.y_mode, YAxisMode::Fixed { .. }),
-                                "固定",
+                                tr!("固定", "Fixed"),
                             )
                             .clicked()
                         {
@@ -672,7 +685,7 @@ pub fn chart_panel(
                             };
                         }
                         if ui
-                            .selectable_label(state.y_mode == YAxisMode::None, "无")
+                            .selectable_label(state.y_mode == YAxisMode::None, tr!("无", "None"))
                             .clicked()
                         {
                             state.y_mode = YAxisMode::None;
@@ -701,13 +714,13 @@ pub fn chart_panel(
                     }
                 }
                 if !state.auto_scroll {
-                    ui.colored_label(theme::palette(ui).accent_hover, "手动查看中");
+                    ui.colored_label(theme::palette(ui).accent_hover, tr!("手动查看中", "Manual view"));
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Log:");
                     ui.add_enabled_ui(!state.logging_active, |ui| {
-                        if ui.button("选择文件").clicked() {
+                        if ui.button(tr!("选择文件", "Choose file")).clicked() {
                             if let Some(p) = crate::ui::file_dialog()
                                 .add_filter("CSV", &["csv"])
                                 .set_file_name("data.csv")
@@ -716,7 +729,7 @@ pub fn chart_panel(
                                 state.log_file = Some(p);
                             }
                         }
-                        if state.log_file.is_some() && ui.button("清除").clicked() {
+                        if state.log_file.is_some() && ui.button(tr!("清除", "Clear")).clicked() {
                             state.log_file = None;
                         }
                     });
@@ -728,7 +741,7 @@ pub fn chart_panel(
                                 .to_string(),
                         );
                     } else {
-                        ui.label("不 log");
+                        ui.label(tr!("不 log", "No logging"));
                     }
                 });
             });
@@ -738,12 +751,12 @@ pub fn chart_panel(
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
                     ui.label(
-                        RichText::new("暂无监控变量")
+                        RichText::new(tr!("暂无监控变量", "No variables monitored yet."))
                             .size(13.0)
                             .color(theme::muted_text(ui)),
                     );
                     ui.add_enabled_ui(!state.logging_active, |ui| {
-                        if ui.button("📋 打开变量树").clicked() {
+                        if ui.button(tr!("📋 打开变量树", "📋 Open variable tree")).clicked() {
                             open_tree = true;
                         }
                     });
@@ -801,7 +814,7 @@ pub fn chart_panel(
                             bottom: 16,
                         })
                         .show(ui, |ui| {
-                            ui.heading(format!("曲线属性 - {}", win_title));
+                            ui.heading(tr!("曲线属性 - {}", "Curve properties - {}", win_title));
                             ui.separator();
                             let (ext_name, ext_addr, ext_type, ext_size) =
                                 ext_info.unwrap_or((String::new(), 0, ExtendType::U32, 0));
@@ -1145,9 +1158,12 @@ fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
         ui.vertical_centered(|ui| {
             ui.add_space(10.0);
             ui.label(
-                RichText::new("FFT: 需要至少 4 个连续有效数据点")
-                    .size(12.0)
-                    .color(theme::muted_text(ui)),
+                RichText::new(tr!(
+                    "FFT: 需要至少 4 个连续有效数据点",
+                    "FFT: at least 4 consecutive valid samples are required."
+                ))
+                .size(12.0)
+                .color(theme::muted_text(ui)),
             );
         });
         return;
@@ -1162,12 +1178,18 @@ fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
         .map(|series| series.3)
         .fold(f64::NEG_INFINITY, f64::max);
     let sample_rate_text = if max_sample_rate - min_sample_rate <= max_sample_rate.max(1.0) * 0.01 {
-        format!(
+        tr!(
             "采样率 ≈ {:.1} Hz",
+            "Sample rate ≈ {:.1} Hz",
             (min_sample_rate + max_sample_rate) * 0.5
         )
     } else {
-        format!("采样率 {:.1}–{:.1} Hz", min_sample_rate, max_sample_rate)
+        tr!(
+            "采样率 {:.1}–{:.1} Hz",
+            "Sample rate {:.1}–{:.1} Hz",
+            min_sample_rate,
+            max_sample_rate
+        )
     };
 
     ui.horizontal(|ui| {
@@ -1191,7 +1213,7 @@ fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
                     }
                 }
             });
-        ui.label("取样:");
+        ui.label(tr!("取样:", "Samples:"));
         let mut sc_str = state.fft_sample_count.to_string();
         if ui
             .add_sized(
@@ -1206,7 +1228,7 @@ fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
             }
         }
         ui.separator();
-        ui.label("缩放:");
+        ui.label(tr!("缩放:", "Zoom:"));
         for &mode in &[FftScrollMode::X, FftScrollMode::Y, FftScrollMode::Both] {
             if zoom_mode_button(ui, state.fft_scroll_mode == mode, mode).clicked() {
                 state.fft_scroll_mode = mode;
@@ -1377,7 +1399,11 @@ fn zoom_mode_button(ui: &mut Ui, selected: bool, mode: FftScrollMode) -> egui::R
 }
 
 fn fft_toggle_button(ui: &mut Ui, enabled: bool) -> egui::Response {
-    let label = if enabled { "📊 FFT 关" } else { "📊 FFT" };
+    let label = if enabled {
+        tr!("📊 FFT 关", "📊 FFT Off")
+    } else {
+        "📊 FFT"
+    };
     ui.add_sized(
         FFT_TOGGLE_BUTTON_SIZE,
         egui::Button::new(RichText::new(label).size(12.0))
@@ -1733,15 +1759,15 @@ fn fmt_time(t: f64) -> String {
 
 fn y_mode_label(mode: &YAxisMode) -> String {
     match mode {
-        YAxisMode::Auto => "自动".to_string(),
-        YAxisMode::Fixed { .. } => "固定".to_string(),
-        YAxisMode::None => "无".to_string(),
+        YAxisMode::Auto => tr!("自动", "Auto").to_string(),
+        YAxisMode::Fixed { .. } => tr!("固定", "Fixed").to_string(),
+        YAxisMode::None => tr!("无", "None").to_string(),
     }
 }
 
 fn x_mode_label(mode: &XAxisMode) -> String {
     match mode {
-        XAxisMode::Auto => "自动".to_string(),
+        XAxisMode::Auto => tr!("自动", "Auto").to_string(),
         XAxisMode::Fixed(w) => format!("{:.3}s", w),
     }
 }

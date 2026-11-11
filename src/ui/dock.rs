@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use eframe::egui::{self, RichText, Ui};
 
 use crate::model::VariablePool;
+use crate::tr;
 use crate::ui::plugin::{MemRWPlugin, PluginAction, PluginRenderContext};
 use crate::ui::theme;
 use crate::ui::variable_tree_panel::VariableTreePanel;
@@ -83,7 +84,7 @@ pub fn show_active_plugin_content(
 
     if plugins.is_empty() {
         ui.centered_and_justified(|ui| {
-            ui.label("没有已加载的插件。");
+            ui.label(tr!("没有已加载的插件。", "No plugins loaded."));
         });
         return actions;
     }
@@ -137,7 +138,10 @@ pub fn show_plugin_popouts(
 
 fn show_empty_dock(ui: &mut Ui) {
     ui.centered_and_justified(|ui| {
-        ui.label("所有插件已弹出为独立窗口，可在窗口内点击 Pop in 返回主区域。");
+        ui.label(tr!(
+            "所有插件已弹出为独立窗口，可在窗口内点击 Pop in 返回主区域。",
+            "All plugins are popped out as separate windows. Click Pop in inside a window to dock it back."
+        ));
     });
 }
 
@@ -222,12 +226,16 @@ fn show_pop_in_confirmation(
     let mut cancel = false;
     let response = egui::Modal::new(egui::Id::new("confirm_plugin_pop_in")).show(ctx, |ui| {
         ui.set_min_width(300.0);
-        ui.heading("确认返回主窗口");
-        ui.label(format!("是否将“{title}”从独立窗口移回主窗口？"));
+        ui.heading(tr!("确认返回主窗口", "Return to the main window"));
+        ui.label(tr!(
+            "是否将“{}”从独立窗口移回主窗口？",
+            "Move \"{}\" from its own window back into the main window?",
+            title
+        ));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            cancel = ui.button("取消").clicked();
-            confirm = ui.button("确认 Pop in").clicked();
+            cancel = ui.button(tr!("取消", "Cancel")).clicked();
+            confirm = ui.button(tr!("确认 Pop in", "Confirm Pop in")).clicked();
         });
     });
     cancel |= response.backdrop_response.clicked()
@@ -273,9 +281,17 @@ fn activity_button(
         .frame(is_active),
     )
     .on_hover_text(if is_paused {
-        format!("{} 已暂停，点击打开", plugin.title())
+        tr!(
+            "{} 已暂停，点击打开",
+            "{} is paused; click to open",
+            plugin.title()
+        )
     } else if is_popped {
-        format!("{} 已弹出，点击返回主区域", plugin.title())
+        tr!(
+            "{} 已弹出，点击返回主区域",
+            "{} is popped out; click to dock it back",
+            plugin.title()
+        )
     } else {
         plugin.title().to_owned()
     })
@@ -444,20 +460,26 @@ fn dock_control_bar(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             action.move_viewport = ui.button(button).clicked();
             let pause_label = if paused {
-                "启用插件"
+                tr!("启用插件", "Resume plugin")
             } else {
-                "暂停插件"
+                tr!("暂停插件", "Pause plugin")
             };
             action.toggle_paused = ui
                 .add_sized([72.0, 22.0], egui::Button::new(pause_label))
                 .on_hover_text(if paused {
-                    "恢复此插件的数据更新和交互"
+                    tr!(
+                        "恢复此插件的数据更新和交互",
+                        "Resume this plugin's data updates and interaction"
+                    )
                 } else {
-                    "暂停此插件的数据更新和交互，保留当前画面"
+                    tr!(
+                        "暂停此插件的数据更新和交互，保留当前画面",
+                        "Pause this plugin's data updates and interaction, keeping the current view"
+                    )
                 })
                 .clicked();
             if paused {
-                ui.label(RichText::new("已暂停").color(colors.warning));
+                ui.label(RichText::new(tr!("已暂停", "Paused")).color(colors.warning));
             }
         });
     });

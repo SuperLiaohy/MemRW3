@@ -7,6 +7,7 @@ use crate::model::{
     BreakpointSpec, DebugCommand, DebugSnapshot, DebugStartMode, LogicalBreakpoint,
     SourceLocationView, StepExecutionMethod, StepKind, TargetState, VariablePool, VariableView,
 };
+use crate::tr;
 use crate::ui::plugin::{
     MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, VariableCandidate,
 };
@@ -147,7 +148,7 @@ impl MemRWPlugin for DebugPluginState {
     }
 
     fn title(&self) -> &'static str {
-        "Debug 调试器"
+        tr!("Debug 调试器", "Debug")
     }
 
     fn viewport_size(&self) -> egui::Vec2 {
@@ -263,7 +264,7 @@ impl MemRWPlugin for DebugPluginState {
             egui::vec2(program_bar_width, 26.0),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                if ui.button("加载调试 ELF").clicked()
+                if ui.button(tr!("加载调试 ELF", "Load debug ELF")).clicked()
                     && let Some(path) = crate::ui::file_dialog()
                         .add_filter("ELF/AXF", &["elf", "axf", "out"])
                         .pick_file()
@@ -272,7 +273,10 @@ impl MemRWPlugin for DebugPluginState {
                         path: path.display().to_string(),
                     });
                 }
-                if ui.button("静态变量树").clicked() {
+                if ui
+                    .button(tr!("静态变量树", "Static variable tree"))
+                    .clicked()
+                {
                     actions.push(PluginAction::OpenVariableTree {
                         plugin_id: self.id().to_owned(),
                         viewport_id: ctx.viewport_id,
@@ -284,7 +288,10 @@ impl MemRWPlugin for DebugPluginState {
                     DebugIcon::Split,
                     self.selected_source_path.is_some(),
                     self.code_view == CodeView::Split,
-                    "源码与汇编并排显示",
+                    tr!(
+                        "源码与汇编并排显示",
+                        "Show source and disassembly side by side"
+                    ),
                 )
                 .clicked()
                 {
@@ -300,7 +307,10 @@ impl MemRWPlugin for DebugPluginState {
                     DebugIcon::Assembly,
                     self.source_cursor.is_some(),
                     self.code_view == CodeView::Assembly,
-                    "将选中源码行跳转到汇编视图",
+                    tr!(
+                        "将选中源码行跳转到汇编视图",
+                        "Jump the selected line to disassembly"
+                    ),
                 )
                 .clicked()
                 {
@@ -311,7 +321,10 @@ impl MemRWPlugin for DebugPluginState {
                     DebugIcon::Source,
                     self.selected_assembly_source().is_some(),
                     false,
-                    "将选中汇编指令跳转到对应源码",
+                    tr!(
+                        "将选中汇编指令跳转到对应源码",
+                        "Jump the selected instruction to source"
+                    ),
                 )
                 .clicked()
                 {
@@ -322,19 +335,25 @@ impl MemRWPlugin for DebugPluginState {
                     DebugIcon::Forward,
                     self.can_navigate_forward(),
                     false,
-                    "前进",
+                    tr!("前进", "Forward"),
                 )
                 .clicked()
                 {
                     self.navigate_forward();
                 }
-                if debug_icon_button(ui, DebugIcon::Back, self.can_navigate_back(), false, "后退")
-                    .clicked()
+                if debug_icon_button(
+                    ui,
+                    DebugIcon::Back,
+                    self.can_navigate_back(),
+                    false,
+                    tr!("后退", "Back"),
+                )
+                .clicked()
                 {
                     self.navigate_back();
                 }
                 let program = if self.snapshot.program_generation == 0 {
-                    "尚未加载 ELF 调试信息".to_owned()
+                    tr!("尚未加载 ELF 调试信息", "No ELF debug information loaded").to_owned()
                 } else {
                     let name = self
                         .snapshot
@@ -342,7 +361,12 @@ impl MemRWPlugin for DebugPluginState {
                         .as_deref()
                         .map(short_path)
                         .unwrap_or("ELF");
-                    format!("{name} · {} 个源码文件", self.snapshot.source_files.len())
+                    tr!(
+                        "{} · {} 个源码文件",
+                        "{} · {} source files",
+                        name,
+                        self.snapshot.source_files.len()
+                    )
                 };
                 let color = if self.snapshot.program_generation == 0 {
                     ui.visuals().warn_fg_color
@@ -472,14 +496,30 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
     let active = state.snapshot.active;
     let halted = active && state.snapshot.target_state.is_halted();
     let (status, color, halt_detail) = if !active {
-        ("未启动", ui.visuals().weak_text_color(), None)
+        (
+            tr!("未启动", "Not started"),
+            ui.visuals().weak_text_color(),
+            None,
+        )
     } else {
         match &state.snapshot.target_state {
-            TargetState::Disconnected => ("未连接", ui.visuals().weak_text_color(), None),
-            TargetState::Unknown => ("未知", ui.visuals().warn_fg_color, None),
-            TargetState::Running => ("运行中", egui::Color32::from_rgb(35, 160, 95), None),
-            TargetState::Sleeping => ("休眠", ui.visuals().warn_fg_color, None),
-            TargetState::Halted { reason } => ("已暂停", ui.visuals().warn_fg_color, Some(reason)),
+            TargetState::Disconnected => (
+                tr!("未连接", "Disconnected"),
+                ui.visuals().weak_text_color(),
+                None,
+            ),
+            TargetState::Unknown => (tr!("未知", "Unknown"), ui.visuals().warn_fg_color, None),
+            TargetState::Running => (
+                tr!("运行中", "Running"),
+                egui::Color32::from_rgb(35, 160, 95),
+                None,
+            ),
+            TargetState::Sleeping => (tr!("休眠", "Sleeping"), ui.visuals().warn_fg_color, None),
+            TargetState::Halted { reason } => (
+                tr!("已暂停", "Paused"),
+                ui.visuals().warn_fg_color,
+                Some(reason),
+            ),
             TargetState::LockedUp => ("Locked up", ui.visuals().error_fg_color, None),
         }
     };
@@ -512,26 +552,44 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 [156.0, 20.0],
                 egui::Label::new(RichText::new(step_method).monospace().size(11.0)).truncate(),
             )
-            .on_hover_text("显示最近一次实际采用的步进方式；硬件断点不可用时自动回退 SingleStep");
+            .on_hover_text(tr!(
+                "显示最近一次实际采用的步进方式；硬件断点不可用时自动回退 SingleStep",
+                "Shows the step method used last time; falls back to SingleStep when hardware breakpoints are unavailable"
+            ));
 
             let (diagnostic, diagnostic_color) = if let Some(error) = &state.snapshot.last_error {
-                (format!("错误: {error}"), ui.visuals().error_fg_color)
+                (
+                    tr!("错误: {}", "Error: {}", error),
+                    ui.visuals().error_fg_color,
+                )
             } else if !state.snapshot.warnings.is_empty() {
                 (
-                    format!("警告: {}", state.snapshot.warnings.join("；")),
+                    tr!(
+                        "警告: {}",
+                        "Warning: {}",
+                        state.snapshot.warnings.join(tr!("；", "; "))
+                    ),
                     ui.visuals().warn_fg_color,
                 )
             } else if let Some(reason) = halt_detail {
                 (
-                    format!("停止原因: {reason}"),
+                    tr!("停止原因: {}", "Halt reason: {}", reason),
                     ui.visuals().weak_text_color(),
                 )
             } else if !active {
                 (
                     if state.connected && !state.acquisition_requested {
-                        "请先点击全局“开始”，再选择 Attach/Reset 启动调试".to_owned()
+                        tr!(
+                            "请先点击全局“开始”，再选择 Attach/Reset 启动调试",
+                            "Click the global \"Start\" button first, then choose Attach/Reset to start debugging."
+                        )
+                        .to_owned()
                     } else {
-                        "选择 Attach 或 Reset，然后点击启动".to_owned()
+                        tr!(
+                            "选择 Attach 或 Reset，然后点击启动",
+                            "Select Attach or Reset, then click Start"
+                        )
+                        .to_owned()
                     },
                     ui.visuals().weak_text_color(),
                 )
@@ -557,7 +615,10 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 DebugIcon::Attach,
                 !active && !state.command_pending,
                 state.start_mode == DebugStartMode::Attach,
-                "启动模式：Attach（保持目标当前状态）",
+                tr!(
+                    "启动模式：Attach（保持目标当前状态）",
+                    "Start mode: Attach (keep the target's current state)"
+                ),
             )
             .clicked()
             {
@@ -568,7 +629,10 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 DebugIcon::Reset,
                 !active && !state.command_pending,
                 state.start_mode == DebugStartMode::Reset,
-                "启动模式：Reset（复位并暂停目标）",
+                tr!(
+                    "启动模式：Reset（复位并暂停目标）",
+                    "Start mode: Reset (reset and pause the target)"
+                ),
             )
             .clicked()
             {
@@ -580,7 +644,7 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 DebugIcon::Start,
                 state.connected && state.acquisition_requested && !active && !state.command_pending,
                 false,
-                "启动 DebugPlugin",
+                tr!("启动 DebugPlugin", "Start DebugPlugin"),
             )
             .clicked()
             {
@@ -591,7 +655,10 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 DebugIcon::Stop,
                 active && !state.command_pending,
                 false,
-                "停止调试并卸载硬件断点",
+                tr!(
+                    "停止调试并卸载硬件断点",
+                    "Stop debugging and unload hardware breakpoints"
+                ),
             )
             .clicked()
             {
@@ -602,7 +669,7 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 DebugIcon::Pause,
                 active && state.connected && !halted && !state.command_pending,
                 false,
-                "暂停目标 (F6)",
+                tr!("暂停目标 (F6)", "Pause target (F6)"),
             )
             .clicked()
             {
@@ -613,7 +680,7 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 DebugIcon::Continue,
                 halted && !state.command_pending,
                 false,
-                "继续运行 (F5)",
+                tr!("继续运行 (F5)", "Continue (F5)"),
             )
             .clicked()
             {
@@ -625,7 +692,7 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 DebugIcon::RunToCursor,
                 halted && !state.command_pending && cursor.is_some(),
                 false,
-                "运行到光标",
+                tr!("运行到光标", "Run to cursor"),
             )
             .clicked()
                 && let Some(cursor) = cursor
@@ -638,18 +705,28 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 (
                     DebugIcon::InstructionStep,
                     StepKind::Instruction,
-                    "指令步进",
+                    tr!("指令步进", "Step one instruction"),
                 ),
-                (DebugIcon::StepInto, StepKind::Into, "源码步入 (F11)"),
+                (
+                    DebugIcon::StepInto,
+                    StepKind::Into,
+                    tr!("源码步入 (F11)", "Step into source (F11)"),
+                ),
                 (
                     DebugIcon::StepOver,
                     StepKind::Over,
-                    "源码步过 (F10，函数调用自动加速)",
+                    tr!(
+                        "源码步过 (F10，函数调用自动加速)",
+                        "Step over source (F10, calls are fast-forwarded)"
+                    ),
                 ),
                 (
                     DebugIcon::StepOut,
                     StepKind::Out,
-                    "源码步出 (Shift+F11，优先运行到调用者)",
+                    tr!(
+                        "源码步出 (Shift+F11，优先运行到调用者)",
+                        "Step out of source (Shift+F11, prefer the caller)"
+                    ),
                 ),
             ] {
                 let response = debug_icon_button(
@@ -662,7 +739,10 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 let response = if top_frame_selected {
                     response
                 } else {
-                    response.on_disabled_hover_text("调试命令只作用于当前执行帧，请先选择 #0")
+                    response.on_disabled_hover_text(tr!(
+                        "调试命令只作用于当前执行帧，请先选择 #0",
+                        "Debug commands only apply to the current frame; select #0 first."
+                    ))
                 };
                 if response.clicked() {
                     state.pending.push(DebugCommand::Step(kind));
@@ -673,7 +753,7 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 DebugIcon::Interrupt,
                 active && state.command_pending,
                 false,
-                "手动打断当前步进",
+                tr!("手动打断当前步进", "Interrupt the current step"),
             )
             .clicked()
             {
@@ -684,7 +764,7 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 DebugIcon::Refresh,
                 halted && !state.command_pending,
                 false,
-                "重新读取暂停快照",
+                tr!("重新读取暂停快照", "Reload the paused snapshot"),
             )
             .clicked()
             {
@@ -696,9 +776,14 @@ fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
 
 fn step_method_label(method: Option<StepExecutionMethod>) -> &'static str {
     match method {
-        Some(StepExecutionMethod::HardwareBreakpoint) => "步进: 硬件断点加速",
-        Some(StepExecutionMethod::SingleStep) => "步进: SingleStep",
-        None => "步进: —",
+        Some(StepExecutionMethod::HardwareBreakpoint) => {
+            tr!(
+                "步进: 硬件断点加速",
+                "Step: hardware breakpoint acceleration"
+            )
+        }
+        Some(StepExecutionMethod::SingleStep) => tr!("步进: SingleStep", "Step: SingleStep"),
+        None => tr!("步进: —", "Step: —"),
     }
 }
 
@@ -1116,14 +1201,18 @@ fn render_navigator(ui: &mut Ui, state: &mut DebugPluginState) {
             ui,
             &mut state.navigator_tab,
             NavigatorTab::Project,
-            "工程",
+            tr!("工程", "Project"),
             72.0,
         );
         stable_selectable_value(
             ui,
             &mut state.navigator_tab,
             NavigatorTab::Breakpoints,
-            &format!("断点 ({})", state.snapshot.breakpoints.len()),
+            &tr!(
+                "断点 ({})",
+                "Breakpoints ({})",
+                state.snapshot.breakpoints.len()
+            ),
             96.0,
         );
     });
@@ -1135,7 +1224,7 @@ fn render_navigator(ui: &mut Ui, state: &mut DebugPluginState) {
 }
 
 fn render_breakpoints(ui: &mut Ui, state: &mut DebugPluginState) {
-    ui.heading("断点");
+    ui.heading(tr!("断点", "Breakpoints"));
     let capacity_label = if let Some(capacity) = state.snapshot.breakpoint_capacity {
         let used = state
             .snapshot
@@ -1143,9 +1232,14 @@ fn render_breakpoints(ui: &mut Ui, state: &mut DebugPluginState) {
             .iter()
             .filter(|breakpoint| breakpoint.verified)
             .count();
-        format!("硬件断点 {used}/{capacity}")
+        tr!(
+            "硬件断点 {}/{}",
+            "Hardware breakpoints {}/{}",
+            used,
+            capacity
+        )
     } else {
-        "硬件断点 --/--".to_owned()
+        tr!("硬件断点 --/--", "Hardware breakpoints --/--").to_owned()
     };
     ui.add_sized(
         [ui.available_width(), 18.0],
@@ -1178,7 +1272,10 @@ fn render_breakpoints(ui: &mut Ui, state: &mut DebugPluginState) {
                         false,
                         RichText::new(breakpoint_label(&breakpoint.spec)),
                     )
-                    .on_hover_text("在源码或汇编视图中定位")
+                    .on_hover_text(tr!(
+                        "在源码或汇编视图中定位",
+                        "Locate in the source or disassembly view"
+                    ))
                     .clicked();
                     if ui.small_button("×").clicked() {
                         state
@@ -1208,7 +1305,7 @@ fn render_breakpoints(ui: &mut Ui, state: &mut DebugPluginState) {
                                 source.line.unwrap_or_default()
                             )
                         })
-                        .unwrap_or_else(|| "指令地址".to_owned());
+                        .unwrap_or_else(|| tr!("指令地址", "Instruction address").to_owned());
                     ui.small(format!("→ {resolved} @ 0x{address:08X}"));
                 }
             }
@@ -1217,7 +1314,7 @@ fn render_breakpoints(ui: &mut Ui, state: &mut DebugPluginState) {
 
 fn render_call_stack(ui: &mut Ui, state: &mut DebugPluginState) {
     ui.horizontal(|ui| {
-        ui.strong("调用栈");
+        ui.strong(tr!("调用栈", "Call stack"));
         ui.small(format!("{} frames", state.snapshot.frames.len()));
     });
     egui::ScrollArea::both()
@@ -1251,7 +1348,9 @@ fn render_call_stack(ui: &mut Ui, state: &mut DebugPluginState) {
 
 fn render_project(ui: &mut Ui, state: &mut DebugPluginState) {
     ui.horizontal(|ui| {
-        if ui.button("映射源码根目录").clicked()
+        if ui
+            .button(tr!("映射源码根目录", "Map source root"))
+            .clicked()
             && let Some(path) = crate::ui::file_dialog().pick_folder()
         {
             state.source_root_override = Some(path.display().to_string());
@@ -1264,7 +1363,7 @@ fn render_project(ui: &mut Ui, state: &mut DebugPluginState) {
     if let Some(root) = state.source_root_override.clone() {
         ui.horizontal(|ui| {
             ui.small(format!("Local root: {root}"));
-            if ui.small_button("清除").clicked() {
+            if ui.small_button(tr!("清除", "Clear")).clicked() {
                 state.source_root_override = None;
                 state.source_cache.clear();
             }
@@ -1273,10 +1372,10 @@ fn render_project(ui: &mut Ui, state: &mut DebugPluginState) {
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.source_filter)
-                .hint_text("筛选源码文件")
+                .hint_text(tr!("筛选源码文件", "Filter source files"))
                 .desired_width(f32::INFINITY),
         );
-        if !state.source_filter.is_empty() && ui.small_button("清除").clicked() {
+        if !state.source_filter.is_empty() && ui.small_button(tr!("清除", "Clear")).clicked() {
             state.source_filter.clear();
         }
     });
@@ -1302,7 +1401,10 @@ fn render_project(ui: &mut Ui, state: &mut DebugPluginState) {
         state.code_view = CodeView::Source;
     }
     if state.snapshot.source_files.is_empty() {
-        ui.small("ELF 中没有可用源码文件记录");
+        ui.small(tr!(
+            "ELF 中没有可用源码文件记录",
+            "No source files recorded in the ELF."
+        ));
     }
 }
 
@@ -1391,9 +1493,14 @@ fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
     let mut activate_source = None;
     let mut close_source = None;
     ui.horizontal(|ui| {
-        let assembly_clicked =
-            stable_selectable_value(ui, &mut state.code_view, CodeView::Assembly, "汇编", 64.0)
-                .clicked();
+        let assembly_clicked = stable_selectable_value(
+            ui,
+            &mut state.code_view,
+            CodeView::Assembly,
+            tr!("汇编", "Disassembly"),
+            64.0,
+        )
+        .clicked();
         ui.separator();
         egui::ScrollArea::horizontal()
             .id_salt("debug_source_tabs")
@@ -1419,7 +1526,7 @@ fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
                         }
                         if ui
                             .add_sized([22.0, 22.0], egui::Button::new("×"))
-                            .on_hover_text("关闭源码缓冲区")
+                            .on_hover_text(tr!("关闭源码缓冲区", "Close source buffer"))
                             .clicked()
                         {
                             close_source = Some(index);
@@ -1453,7 +1560,10 @@ fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
             state.snapshot.instructions.len()
         ));
     } else if state.source_tabs.is_empty() {
-        ui.small("从工程树、调用栈或汇编视图打开源码文件");
+        ui.small(tr!(
+            "从工程树、调用栈或汇编视图打开源码文件",
+            "Open a source file from the project tree, call stack, or disassembly view."
+        ));
     }
     match state.code_view {
         CodeView::Assembly => render_disassembly(ui, state, "debug_disassembly"),
@@ -1520,7 +1630,7 @@ fn render_disassembly(ui: &mut Ui, state: &mut DebugPluginState, id: &'static st
                         )
                         .sense(egui::Sense::click()),
                     )
-                    .on_hover_text("打开对应源码")
+                    .on_hover_text(tr!("打开对应源码", "Open the matching source"))
                     .clicked()
             {
                 state.navigate_to_source(source.path.clone(), source.line, true);
@@ -1575,7 +1685,10 @@ fn render_disassembly(ui: &mut Ui, state: &mut DebugPluginState, id: &'static st
             }
         }
         if state.snapshot.instructions.is_empty() {
-            ui.label("没有可显示的汇编。请加载带代码段的 ELF，或暂停目标后刷新。");
+            ui.label(tr!(
+                "没有可显示的汇编。请加载带代码段的 ELF，或暂停目标后刷新。",
+                "No disassembly to show. Load an ELF with a code section, or pause the target and refresh."
+            ));
         }
     });
     if target_found {
@@ -1964,7 +2077,13 @@ fn render_inline_source_row(
                 instruction.address, instruction.bytes, instruction.instruction
             )
         })
-        .unwrap_or_else(|| "    正在加载该行对应汇编…".to_owned());
+        .unwrap_or_else(|| {
+            tr!(
+                "    正在加载该行对应汇编…",
+                "    Loading the disassembly for this line…"
+            )
+            .to_owned()
+        });
     let width = ui.available_width();
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(width, SOURCE_ROW_HEIGHT), egui::Sense::hover());
@@ -1988,7 +2107,12 @@ fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
         .clone()
         .or_else(|| frame_location.as_ref().map(|source| source.path.clone()));
     let Some(debug_path) = debug_path else {
-        ui.centered_and_justified(|ui| ui.label("请从工程树选择源码文件"));
+        ui.centered_and_justified(|ui| {
+            ui.label(tr!(
+                "请从工程树选择源码文件",
+                "Select a source file from the project tree."
+            ))
+        });
         return;
     };
     let current_line = frame_location
@@ -2003,7 +2127,10 @@ fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
     );
     ui.horizontal(|ui| {
         ui.monospace(short_path(&debug_path));
-        ui.small("· 可执行行  ● 断点  ▶ PC");
+        ui.small(tr!(
+            "· 可执行行  ● 断点  ▶ PC",
+            "· Executable line  ● Breakpoint  ▶ PC"
+        ));
         if local_path != debug_path {
             ui.small(format!("→ {local_path}"));
         }
@@ -2014,7 +2141,14 @@ fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
         .or_insert_with(|| {
             std::fs::read_to_string(&local_path)
                 .map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>().into())
-                .map_err(|error| format!("无法读取源码文件 {local_path}: {error}"))
+                .map_err(|error| {
+                    tr!(
+                        "无法读取源码文件 {}: {}",
+                        "Unable to read source file {}: {}",
+                        local_path,
+                        error
+                    )
+                })
         });
     let Ok(lines) = source else {
         ui.colored_label(
@@ -2090,7 +2224,10 @@ fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                                     egui::Label::new(RichText::new(marker).monospace())
                                         .sense(egui::Sense::click()),
                                 )
-                                .on_hover_text("单击设置或移除源码断点 (F9)")
+                                .on_hover_text(tr!(
+                                    "单击设置或移除源码断点 (F9)",
+                                    "Click to set or remove a source breakpoint (F9)"
+                                ))
                                 .clicked();
                             if executable_address.is_some() {
                                 let expanded = state
@@ -2099,8 +2236,8 @@ fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                                 toggle_inline_assembly = compact_expander(
                                     ui,
                                     expanded,
-                                    "展开该行对应汇编",
-                                    "收起该行汇编",
+                                    tr!("展开该行对应汇编", "Expand this line's disassembly"),
+                                    tr!("收起该行汇编", "Collapse this line's disassembly"),
                                 )
                                 .clicked();
                             } else {
@@ -2212,14 +2349,14 @@ fn render_inspector(ui: &mut Ui, state: &mut DebugPluginState) {
             ui,
             &mut state.inspector_tab,
             InspectorTab::CallStack,
-            "调用栈",
+            tr!("调用栈", "Call stack"),
             72.0,
         );
         stable_selectable_value(
             ui,
             &mut state.inspector_tab,
             InspectorTab::StackMemory,
-            "栈内存",
+            tr!("栈内存", "Stack memory"),
             72.0,
         );
     });
@@ -2232,7 +2369,7 @@ fn render_inspector(ui: &mut Ui, state: &mut DebugPluginState) {
 
 fn render_registers_panel(ui: &mut Ui, state: &DebugPluginState) {
     ui.horizontal(|ui| {
-        ui.strong("寄存器");
+        ui.strong(tr!("寄存器", "Registers"));
         ui.small(format!("{} registers", state.snapshot.registers.len()));
     });
     ui.separator();
@@ -2274,7 +2411,7 @@ fn render_registers(ui: &mut Ui, state: &DebugPluginState) {
                 painter.text(
                     value_rect.left_center(),
                     egui::Align2::LEFT_CENTER,
-                    register.value.as_deref().unwrap_or("不可用"),
+                    register.value.as_deref().unwrap_or(tr!("不可用", "N/A")),
                     font,
                     ui.visuals().text_color(),
                 );
@@ -2290,14 +2427,17 @@ fn render_stack_memory(ui: &mut Ui, state: &DebugPluginState) {
                 ui.monospace(format!("0x{:08X}  0x{:08X}", word.address, word.value));
             }
             if state.snapshot.stack_memory.is_empty() {
-                ui.label("目标暂停后显示 SP 附近的原始栈内存");
+                ui.label(tr!(
+                    "目标暂停后显示 SP 附近的原始栈内存",
+                    "Raw stack memory around SP appears once the target pauses."
+                ));
             }
         });
 }
 
 fn render_locals(ui: &mut Ui, state: &mut DebugPluginState) {
     ui.horizontal(|ui| {
-        ui.strong("局部变量");
+        ui.strong(tr!("局部变量", "Local variables"));
         ui.small(format!("frame #{}", state.snapshot.selected_frame));
     });
     ui.separator();
@@ -2307,7 +2447,10 @@ fn render_locals(ui: &mut Ui, state: &mut DebugPluginState) {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             render_variable_children(ui, state, 0, 0);
             if state.snapshot.variables.is_empty() {
-                ui.label("当前栈帧没有可用的局部变量");
+                ui.label(tr!(
+                    "当前栈帧没有可用的局部变量",
+                    "No local variables available in the current stack frame."
+                ));
             }
         });
 }
@@ -2331,7 +2474,14 @@ fn render_variable_children(
             ui.add_space(depth as f32 * 12.0);
             if variable.has_children {
                 let expanded = state.expanded_variables.contains(&variable.reference);
-                if compact_expander(ui, expanded, "展开变量", "收起变量").clicked() {
+                if compact_expander(
+                    ui,
+                    expanded,
+                    tr!("展开变量", "Expand variable"),
+                    tr!("收起变量", "Collapse variable"),
+                )
+                .clicked()
+                {
                     if expanded {
                         state.expanded_variables.remove(&variable.reference);
                     } else {
@@ -2364,9 +2514,12 @@ fn render_variable_children(
                 let submit = ui
                     .add_enabled(
                         !state.command_pending,
-                        egui::Button::new("写").min_size(egui::vec2(28.0, 20.0)),
+                        egui::Button::new(tr!("写", "Write")).min_size(egui::vec2(28.0, 20.0)),
                     )
-                    .on_hover_text("写入局部变量；也可按 Enter")
+                    .on_hover_text(tr!(
+                        "写入局部变量；也可按 Enter",
+                        "Write the local variable; you can also press Enter"
+                    ))
                     .clicked();
                 if enter || submit {
                     commit_value = Some(edit.clone());
@@ -3505,6 +3658,9 @@ mod tests {
 
     #[test]
     fn status_labels_the_actual_step_execution_method() {
+        // 文案随界面语言变化，这里固定为中文，避免默认语言调整后测试失效。
+        crate::i18n::set_lang(crate::i18n::Lang::Zh);
+
         assert_eq!(step_method_label(None), "步进: —");
         assert_eq!(
             step_method_label(Some(crate::model::StepExecutionMethod::SingleStep)),

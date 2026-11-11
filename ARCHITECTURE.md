@@ -31,6 +31,7 @@ DebugPlugin <── DebugSnapshot <───────────────
 src/
 ├── main.rs
 ├── app.rs                     # UI shell、插件动作和 Worker 事件编排
+├── i18n.rs                    # 中英双语：Lang、全局当前语言、tr! 宏
 ├── dwarf/
 │   ├── extract.rs             # 静态变量 ELF/DWARF 解析
 │   └── types.rs               # 静态变量树和 Extend 类型
@@ -52,6 +53,27 @@ src/
     ├── debug_plugin/
     └── variable_tree_panel.rs # 共享 ELF 入口及静态变量树
 ```
+
+## 国际化（中英双语）
+
+界面语言由 `src/i18n.rs` 的进程级 `Lang` 决定：默认简体中文，可在控制栏切换，
+并随“保存配置”写入 JSON 的 `lang` 字段（旧配置缺该字段时回退中文）。
+所有面向用户的文案在调用点双写，不维护 key 文件：
+
+```rust
+ui.button(tr!("采集", "Acquire"));
+ui.label(tr!("已采集 {} 个变量", "Collected {} variables", count));
+```
+
+约定：
+
+- `tr!` 的静态分支返回 `&'static str`，可直接用于要求 `'static` 的签名（例如
+  `MemRWPlugin::title`），零分配；带参数时返回 `String`。
+- 静态分支禁止出现 `{`：需要插值必须显式传参，漏传会被编译期断言拦下。
+- 只翻译界面文案。egui `Id`、`from_id_salt`、JSON 键、`match` 模式、
+  `contains` 判断、SVD/DWARF 名字、单位和协议名保持原样。
+- 语言状态是进程级的，后台线程也可以直接使用 `tr!`；目前
+  `probe/worker.rs` 等后台诊断消息仍是中文，属于后续工作。
 
 ## 插件边界
 

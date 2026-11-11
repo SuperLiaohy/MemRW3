@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{RegisterData, RegisterReadRequest, RegisterWriteRequest};
 use crate::svd::{SvdField, SvdPeripheral, SvdRegister, SvdTree, load_svd};
+use crate::tr;
 use crate::ui::plugin::{PluginAction, ToastLevel};
 use crate::ui::theme;
 
@@ -95,7 +96,11 @@ impl SvdPanelState {
         let result = match task.receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("SVD 解析线程意外结束".to_owned()),
+            Err(TryRecvError::Disconnected) => Err(tr!(
+                "SVD 解析线程意外结束",
+                "The SVD parsing thread ended unexpectedly."
+            )
+            .to_owned()),
         };
         self.task = None;
         match result {
@@ -164,7 +169,11 @@ impl SvdPanelState {
                     .and_then(|last| interval.checked_sub(now.saturating_duration_since(last)));
                 if remaining.is_none() {
                     let Ok(size_bytes) = register_size_bytes(register.size_bits) else {
-                        runtime.value = Some(Err("仅支持 1–64 bit 寄存器".to_owned()));
+                        runtime.value = Some(Err(tr!(
+                            "仅支持 1–64 bit 寄存器",
+                            "Only 1–64 bit registers are supported."
+                        )
+                        .to_owned()));
                         continue;
                     };
                     requests.push(RegisterReadRequest {
@@ -253,15 +262,22 @@ pub fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<PluginAct
     }
 
     ui.horizontal(|ui| {
-        ui.heading(RichText::new("SVD 寄存器").size(15.0));
+        ui.heading(RichText::new(tr!("SVD 寄存器", "SVD Registers")).size(15.0));
         ui.label(
-            RichText::new(format!("已勾选 {}", state.selected_register_count()))
-                .size(12.0)
-                .color(theme::palette(ui).accent_hover),
+            RichText::new(tr!(
+                "已勾选 {}",
+                "{} selected",
+                state.selected_register_count()
+            ))
+            .size(12.0)
+            .color(theme::palette(ui).accent_hover),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add_enabled(state.task.is_none(), egui::Button::new("加载 SVD"))
+                .add_enabled(
+                    state.task.is_none(),
+                    egui::Button::new(tr!("加载 SVD", "Load SVD")),
+                )
                 .clicked()
                 && let Some(path) = crate::ui::file_dialog()
                     .add_filter("CMSIS-SVD", &["svd", "xml"])
@@ -270,7 +286,10 @@ pub fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<PluginAct
                 state.load_path(path);
             }
             if ui
-                .add_enabled(state.tree.is_some(), egui::Button::new("全部折叠"))
+                .add_enabled(
+                    state.tree.is_some(),
+                    egui::Button::new(tr!("全部折叠", "Collapse All")),
+                )
                 .clicked()
             {
                 state.collapse_all();
@@ -287,7 +306,10 @@ pub fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<PluginAct
     }
     let search_response = ui.add(
         egui::TextEdit::singleline(&mut state.search_input)
-            .hint_text("输入顶层外设名称，按 Enter 搜索...")
+            .hint_text(tr!(
+                "输入顶层外设名称，按 Enter 搜索...",
+                "Enter a top-level peripheral name, then press Enter to search..."
+            ))
             .desired_width(f32::INFINITY),
     );
     if search_response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
@@ -296,7 +318,7 @@ pub fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<PluginAct
     if state.task.is_some() {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("正在解析 SVD...");
+            ui.label(tr!("正在解析 SVD...", "Parsing SVD..."));
         });
     }
     if let Some(error) = &state.error {
@@ -309,7 +331,11 @@ pub fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<PluginAct
             ui.vertical_centered(|ui| {
                 ui.add_space(35.0);
                 ui.label(
-                    RichText::new("加载 SVD 文件以浏览外设寄存器").color(theme::muted_text(ui)),
+                    RichText::new(tr!(
+                        "加载 SVD 文件以浏览外设寄存器",
+                        "Load an SVD file to browse peripheral registers"
+                    ))
+                    .color(theme::muted_text(ui)),
                 );
             });
         }
@@ -317,8 +343,9 @@ pub fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<PluginAct
     };
 
     ui.label(
-        RichText::new(format!(
+        RichText::new(tr!(
             "{} · {} 个外设",
+            "{} · {} peripherals",
             tree.device_name,
             tree.peripherals.len()
         ))
@@ -395,9 +422,12 @@ fn render_register(
             .show_header(ui, |ui| {
                 ui.add_enabled(readable, egui::Checkbox::without_text(&mut runtime.enabled))
                     .on_hover_text(if readable {
-                        "勾选后按设定频率读取"
+                        tr!(
+                            "勾选后按设定频率读取",
+                            "Check to read at the configured rate"
+                        )
                     } else {
-                        "该寄存器不可读"
+                        tr!("该寄存器不可读", "This register is not readable")
                     });
                 ui.label(
                     RichText::new(format!("{}  0x{:08X}", register.name, register.address))
@@ -411,7 +441,10 @@ fn render_register(
                             .suffix(" Hz")
                             .speed(0.25),
                     )
-                    .on_hover_text("独立寄存器读取频率（1–30 Hz）");
+                    .on_hover_text(tr!(
+                        "独立寄存器读取频率（1–30 Hz）",
+                        "Per-register read rate (1–30 Hz)"
+                    ));
                 }
                 let value = register_value_text(runtime);
                 let response = ui.label(RichText::new(value).monospace().size(11.0));
@@ -432,7 +465,7 @@ fn render_register(
                 }
                 if register.fields.is_empty() {
                     ui.label(
-                        RichText::new("无字段定义")
+                        RichText::new(tr!("无字段定义", "No fields defined"))
                             .size(10.5)
                             .color(theme::muted_text(ui)),
                     );
@@ -453,13 +486,13 @@ fn render_register_write(
     actions: &mut Vec<PluginAction>,
 ) {
     ui.horizontal(|ui| {
-        ui.label("写入:");
+        ui.label(tr!("写入:", "Write:"));
         let response = ui.add(
             egui::TextEdit::singleline(&mut runtime.write_text)
-                .hint_text("0x... 或十进制")
+                .hint_text(tr!("0x... 或十进制", "0x... or decimal"))
                 .desired_width(130.0),
         );
-        let submit = ui.button("写入").clicked()
+        let submit = ui.button(tr!("写入", "Write")).clicked()
             || (response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
         if !submit {
             return;
@@ -570,7 +603,11 @@ fn register_size_bytes(size_bits: Option<u32>) -> Result<u8, String> {
         9..=16 => Ok(2),
         17..=32 => Ok(4),
         33..=64 => Ok(8),
-        bits => Err(format!("不支持 {bits} bit 寄存器")),
+        bits => Err(tr!(
+            "不支持 {} bit 寄存器",
+            "{} bit registers are not supported.",
+            bits
+        )),
     }
 }
 
@@ -585,7 +622,7 @@ fn min_duration(current: Option<Duration>, candidate: Duration) -> Option<Durati
 fn register_value_text(runtime: &RegisterRuntime) -> String {
     match &runtime.value {
         Some(Ok(value)) => format!("= 0x{value:X}"),
-        Some(Err(_)) => "= 读取失败".to_owned(),
+        Some(Err(_)) => tr!("= 读取失败", "= read failed").to_owned(),
         None => "= —".to_owned(),
     }
 }
@@ -593,23 +630,40 @@ fn register_value_text(runtime: &RegisterRuntime) -> String {
 fn parse_register_value(text: &str, size_bytes: u8) -> Result<u64, String> {
     let text = text.trim();
     if text.is_empty() {
-        return Err("请输入寄存器值".to_owned());
+        return Err(tr!("请输入寄存器值", "Please enter a register value.").to_owned());
     }
     let value = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16)
     } else {
         text.parse::<u64>()
     }
-    .map_err(|_| format!("无法解析寄存器值: {text}"))?;
+    .map_err(|_| {
+        tr!(
+            "无法解析寄存器值: {}",
+            "Cannot parse register value: {}",
+            text
+        )
+    })?;
     let max = match size_bytes {
         1 => u64::from(u8::MAX),
         2 => u64::from(u16::MAX),
         4 => u64::from(u32::MAX),
         8 => u64::MAX,
-        _ => return Err(format!("不支持 {size_bytes} 字节寄存器")),
+        _ => {
+            return Err(tr!(
+                "不支持 {} 字节寄存器",
+                "{} byte registers are not supported.",
+                size_bytes
+            ));
+        }
     };
     if value > max {
-        return Err(format!("值 0x{value:X} 超出 {size_bytes} 字节范围"));
+        return Err(tr!(
+            "值 0x{:X} 超出 {} 字节范围",
+            "Value 0x{:X} is out of range for {} bytes.",
+            value,
+            size_bytes
+        ));
     }
     Ok(value)
 }

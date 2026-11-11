@@ -9,6 +9,7 @@ use super::tree::{CheckState, SavedTableLeaf, SavedTableNode, TableNode};
 use crate::dwarf::types::ExtendType;
 use crate::model::VariablePool;
 use crate::model::VariableReadClass;
+use crate::tr;
 use crate::ui::plugin::{
     MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, ToastLevel,
     VariableCandidate, temp_text_value,
@@ -70,7 +71,7 @@ impl MemRWPlugin for TablePluginState {
     }
 
     fn title(&self) -> &'static str {
-        "Table 变量与寄存器"
+        tr!("Table 变量与寄存器", "Table Variables and Registers")
     }
 
     fn viewport_size(&self) -> egui::Vec2 {
@@ -154,10 +155,10 @@ impl MemRWPlugin for TablePluginState {
         let mut display_name = temp_text_value(ui, name_id, name_default_id, default_name);
 
         ui.horizontal(|ui| {
-            ui.label("显示名:");
+            ui.label(tr!("显示名:", "Display name:"));
             ui.text_edit_singleline(&mut display_name);
         });
-        let added = ui.button("添加到 Table").clicked();
+        let added = ui.button(tr!("添加到 Table", "Add to Table")).clicked();
 
         ui.data_mut(|data| data.insert_temp(name_id, display_name.clone()));
         if !added {
@@ -165,7 +166,11 @@ impl MemRWPlugin for TablePluginState {
         }
         let candidate = candidate()?;
         if self.roots.iter().any(|root| root.matches_root(&candidate)) {
-            return Err(format!("{} 已添加到 Table", candidate.name));
+            return Err(tr!(
+                "{} 已添加到 Table",
+                "{} is already added to Table.",
+                candidate.name
+            ));
         }
 
         match TableNode::from_candidate(&candidate, display_name, pool, &mut self.next_node_id) {
@@ -255,16 +260,21 @@ fn table_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &VariablePool) -
 fn render_variable_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &VariablePool) -> bool {
     let mut open_tree = false;
     ui.horizontal(|ui| {
-        ui.heading(RichText::new("变量监控").size(15.0));
+        ui.heading(RichText::new(tr!("变量监控", "Variables")).size(15.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("打开变量树").clicked() {
+            if ui.button(tr!("打开变量树", "Open Variable Tree")).clicked() {
                 open_tree = true;
             }
             let leaf_count = state.roots.iter().map(TableNode::leaf_count).sum::<usize>();
             ui.label(
-                RichText::new(format!("{} 组 / {} 个变量", state.roots.len(), leaf_count))
-                    .size(10.5)
-                    .color(theme::muted_text(ui)),
+                RichText::new(tr!(
+                    "{} 组 / {} 个变量",
+                    "{} groups / {} variables",
+                    state.roots.len(),
+                    leaf_count
+                ))
+                .size(10.5)
+                .color(theme::muted_text(ui)),
             );
         });
     });
@@ -272,25 +282,31 @@ fn render_variable_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &Varia
         ui.add_space(38.0);
         ui.add_sized(
             [180.0, 18.0],
-            egui::Label::new(RichText::new("名称").strong()),
+            egui::Label::new(RichText::new(tr!("名称", "Name")).strong()),
         );
         ui.add_sized(
             [135.0, 18.0],
-            egui::Label::new(RichText::new("当前值").strong()),
+            egui::Label::new(RichText::new(tr!("当前值", "Current Value")).strong()),
         );
         ui.add_sized(
             [75.0, 18.0],
-            egui::Label::new(RichText::new("刷新频率").strong()),
+            egui::Label::new(RichText::new(tr!("刷新频率", "Refresh Rate")).strong()),
         );
-        ui.label(RichText::new("写入").strong());
+        ui.label(RichText::new(tr!("写入", "Write")).strong());
     });
     ui.separator();
 
     if state.roots.is_empty() {
         ui.vertical_centered(|ui| {
             ui.add_space(45.0);
-            ui.label(RichText::new("暂无变量、结构体或数组").color(theme::muted_text(ui)));
-            if ui.button("打开变量树").clicked() {
+            ui.label(
+                RichText::new(tr!(
+                    "暂无变量、结构体或数组",
+                    "No variables, structs, or arrays"
+                ))
+                .color(theme::muted_text(ui)),
+            );
+            if ui.button(tr!("打开变量树", "Open Variable Tree")).clicked() {
                 open_tree = true;
             }
         });
@@ -390,14 +406,17 @@ fn render_node(
                     .speed(1)
                     .suffix(" Hz"),
             )
-            .on_hover_text("仅控制 Table 当前值文本的刷新频率，不改变底层采集率");
+            .on_hover_text(tr!(
+                "仅控制 Table 当前值文本的刷新频率，不改变底层采集率",
+                "Only controls how often the Table current-value text refreshes; it does not change the underlying acquisition rate."
+            ));
             ui.add(
                 egui::TextEdit::singleline(&mut leaf.edit_buffer)
                     .id(egui::Id::new(("table_write", node.id)))
                     .desired_width(72.0)
                     .font(egui::TextStyle::Monospace),
             );
-            if ui.small_button("写").clicked() {
+            if ui.small_button(tr!("写", "Write")).clicked() {
                 if let Some(variable) = pool.get(leaf.variable_id) {
                     match validate_write(&leaf.edit_buffer, &variable.ext_type) {
                         Ok(value) => pending_writes.push((leaf.variable_id, value)),
@@ -409,7 +428,7 @@ fn render_node(
             ui.add_sized(
                 [135.0, 20.0],
                 egui::Label::new(
-                    RichText::new(format!("{} 个变量", node.leaf_count()))
+                    RichText::new(tr!("{} 个变量", "{} variables", node.leaf_count()))
                         .size(10.5)
                         .color(theme::muted_text(ui)),
                 ),
@@ -419,7 +438,7 @@ fn render_node(
 
         if is_root
             && ui
-                .small_button(RichText::new("删除").color(theme::danger_text(ui)))
+                .small_button(RichText::new(tr!("删除", "Delete")).color(theme::danger_text(ui)))
                 .clicked()
         {
             remove = true;
@@ -446,47 +465,53 @@ fn render_node(
 fn validate_write(input: &str, ext_type: &ExtendType) -> Result<u64, String> {
     let value = input.trim();
     if value.is_empty() {
-        return Err("请输入值".to_owned());
+        return Err(tr!("请输入值", "Please enter a value.").to_owned());
     }
     match ext_type {
         ExtendType::U8 => value
             .parse::<u8>()
             .map(u64::from)
-            .map_err(|_| "超出 u8 范围 (0-255)".to_owned()),
+            .map_err(|_| tr!("超出 u8 范围 (0-255)", "Out of u8 range (0-255)").to_owned()),
         ExtendType::I8 => value
             .parse::<i8>()
             .map(|value| value as u64)
-            .map_err(|_| "超出 i8 范围 (-128~127)".to_owned()),
+            .map_err(|_| tr!("超出 i8 范围 (-128~127)", "Out of i8 range (-128..127)").to_owned()),
         ExtendType::U16 => value
             .parse::<u16>()
             .map(u64::from)
-            .map_err(|_| "超出 u16 范围".to_owned()),
+            .map_err(|_| tr!("超出 u16 范围", "Out of u16 range").to_owned()),
         ExtendType::I16 => value
             .parse::<i16>()
             .map(|value| value as u64)
-            .map_err(|_| "超出 i16 范围".to_owned()),
+            .map_err(|_| tr!("超出 i16 范围", "Out of i16 range").to_owned()),
         ExtendType::U32 => value
             .parse::<u32>()
             .map(u64::from)
-            .map_err(|_| "超出 u32 范围".to_owned()),
+            .map_err(|_| tr!("超出 u32 范围", "Out of u32 range").to_owned()),
         ExtendType::I32 => value
             .parse::<i32>()
             .map(|value| value as u64)
-            .map_err(|_| "超出 i32 范围".to_owned()),
-        ExtendType::U64 => value.parse::<u64>().map_err(|_| "超出 u64 范围".to_owned()),
+            .map_err(|_| tr!("超出 i32 范围", "Out of i32 range").to_owned()),
+        ExtendType::U64 => value
+            .parse::<u64>()
+            .map_err(|_| tr!("超出 u64 范围", "Out of u64 range").to_owned()),
         ExtendType::I64 => value
             .parse::<i64>()
             .map(|value| value as u64)
-            .map_err(|_| "超出 i64 范围".to_owned()),
+            .map_err(|_| tr!("超出 i64 范围", "Out of i64 range").to_owned()),
         ExtendType::Float => value
             .parse::<f32>()
             .map(|value| u64::from(value.to_bits()))
-            .map_err(|_| "无效的 float".to_owned()),
+            .map_err(|_| tr!("无效的 float", "Invalid float").to_owned()),
         ExtendType::Double => value
             .parse::<f64>()
             .map(f64::to_bits)
-            .map_err(|_| "无效的 double".to_owned()),
-        ExtendType::Other => Err("Other 类型不支持写入".to_owned()),
+            .map_err(|_| tr!("无效的 double", "Invalid double").to_owned()),
+        ExtendType::Other => Err(tr!(
+            "Other 类型不支持写入",
+            "Writing is not supported for the Other type."
+        )
+        .to_owned()),
     }
 }
 

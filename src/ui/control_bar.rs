@@ -1,4 +1,6 @@
 use crate::app::MemRW3App;
+use crate::i18n::{self, Lang};
+use crate::tr;
 use crate::ui::theme;
 use eframe::egui::{self, RichText, Ui};
 use std::sync::atomic::Ordering;
@@ -29,19 +31,26 @@ pub fn control_bar(ui: &mut Ui, app: &mut MemRW3App) {
                 ui.separator();
                 flash_button(ui, app);
                 ui.separator();
-                if ui.button(RichText::new("保存").size(12.0)).clicked() {
+                if ui
+                    .button(RichText::new(tr!("保存", "Save")).size(12.0))
+                    .clicked()
+                {
                     app.save_config();
                 }
                 ui.add_enabled_ui(
                     !app.session.is_running() && !app.session.connected && !app.is_flashing(),
                     |ui| {
-                        if ui.button(RichText::new("加载").size(12.0)).clicked() {
+                        if ui
+                            .button(RichText::new(tr!("加载", "Load")).size(12.0))
+                            .clicked()
+                        {
                             app.load_config();
                         }
                     },
                 );
                 ui.separator();
                 theme_button(ui);
+                language_button(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     sampling_status(ui, app);
                 });
@@ -56,19 +65,41 @@ pub fn control_bar(ui: &mut Ui, app: &mut MemRW3App) {
 fn theme_button(ui: &mut Ui) {
     let preference = ui.ctx().options(|options| options.theme_preference);
     let label = match preference {
-        egui::ThemePreference::Dark => "🌙 深色",
-        egui::ThemePreference::Light => "☀ 浅色",
-        egui::ThemePreference::System => "💻 系统",
+        egui::ThemePreference::Dark => tr!("🌙 深色", "🌙 Dark"),
+        egui::ThemePreference::Light => tr!("☀ 浅色", "☀ Light"),
+        egui::ThemePreference::System => tr!("💻 系统", "💻 System"),
     };
     if ui
         .add_sized(
             [76.0, 22.0],
             egui::Button::new(RichText::new(label).size(12.0)),
         )
-        .on_hover_text("切换深色、浅色或跟随系统主题")
+        .on_hover_text(tr!(
+            "切换深色、浅色或跟随系统主题",
+            "Switch between dark, light, or system theme"
+        ))
         .clicked()
     {
         theme::set_theme_preference(ui.ctx(), theme::next_theme_preference(preference));
+        ui.ctx().request_repaint();
+    }
+}
+
+fn language_button(ui: &mut Ui) {
+    let lang = i18n::lang();
+    let (label, hint) = match lang {
+        Lang::Zh => ("🌐 EN", "切换到英文界面 / Switch to English"),
+        Lang::En => ("🌐 中", "Switch to Chinese / 切换到中文界面"),
+    };
+    if ui
+        .add_sized(
+            [52.0, 22.0],
+            egui::Button::new(RichText::new(label).size(12.0)),
+        )
+        .on_hover_text(hint)
+        .clicked()
+    {
+        i18n::set_lang(lang.other());
         ui.ctx().request_repaint();
     }
 }
@@ -112,7 +143,7 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                 .unwrap_or(&Vec::new())
                 .is_empty()
             {
-                "未检测到 Probe".to_string()
+                tr!("未检测到 Probe", "No probe detected").to_string()
             } else {
                 app.session
                     .cached_probe_list
@@ -137,14 +168,14 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
             })
             .show(ui, |ui| {
                 // --- 标题部分 ---
-                ui.heading("Probe 设置");
+                ui.heading(tr!("Probe 设置", "Probe settings"));
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(8.0);
 
                 // --- 芯片搜索与列表部分 ---
                 ui.horizontal(|ui| {
-                    ui.label("MCU 型号:");
+                    ui.label(tr!("MCU 型号:", "MCU:"));
                     ui.label(egui::RichText::new(&app.session.edit_chip).strong());
                 });
                 ui.add_space(4.0);
@@ -153,7 +184,7 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                 ui.add_sized(
                     [ui.available_width(), 20.0],
                     egui::TextEdit::singleline(&mut search)
-                        .hint_text("搜索过滤...")
+                        .hint_text(tr!("搜索过滤...", "Filter..."))
                         .id(search_id),
                 );
                 ctx.data_mut(|d| d.insert_temp(search_id, search.clone()));
@@ -208,7 +239,7 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                     .spacing([16.0, 10.0]) // 增加一点行列间距
                     .min_col_width(70.0) // 保证左侧 Label 宽度一致
                     .show(ui, |ui| {
-                        ui.label("协议:");
+                        ui.label(tr!("协议:", "Protocol:"));
                         egui::ComboBox::from_id_salt("protocol_combo")
                             .selected_text(&app.session.edit_protocol)
                             .width(ui.available_width()) // 下拉框占满右侧剩余宽度
@@ -223,7 +254,7 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                             });
                         ui.end_row();
 
-                        ui.label("速度 (kHz):");
+                        ui.label(tr!("速度 (kHz):", "Speed (kHz):"));
                         ui.add(
                             egui::Slider::new(&mut app.session.edit_speed, 100..=20000)
                                 .text("kHz")
@@ -231,9 +262,9 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                         );
                         ui.end_row();
 
-                        ui.label("Probe 设备:");
+                        ui.label(tr!("Probe 设备:", "Probe:"));
                         egui::Frame::NONE.inner_margin(2.0).show(ui, |ui| {
-                            if ui.button("🔄 刷新").clicked() {
+                            if ui.button(tr!("🔄 刷新", "🔄 Refresh")).clicked() {
                                 app.session.cached_probe_list = Some(
                                     probe_rs::probe::list::Lister::new()
                                         .list_all()
@@ -259,7 +290,10 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                                         .unwrap_or(&Vec::new())
                                         .is_empty()
                                     {
-                                        ui.label("(无可用设备, 请插入调试器)");
+                                        ui.label(tr!(
+                                            "(无可用设备, 请插入调试器)",
+                                            "(No device available, plug in a probe)"
+                                        ));
                                     } else {
                                         for name in app
                                             .session
@@ -286,12 +320,12 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                 // --- 底部按钮部分 ---
                 // 4. 使用从右向左的布局，让“确定/取消”按钮靠右对齐
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("确定").clicked() {
+                    if ui.button(tr!("确定", "OK")).clicked() {
                         confirm = true;
                         app.session.show_probe_settings = false;
                     }
                     ui.add_space(8.0); // 两个按钮之间的间距
-                    if ui.button("取消").clicked() {
+                    if ui.button(tr!("取消", "Cancel")).clicked() {
                         app.session.show_probe_settings = false;
                     }
                 });
@@ -315,9 +349,9 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
 
 fn connect_button(ui: &mut Ui, app: &mut MemRW3App) {
     let label = if app.session.connected {
-        "断开"
+        tr!("断开", "Disconnect")
     } else {
-        "连接"
+        tr!("连接", "Connect")
     };
     if ui
         .add_enabled(
@@ -333,7 +367,9 @@ fn connect_button(ui: &mut Ui, app: &mut MemRW3App) {
 fn settings_button(ui: &mut Ui, app: &mut MemRW3App) {
     ui.add_enabled_ui(!app.session.connected, |ui| {
         if ui
-            .add(egui::Button::new(RichText::new("⚙ 设置").size(13.0)))
+            .add(egui::Button::new(
+                RichText::new(tr!("⚙ 设置", "⚙ Settings")).size(13.0),
+            ))
             .clicked()
         {
             app.session.show_probe_settings = true;
@@ -346,13 +382,13 @@ fn run_control(ui: &mut Ui, app: &mut MemRW3App) {
     let enabled = app.session.connected && !target_halted && !app.is_flashing();
     let running = app.session.is_running();
     let label = if target_halted {
-        "断点中"
+        tr!("断点中", "Halted")
     } else if !enabled {
-        "开始"
+        tr!("开始", "Start")
     } else if running {
-        "暂停"
+        tr!("暂停", "Pause")
     } else {
-        "开始"
+        tr!("开始", "Start")
     };
     let resp = if enabled {
         let colors = theme::palette(ui);
@@ -400,7 +436,7 @@ fn control_bar_appearance(
 
 fn delay_slider(ui: &mut Ui, app: &mut MemRW3App) {
     ui.add_enabled_ui(!app.session.is_running(), |ui| {
-        ui.label(RichText::new("延迟:").size(12.0));
+        ui.label(RichText::new(tr!("延迟:", "Delay:")).size(12.0));
         let mut val = app.session.config.delay_us.load(Ordering::Acquire) as f64;
         if ui
             .add(
@@ -433,15 +469,21 @@ fn flash_button(ui: &mut Ui, app: &mut MemRW3App) {
     let response = ui
         .add_enabled(
             app.session.connected && !app.is_flashing(),
-            egui::Button::new(RichText::new("烧录固件").size(12.0)),
+            egui::Button::new(RichText::new(tr!("烧录固件", "Flash firmware")).size(12.0)),
         )
-        .on_hover_text("支持 ELF/AXF、HEX、BIN 和 UF2；BIN 自动使用目标启动 Flash 基址");
+        .on_hover_text(tr!(
+            "支持 ELF/AXF、HEX、BIN 和 UF2；BIN 自动使用目标启动 Flash 基址",
+            "Supports ELF/AXF, HEX, BIN and UF2; BIN uses the target's boot Flash base address"
+        ));
 
     if !response.clicked() {
         return;
     }
     let Some(path) = crate::ui::file_dialog()
-        .add_filter("固件", &["elf", "axf", "out", "hex", "ihex", "bin", "uf2"])
+        .add_filter(
+            tr!("固件", "Firmware"),
+            &["elf", "axf", "out", "hex", "ihex", "bin", "uf2"],
+        )
         .add_filter("ELF/AXF", &["elf", "axf", "out"])
         .add_filter("Intel HEX", &["hex", "ihex"])
         .add_filter("Binary", &["bin"])
@@ -453,9 +495,10 @@ fn flash_button(ui: &mut Ui, app: &mut MemRW3App) {
 
     let confirmed = crate::ui::message_dialog()
         .set_level(rfd::MessageLevel::Warning)
-        .set_title("确认烧录固件")
-        .set_description(format!(
+        .set_title(tr!("确认烧录固件", "Confirm firmware flash"))
+        .set_description(tr!(
             "将 {} 烧录到 {}。此操作会修改目标芯片的 Flash，是否继续？",
+            "Flash {} to {}? This modifies the target's Flash. Continue?",
             path.display(),
             app.session.config.probe_chip
         ))
@@ -496,9 +539,9 @@ fn sampling_status(ui: &mut Ui, app: &MemRW3App) {
 
 fn acquisition_status(ui: &mut Ui, running: bool, colors: theme::Palette) -> egui::Response {
     let (text, color) = if running {
-        ("采集中", colors.success)
+        (tr!("采集中", "Acquiring"), colors.success)
     } else {
-        ("已暂停", colors.warning)
+        (tr!("已暂停", "Paused"), colors.warning)
     };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;

@@ -1,4 +1,5 @@
 use crate::dwarf::types::{ExtendConfig, ExtendType, TreeNode, extend_type_label};
+use crate::tr;
 use crate::ui::theme;
 use eframe::egui::{self, ComboBox, RichText, TextEdit, Ui};
 
@@ -9,7 +10,7 @@ pub fn vari_properties_ui(
     allow_composite: bool,
     add_config_ui: impl FnOnce(&mut Ui, &str, &ExtendConfig) -> bool,
 ) -> bool {
-    ui.heading("属性");
+    ui.heading(tr!("属性", "Properties"));
     ui.separator();
 
     let mut return_val = false;
@@ -135,17 +136,23 @@ pub fn vari_properties_ui(
             let composite = !node.children.is_empty();
             if config.ext_type == ExtendType::Other && !(allow_composite && composite) {
                 ui.label(
-                    RichText::new("当前类型不可添加到该插件")
-                        .color(theme::danger_text(ui))
-                        .size(12.0),
+                    RichText::new(tr!(
+                        "当前类型不可添加到该插件",
+                        "This type cannot be added to this plugin"
+                    ))
+                    .color(theme::danger_text(ui))
+                    .size(12.0),
                 );
             } else {
                 let final_name = format!("{} @ 0x{:X}", config.name, config.address);
                 if config.ext_type == ExtendType::Other {
                     ui.label(
-                        RichText::new("将递归添加所有可读取字段；数组会展开全部元素")
-                            .color(theme::muted_text(ui))
-                            .size(11.0),
+                        RichText::new(tr!(
+                            "将递归添加所有可读取字段；数组会展开全部元素",
+                            "Recursively adds every readable field; arrays expand to all elements"
+                        ))
+                        .color(theme::muted_text(ui))
+                        .size(11.0),
                     );
                 }
                 return_val = add_config_ui(ui, &final_name, config);

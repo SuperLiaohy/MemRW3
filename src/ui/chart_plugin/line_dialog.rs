@@ -1,5 +1,6 @@
 use super::legend::preset_colors;
 use crate::dwarf::types::ExtendType;
+use crate::tr;
 use crate::ui::theme;
 use eframe::egui::{self, Color32, RichText, Ui};
 
@@ -26,13 +27,13 @@ pub fn line_dialog_ui(
         .num_columns(2)
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
-            ui.label("曲线名称:");
+            ui.label(tr!("曲线名称:", "Curve name:"));
             ui.text_edit_singleline(curve_name);
             ui.end_row();
-            ui.label("颜色:");
+            ui.label(tr!("颜色:", "Color:"));
             color_pick(ui, color);
             ui.end_row();
-            ui.label("缓冲区:");
+            ui.label(tr!("缓冲区:", "Buffer:"));
             ui.add_enabled_ui(!running, |ui| {
                 ui.add(
                     egui::Slider::new(buffer_size, 1000..=50000)
@@ -41,27 +42,27 @@ pub fn line_dialog_ui(
                 );
             });
             ui.end_row();
-            ui.label("可见:");
+            ui.label(tr!("可见:", "Visible:"));
             ui.checkbox(visible, "");
             ui.end_row();
 
             ui.separator();
-            ui.label(RichText::new("变量属性").strong());
+            ui.label(RichText::new(tr!("变量属性", "Variable properties")).strong());
             ui.end_row();
 
-            ui.label("名称:");
+            ui.label(tr!("名称:", "Name:"));
             ui.label(ext_name);
             ui.end_row();
 
-            ui.label("地址:");
+            ui.label(tr!("地址:", "Address:"));
             ui.label(format!("0x{:X}", ext_address));
             ui.end_row();
 
-            ui.label("类型:");
+            ui.label(tr!("类型:", "Type:"));
             ui.label(extend_type_label(ext_type));
             ui.end_row();
 
-            ui.label("大小:");
+            ui.label(tr!("大小:", "Size:"));
             ui.label(ext_size.to_string());
             ui.end_row();
         });
@@ -72,17 +73,17 @@ pub fn line_dialog_ui(
     ui.horizontal(|ui| {
         ui.add_enabled_ui(!logging_active, |ui| {
             if ui
-                .button(RichText::new("删除").color(theme::danger_text(ui)))
+                .button(RichText::new(tr!("删除", "Delete")).color(theme::danger_text(ui)))
                 .clicked()
             {
                 result = Some(DialogAction::Delete);
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("确定").clicked() {
+            if ui.button(tr!("确定", "OK")).clicked() {
                 result = Some(DialogAction::Confirm);
             }
-            if ui.button("取消").clicked() {
+            if ui.button(tr!("取消", "Cancel")).clicked() {
                 result = Some(DialogAction::Cancel);
             }
         });
