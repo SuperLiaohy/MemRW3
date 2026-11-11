@@ -30,7 +30,15 @@ DebugPlugin <── DebugSnapshot <───────────────
 ```text
 src/
 ├── main.rs
-├── app.rs                     # UI shell、插件动作和 Worker 事件编排
+├── app/                       # 应用编排
+│   ├── mod.rs                 # MemRW3App 结构与构造
+│   ├── probe.rs               # 连接/复位、Worker 事件
+│   ├── acquisition.rs         # 采集控制、变量写入、槽位重建
+│   ├── actions.rs             # PluginAction 处理与 toast
+│   ├── flash.rs               # 固件烧录
+│   ├── shell.rs               # eframe::App 实现（根视图）
+│   ├── config.rs              # 配置保存/加载
+│   └── fonts.rs               # 系统中文字体加载
 ├── i18n.rs                    # 中英双语：Lang、全局当前语言、tr! 宏
 ├── dwarf/
 │   ├── extract.rs             # 静态变量 ELF/DWARF 解析
