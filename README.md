@@ -253,6 +253,15 @@ src/
     ├── dock.rs          # VS Code 风格左侧插件栏 + 原生 OS 窗口 pop-out/pop-in
     ├── plugin.rs        # MemRWPlugin trait + 统一 PluginAction/FrameData/配置 payload
     ├── debug_plugin/    # IDE 风格调试插件
+    │   ├── mod.rs       # 插件状态与 MemRWPlugin 实现
+    │   ├── toolbar.rs   # 工具栏、调试图标与通用选择控件
+    │   ├── navigator.rs # 导航器、断点面板、调用栈、工程树
+    │   ├── code.rs      # 源码/汇编视图、语法高亮与行布局
+    │   ├── inspector.rs # 寄存器、栈内存、局部变量
+    │   ├── navigation.rs # 源码导航与快捷键
+    │   ├── source_paths.rs # 源码路径规范化与工程树构建
+    │   ├── workspace.rs # 分栏布局
+    │   └── tests.rs
     ├── theme.rs         # 统一 palette + egui Visuals/WidgetVisuals 配置
     ├── vari_tree.rs     # DWARF 变量树
     ├── vari_properties.rs # 属性面板

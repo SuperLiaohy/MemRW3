@@ -1,0 +1,734 @@
+use super::CodeView;
+use super::code::{
+    CODE_PANE_MIN_WIDTH, CODE_SPLITTER_SIZE, SOURCE_ROW_WIDTHS, SOURCE_ROWS_RENDERED,
+    SourceVisualRow, current_cursor_spec, render_source_code, source_highlight_job,
+    source_visual_row_at, source_visual_row_count, source_visual_row_for_line, split_code_rects,
+};
+use super::inspector::{editable_variable_value, single_line_variable_value};
+use super::navigator::{compressed_directory, source_node_matches};
+use super::source_paths::{
+    breakpoint_label, build_source_tree, canonical_source_path, canonicalize_snapshot_source_paths,
+    indexed_source_path, resolve_local_source_path,
+};
+use super::toolbar::{compact_expander, render_toolbar, stabilize_debug_style, step_method_label};
+use crate::model::VariablePool;
+use crate::model::{
+    BreakpointSpec, BreakpointView, DebugCommand, DebugStartMode, InstructionView,
+    SourceLocationView,
+};
+use crate::ui::plugin::{
+    FrameData, MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext,
+};
+
+#[test]
+fn formats_source_and_instruction_breakpoints() {
+    assert_eq!(
+        breakpoint_label(&BreakpointSpec::Instruction { address: 0x100 }),
+        "0x00000100"
+    );
+    assert_eq!(
+        breakpoint_label(&BreakpointSpec::Source {
+            path: "/tmp/src/main.rs".to_owned(),
+            line: 12,
+            column: None,
+        }),
+        "main.rs:12"
+    );
+}
+
+#[test]
+fn canonicalizes_windows_source_paths_lexically() {
+    assert_eq!(
+        canonical_source_path(r"D:\User\Code\Stm32\MDK\\\\../Core/Src/main.c"),
+        "D:/User/Code/Stm32/Core/Src/main.c"
+    );
+    assert_eq!(
+        canonical_source_path(r"d:/User/Code/Stm32/Core/./Src/main.c"),
+        "D:/User/Code/Stm32/Core/Src/main.c"
+    );
+    assert_eq!(
+        canonical_source_path("../../src/main.c"),
+        "../../src/main.c"
+    );
+}
+
+#[test]
+fn canonicalizes_all_snapshot_source_path_owners_and_deduplicates_indexes() {
+    let indexed = "D:/User/Code/Stm32/Core/Src/main.c";
+    let unresolved = r"D:\User\Code\Stm32\MDK\\\\../Core/Src/main.c";
+    let runtime = r"D:\User\Code\Stm32\MDK\Core\Src\main.c";
+    let mut snapshot = crate::model::DebugSnapshot {
+        source_files: vec![
+            unresolved.to_owned(),
+            indexed.to_owned(),
+            runtime.to_owned(),
+        ],
+        executable_lines: vec![
+            crate::model::ExecutableLineView {
+                path: unresolved.to_owned(),
+                line: 12,
+                address: 0x102,
+            },
+            crate::model::ExecutableLineView {
+                path: indexed.to_owned(),
+                line: 12,
+                address: 0x100,
+            },
+        ]
+        .into(),
+        frames: vec![crate::model::StackFrameView {
+            index: 0,
+            function: "main".to_owned(),
+            pc: 0x100,
+            source: Some(SourceLocationView {
+                path: runtime.to_owned(),
+                line: Some(12),
+                column: None,
+            }),
+            is_inline: false,
+        }],
+        instructions: vec![InstructionView {
+            address: 0x100,
+            bytes: "00 BF".to_owned(),
+            instruction: "nop".to_owned(),
+            source: Some(SourceLocationView {
+                path: runtime.to_owned(),
+                line: Some(12),
+                column: None,
+            }),
+        }],
+        breakpoints: vec![BreakpointView {
+            id: 1,
+            spec: BreakpointSpec::Source {
+                path: unresolved.to_owned(),
+                line: 12,
+                column: None,
+            },
+            address: Some(0x100),
+            enabled: true,
+            verified: true,
+            message: None,
+            resolved_source: Some(SourceLocationView {
+                path: runtime.to_owned(),
+                line: Some(12),
+                column: None,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    canonicalize_snapshot_source_paths(&mut snapshot);
+
+    assert_eq!(snapshot.source_files, vec![indexed]);
+    assert_eq!(snapshot.executable_lines.len(), 1);
+    assert_eq!(snapshot.executable_lines[0].path, indexed);
+    assert_eq!(snapshot.executable_lines[0].address, 0x100);
+    assert_eq!(snapshot.frames[0].source.as_ref().unwrap().path, indexed);
+    assert_eq!(
+        snapshot.instructions[0].source.as_ref().unwrap().path,
+        indexed
+    );
+    let BreakpointSpec::Source { path, .. } = &snapshot.breakpoints[0].spec else {
+        panic!("expected source breakpoint");
+    };
+    assert_eq!(path, indexed);
+    assert_eq!(
+        snapshot.breakpoints[0]
+            .resolved_source
+            .as_ref()
+            .unwrap()
+            .path,
+        indexed
+    );
+}
+
+#[test]
+fn maps_debugger_paths_to_the_longest_unique_source_index_suffix() {
+    let files = vec![
+        "D:/User/Code/Stm32/Core/Src/main.c".to_owned(),
+        "D:/User/Code/Stm32/Drivers/Src/gpio.c".to_owned(),
+    ];
+    assert_eq!(
+        indexed_source_path(r"D:\User\Code\Stm32\MDK\Core\Src\main.c", &files),
+        files[0]
+    );
+}
+
+#[test]
+fn source_buffers_open_once_switch_and_close_to_an_adjacent_tab() {
+    let mut plugin = super::DebugPluginState::default();
+    plugin.open_source("/src/main.cpp".to_owned());
+    plugin.open_source("/src/driver.cpp".to_owned());
+    plugin.open_source("/src/main.cpp".to_owned());
+    assert_eq!(plugin.source_tabs.len(), 2);
+    assert_eq!(
+        plugin.selected_source_path.as_deref(),
+        Some("/src/main.cpp")
+    );
+
+    plugin.close_source(0);
+    assert_eq!(plugin.source_tabs, vec!["/src/driver.cpp"]);
+    assert_eq!(
+        plugin.selected_source_path.as_deref(),
+        Some("/src/driver.cpp")
+    );
+    plugin.close_source(0);
+    assert!(plugin.source_tabs.is_empty());
+    assert_eq!(plugin.code_view, CodeView::Assembly);
+}
+
+#[test]
+fn equivalent_windows_paths_share_one_source_buffer() {
+    let mut plugin = super::DebugPluginState::default();
+    plugin.snapshot.source_files = vec!["D:/User/Code/Stm32/Core/Src/main.c".to_owned()];
+    plugin.open_source(r"D:\User\Code\Stm32\MDK\\\\../Core/Src/main.c".to_owned());
+    plugin.open_source(r"D:\User\Code\Stm32\MDK\Core\Src\main.c".to_owned());
+
+    assert_eq!(
+        plugin.source_tabs,
+        vec!["D:/User/Code/Stm32/Core/Src/main.c"]
+    );
+    assert_eq!(
+        plugin.selected_source_path.as_deref(),
+        Some("D:/User/Code/Stm32/Core/Src/main.c")
+    );
+}
+
+#[test]
+fn local_variable_editor_removes_the_display_only_hex_suffix() {
+    assert_eq!(editable_variable_value("-1 (0xFF)"), "-1");
+    assert_eq!(editable_variable_value("3.5"), "3.5");
+    assert_eq!(
+        single_line_variable_value("uint32_t[3] = [\n  64,\n  1024,\n]"),
+        "uint32_t[3] = [ 64, 1024, ]"
+    );
+}
+
+#[test]
+fn compact_expander_keeps_identical_geometry_for_collapsed_and_expanded_states() {
+    eframe::egui::__run_test_ui(|ui| {
+        let collapsed = compact_expander(ui, false, "expand", "collapse");
+        let expanded = compact_expander(ui, true, "expand", "collapse");
+        assert_eq!(collapsed.rect.size(), eframe::egui::vec2(16.0, 16.0));
+        assert_eq!(expanded.rect.size(), collapsed.rect.size());
+    });
+}
+
+#[test]
+fn source_highlighter_preserves_text_and_styles_common_tokens() {
+    eframe::egui::__run_test_ui(|ui| {
+        let job = source_highlight_job(ui, 42, "if (value >= 10) return \"ok\"; // done", false);
+        assert_eq!(job.text, "  42  if (value >= 10) return \"ok\"; // done");
+        assert!(job.sections.len() > 6);
+        assert!(job.sections.iter().any(|section| section.format.italics));
+        let distinct_colors = job
+            .sections
+            .iter()
+            .map(|section| section.format.color)
+            .collect::<std::collections::HashSet<_>>();
+        assert!(distinct_colors.len() >= 4);
+    });
+}
+
+#[test]
+fn source_navigation_supports_back_forward_and_split_mode() {
+    let mut plugin = super::DebugPluginState::default();
+    plugin.navigate_to_source("/src/a.cpp".to_owned(), Some(10), true);
+    plugin.navigate_to_source("/src/b.cpp".to_owned(), Some(20), true);
+    assert!(plugin.can_navigate_back());
+    plugin.navigate_back();
+    assert_eq!(plugin.selected_source_path.as_deref(), Some("/src/a.cpp"));
+    assert_eq!(plugin.source_cursor, Some(("/src/a.cpp".to_owned(), 10)));
+    assert!(plugin.can_navigate_forward());
+    plugin.code_view = CodeView::Split;
+    plugin.navigate_forward();
+    assert_eq!(plugin.selected_source_path.as_deref(), Some("/src/b.cpp"));
+    assert_eq!(plugin.code_view, CodeView::Split);
+}
+
+#[test]
+fn source_and_assembly_jumps_preserve_split_mode_and_set_scroll_targets() {
+    let path = "/src/main.cpp".to_owned();
+    let mut plugin = super::DebugPluginState {
+        code_view: CodeView::Split,
+        source_cursor: Some((path.clone(), 42)),
+        assembly_cursor: Some(0x100),
+        snapshot: crate::model::DebugSnapshot {
+            executable_lines: vec![crate::model::ExecutableLineView {
+                path: path.clone(),
+                line: 42,
+                address: 0x100,
+            }]
+            .into(),
+            instructions: vec![InstructionView {
+                address: 0x100,
+                bytes: "00 BF".to_owned(),
+                instruction: "nop".to_owned(),
+                source: Some(SourceLocationView {
+                    path: path.clone(),
+                    line: Some(42),
+                    column: None,
+                }),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    plugin.jump_selected_line_to_assembly();
+    assert_eq!(plugin.code_view, CodeView::Split);
+    assert_eq!(plugin.assembly_scroll_target, Some(0x100));
+    assert!(matches!(
+        plugin.pending.last(),
+        Some(DebugCommand::Disassemble(BreakpointSpec::Source {
+            line: 42,
+            ..
+        }))
+    ));
+
+    plugin.jump_selected_instruction_to_source();
+    assert_eq!(plugin.code_view, CodeView::Split);
+    assert_eq!(plugin.selected_source_path.as_deref(), Some(path.as_str()));
+    assert_eq!(plugin.source_scroll_target, Some(42));
+}
+
+#[test]
+fn a_new_stop_centers_the_program_counter_in_assembly() {
+    let mut plugin = super::DebugPluginState {
+        code_view: CodeView::Assembly,
+        ..Default::default()
+    };
+    let pool = VariablePool::default();
+    let frame_data = FrameData::default();
+    let register_data = crate::model::RegisterData::default();
+    let snapshot = crate::model::DebugSnapshot {
+        revision: 1,
+        stop_id: 1,
+        pc: Some(0x0800_1235),
+        frames: vec![crate::model::StackFrameView {
+            index: 0,
+            function: "main".to_owned(),
+            pc: 0x0800_1235,
+            source: Some(SourceLocationView {
+                path: "/src/main.cpp".to_owned(),
+                line: Some(42),
+                column: None,
+            }),
+            is_inline: false,
+        }],
+        ..Default::default()
+    };
+    let context = eframe::egui::Context::default();
+    plugin.update(PluginUpdateContext {
+        pool: &pool,
+        frame_data: &frame_data,
+        register_data: &register_data,
+        running: false,
+        acquisition_requested: true,
+        connected: true,
+        hardware_busy: false,
+        debug_snapshot: &snapshot,
+        egui_ctx: &context,
+    });
+    assert_eq!(plugin.assembly_cursor, Some(0x0800_1235));
+    assert_eq!(plugin.assembly_scroll_target, Some(0x0800_1235));
+    assert_eq!(plugin.code_view, CodeView::Assembly);
+}
+
+#[test]
+fn expanded_source_line_caches_matching_disassembly() {
+    let key = ("/src/main.cpp".to_owned(), 42);
+    let mut plugin = super::DebugPluginState::default();
+    plugin.expanded_source_assembly.insert(key.clone());
+    plugin.snapshot.instructions = vec![
+        InstructionView {
+            address: 0x100,
+            bytes: "00 BF".to_owned(),
+            instruction: "nop".to_owned(),
+            source: Some(SourceLocationView {
+                path: key.0.clone(),
+                line: Some(42),
+                column: None,
+            }),
+        },
+        InstructionView {
+            address: 0x102,
+            bytes: "00 BF".to_owned(),
+            instruction: "nop".to_owned(),
+            source: Some(SourceLocationView {
+                path: key.0.clone(),
+                line: Some(43),
+                column: None,
+            }),
+        },
+    ];
+    plugin.capture_inline_assembly();
+    assert_eq!(plugin.inline_assembly_cache[&key].len(), 1);
+    assert_eq!(plugin.inline_assembly_cache[&key][0].address, 0x100);
+}
+
+#[test]
+fn builds_project_tree_and_maps_the_debug_source_root() {
+    let files = vec![
+        "/build/fw/src/main.c".to_owned(),
+        "/build/fw/src/driver/gpio.c".to_owned(),
+    ];
+    let (tree, root) = build_source_tree(&files);
+    assert_eq!(root, "/build/fw/src");
+    let common = tree.children.get("/build/fw/src").unwrap();
+    assert!(common.children.contains_key("main.c"));
+    assert!(common.children.contains_key("driver"));
+    assert_eq!(
+        resolve_local_source_path(
+            "/build/fw/src/driver/gpio.c",
+            "/build/fw/src",
+            Some("/workspace/src"),
+        ),
+        "/workspace/src/driver/gpio.c"
+    );
+}
+
+#[test]
+fn collapses_single_child_directory_chains() {
+    let files = vec![
+        "/home/liaohy/User/project/src/main.c".to_owned(),
+        "/home/liaohy/User/project/src/lib/util.c".to_owned(),
+    ];
+    let (tree, _) = build_source_tree(&files);
+    let node = tree.children.values().next().unwrap();
+    let (label, compressed) = compressed_directory(node);
+    assert_eq!(label, "/home/liaohy/User/project/src");
+    assert!(compressed.children.contains_key("main.c"));
+    assert!(compressed.children.contains_key("lib"));
+}
+
+#[test]
+fn empty_debug_plugin_renders_without_hardware() {
+    eframe::egui::__run_test_ui(|ui| {
+        let widgets = ui.visuals().widgets.clone();
+        let scroll = ui.spacing().scroll;
+        let mut plugin = super::DebugPluginState::default();
+        let pool = VariablePool::default();
+        let actions = plugin.render(
+            ui,
+            PluginRenderContext {
+                pool: &pool,
+                running: false,
+                viewport_id: ui.ctx().viewport_id(),
+            },
+        );
+        assert!(actions.is_empty());
+        assert_eq!(ui.visuals().widgets, widgets);
+        assert_eq!(ui.spacing().scroll, scroll);
+    });
+}
+
+#[test]
+fn debug_style_has_no_hover_growth_or_floating_scrollbar_growth() {
+    let mut style = eframe::egui::Style::default();
+    style.visuals.widgets.hovered.expansion = 4.0;
+    style.visuals.widgets.active.expansion = 3.0;
+    style.visuals.widgets.open.expansion = 2.0;
+    stabilize_debug_style(&mut style);
+
+    assert_eq!(style.visuals.widgets.noninteractive.expansion, 0.0);
+    assert_eq!(style.visuals.widgets.inactive.expansion, 0.0);
+    assert_eq!(style.visuals.widgets.hovered.expansion, 0.0);
+    assert_eq!(style.visuals.widgets.active.expansion, 0.0);
+    assert_eq!(style.visuals.widgets.open.expansion, 0.0);
+    assert!(!style.spacing.scroll.floating);
+}
+
+#[test]
+fn disabling_debug_plugin_requests_debug_stop_without_auto_restart() {
+    let mut plugin = super::DebugPluginState {
+        start_mode: DebugStartMode::Reset,
+        ..Default::default()
+    };
+    let actions = plugin.on_enabled_changed(false);
+    assert!(matches!(
+        actions.as_slice(),
+        [PluginAction::Debug(DebugCommand::Stop)]
+    ));
+    assert!(plugin.on_enabled_changed(true).is_empty());
+    assert_eq!(plugin.start_mode, DebugStartMode::Reset);
+}
+
+#[test]
+fn stopping_global_acquisition_stops_an_active_debug_engine_once() {
+    let mut plugin = super::DebugPluginState::default();
+    let pool = VariablePool::default();
+    let frame_data = FrameData::default();
+    let register_data = crate::model::RegisterData::default();
+    let snapshot = crate::model::DebugSnapshot {
+        revision: 1,
+        active: true,
+        ..Default::default()
+    };
+    let context = eframe::egui::Context::default();
+    let actions = plugin.update(PluginUpdateContext {
+        pool: &pool,
+        frame_data: &frame_data,
+        register_data: &register_data,
+        running: false,
+        acquisition_requested: false,
+        connected: true,
+        hardware_busy: false,
+        debug_snapshot: &snapshot,
+        egui_ctx: &context,
+    });
+    assert!(matches!(
+        actions.as_slice(),
+        [PluginAction::Debug(DebugCommand::Stop)]
+    ));
+
+    let repeated = plugin.update(PluginUpdateContext {
+        pool: &pool,
+        frame_data: &frame_data,
+        register_data: &register_data,
+        running: false,
+        acquisition_requested: false,
+        connected: true,
+        hardware_busy: false,
+        debug_snapshot: &snapshot,
+        egui_ctx: &context,
+    });
+    assert!(repeated.is_empty());
+}
+
+#[test]
+fn legacy_debug_config_defaults_to_attach_start_mode() {
+    let mut plugin = super::DebugPluginState {
+        start_mode: DebugStartMode::Reset,
+        ..Default::default()
+    };
+    let mut pool = VariablePool::default();
+    plugin
+        .load_config(&serde_json::json!({ "breakpoints": [] }), &mut pool)
+        .unwrap();
+    assert_eq!(plugin.start_mode, DebugStartMode::Attach);
+}
+
+#[test]
+fn toolbar_height_is_stable_across_status_pending_and_error_changes() {
+    eframe::egui::__run_test_ui(|ui| {
+        ui.set_width(760.0);
+        let mut plugin = super::DebugPluginState::default();
+        let idle_height = ui
+            .scope(|ui| render_toolbar(ui, &mut plugin))
+            .response
+            .rect
+            .height();
+
+        plugin.connected = true;
+        plugin.command_pending = true;
+        plugin.snapshot.active = true;
+        plugin.snapshot.target_state = crate::model::TargetState::Halted {
+            reason: "Breakpoint(Hardware)".to_owned(),
+        };
+        plugin.snapshot.pc = Some(0x0800_1234);
+        plugin.snapshot.last_error =
+            Some("一条很长的错误消息不应改变工具栏高度或把按钮挤到下一行".to_owned());
+        let busy_height = ui
+            .scope(|ui| render_toolbar(ui, &mut plugin))
+            .response
+            .rect
+            .height();
+
+        assert_eq!(idle_height, busy_height);
+    });
+}
+
+#[test]
+fn status_labels_the_actual_step_execution_method() {
+    // 文案随界面语言变化，这里固定为中文，避免默认语言调整后测试失效。
+    crate::i18n::set_lang(crate::i18n::Lang::Zh);
+
+    assert_eq!(step_method_label(None), "步进: —");
+    assert_eq!(
+        step_method_label(Some(crate::model::StepExecutionMethod::SingleStep)),
+        "步进: SingleStep"
+    );
+    assert_eq!(
+        step_method_label(Some(crate::model::StepExecutionMethod::HardwareBreakpoint)),
+        "步进: 硬件断点加速"
+    );
+}
+
+#[test]
+fn virtual_source_rows_keep_inline_assembly_at_the_correct_lines() {
+    let expanded = vec![(1, 2), (4, 1)];
+    assert_eq!(source_visual_row_count(6, &expanded), 9);
+    assert_eq!(source_visual_row_for_line(0, &expanded), 0);
+    assert_eq!(source_visual_row_for_line(1, &expanded), 1);
+    assert_eq!(source_visual_row_for_line(2, &expanded), 4);
+    assert_eq!(source_visual_row_for_line(5, &expanded), 8);
+    assert_eq!(
+        source_visual_row_at(0, 6, &expanded),
+        Some(SourceVisualRow::Source(0))
+    );
+    assert_eq!(
+        source_visual_row_at(1, 6, &expanded),
+        Some(SourceVisualRow::Source(1))
+    );
+    assert_eq!(
+        source_visual_row_at(2, 6, &expanded),
+        Some(SourceVisualRow::Inline {
+            line_index: 1,
+            instruction_index: 0
+        })
+    );
+    assert_eq!(
+        source_visual_row_at(3, 6, &expanded),
+        Some(SourceVisualRow::Inline {
+            line_index: 1,
+            instruction_index: 1
+        })
+    );
+    assert_eq!(
+        source_visual_row_at(8, 6, &expanded),
+        Some(SourceVisualRow::Source(5))
+    );
+    assert_eq!(source_visual_row_at(9, 6, &expanded), None);
+}
+
+#[test]
+fn split_code_panes_follow_and_clamp_the_saved_drag_ratio() {
+    let available = eframe::egui::Rect::from_min_max(
+        eframe::egui::pos2(10.0, 20.0),
+        eframe::egui::pos2(810.0, 520.0),
+    );
+    let (source, splitter, assembly, ratio) = split_code_rects(available, 0.7);
+    assert!((ratio - 0.7).abs() < f32::EPSILON);
+    assert!((splitter.width() - CODE_SPLITTER_SIZE).abs() < f32::EPSILON);
+    assert_eq!(source.right(), splitter.left());
+    assert_eq!(splitter.right(), assembly.left());
+    assert_eq!(source.left(), available.left());
+    assert_eq!(assembly.right(), available.right());
+
+    let (source, _, assembly, ratio) = split_code_rects(available, 1.0);
+    assert!(ratio < 1.0);
+    assert!(source.width() >= CODE_PANE_MIN_WIDTH);
+    assert!(assembly.width() >= CODE_PANE_MIN_WIDTH);
+}
+
+#[test]
+fn large_source_view_only_renders_visible_rows() {
+    eframe::egui::__run_test_ui(|ui| {
+        ui.set_width(900.0);
+        ui.set_height(520.0);
+        let mut plugin = super::DebugPluginState {
+            selected_source_path: Some("/virtual/large.c".to_owned()),
+            ..Default::default()
+        };
+        let lines = (0..100_000)
+            .map(|line| format!("int value_{line} = {line};"))
+            .collect::<Vec<_>>()
+            .into();
+        plugin
+            .source_cache
+            .insert("/virtual/large.c".to_owned(), Ok(lines));
+
+        SOURCE_ROWS_RENDERED.with(|count| count.set(0));
+        SOURCE_ROW_WIDTHS.with(|widths| widths.borrow_mut().clear());
+        render_source_code(ui, &mut plugin);
+        let rendered = SOURCE_ROWS_RENDERED.with(std::cell::Cell::get);
+        assert!(rendered > 0);
+        assert!(
+            rendered < 100,
+            "rendered {rendered} rows for a 100k-line file"
+        );
+        let widths = SOURCE_ROW_WIDTHS.with(|widths| widths.borrow().clone());
+        assert!(!widths.is_empty());
+        assert!(
+            widths
+                .iter()
+                .all(|width| (*width - widths[0]).abs() <= f32::EPSILON),
+            "source rows changed width while scrolling: {widths:?}"
+        );
+    });
+}
+
+#[test]
+fn run_to_cursor_uses_the_active_code_view() {
+    let mut plugin = super::DebugPluginState {
+        source_cursor: Some(("/src/main.c".to_owned(), 42)),
+        assembly_cursor: Some(0x0800_0100),
+        code_view: CodeView::Source,
+        ..Default::default()
+    };
+    assert_eq!(
+        current_cursor_spec(&plugin),
+        Some(BreakpointSpec::Source {
+            path: "/src/main.c".to_owned(),
+            line: 42,
+            column: None,
+        })
+    );
+
+    plugin.code_view = CodeView::Assembly;
+    assert_eq!(
+        current_cursor_spec(&plugin),
+        Some(BreakpointSpec::Instruction {
+            address: 0x0800_0100,
+        })
+    );
+
+    plugin.code_view = CodeView::Split;
+    assert_eq!(
+        current_cursor_spec(&plugin),
+        Some(BreakpointSpec::Source {
+            path: "/src/main.c".to_owned(),
+            line: 42,
+            column: None,
+        })
+    );
+}
+
+#[test]
+fn project_filter_matches_names_and_full_paths() {
+    let files = vec![
+        "/build/fw/src/main.c".to_owned(),
+        "/build/fw/drivers/gpio.c".to_owned(),
+    ];
+    let (tree, _) = build_source_tree(&files);
+    assert!(source_node_matches(&tree, "Sources", "gpio"));
+    assert!(source_node_matches(&tree, "Sources", "drivers"));
+    assert!(!source_node_matches(&tree, "Sources", "uart"));
+}
+
+#[test]
+fn focusing_a_breakpoint_opens_its_resolved_source() {
+    let mut plugin = super::DebugPluginState::default();
+    plugin.focus_breakpoint(&BreakpointView {
+        id: 7,
+        spec: BreakpointSpec::Source {
+            path: "/build/fw/src/main.c".to_owned(),
+            line: 19,
+            column: None,
+        },
+        address: Some(0x0800_0120),
+        enabled: true,
+        verified: true,
+        message: None,
+        resolved_source: Some(SourceLocationView {
+            path: "/build/fw/src/main.c".to_owned(),
+            line: Some(21),
+            column: None,
+        }),
+    });
+
+    assert_eq!(plugin.code_view, CodeView::Source);
+    assert_eq!(
+        plugin.source_cursor,
+        Some(("/build/fw/src/main.c".to_owned(), 21))
+    );
+    assert_eq!(plugin.source_scroll_target, Some(21));
+    assert_eq!(plugin.assembly_cursor, Some(0x0800_0120));
+    assert!(
+        !plugin
+            .pending
+            .iter()
+            .any(|command| matches!(command, DebugCommand::Disassemble(_)))
+    );
+}
