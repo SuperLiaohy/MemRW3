@@ -48,10 +48,12 @@ pub fn control_bar(ui: &mut Ui, app: &mut MemRW3App) {
                         }
                     },
                 );
-                ui.separator();
-                theme_button(ui);
-                language_button(ui);
+                // 右侧固定区：语言/主题按钮始终贴住右边缘，状态文字向左伸缩，
+                // 这样切换语言导致文案宽度变化时按钮位置不会跳动。
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    language_button(ui);
+                    theme_button(ui);
+                    ui.separator();
                     sampling_status(ui, app);
                 });
             });
