@@ -46,9 +46,21 @@ pub(super) fn render_chart(ui: &mut Ui, state: &mut ChartPluginState) {
         egui::vec2(ui.available_width(), plot_height),
     );
 
-    let td_hovered = ui
-        .ctx()
-        .input(|i| i.pointer.hover_pos().is_some_and(|p| plot_rect.contains(p)));
+    let legend_metrics_id =
+        ui.make_persistent_id(("chart_legend_overlay_metrics", ui.ctx().viewport_id()));
+    let prev_legend_rect = if state.legends.is_empty() {
+        None
+    } else {
+        ui.data(|d| d.get_temp::<Option<LegendOverlayMetrics>>(legend_metrics_id))
+            .flatten()
+            .map(|metrics| metrics.outer_rect)
+    };
+    let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+    let pointer_over_legend =
+        pointer_pos.is_some_and(|p| prev_legend_rect.is_some_and(|rect| rect.contains(p)));
+    let td_hovered = ui.is_enabled()
+        && !pointer_over_legend
+        && pointer_pos.is_some_and(|p| plot_rect.contains(p));
     let td_scroll = ui.ctx().input(|i| i.smooth_scroll_delta);
 
     if td_hovered && td_scroll.y != 0.0 {
@@ -226,54 +238,289 @@ pub(super) fn render_chart(ui: &mut Ui, state: &mut ChartPluginState) {
         }
     }
 
-    legend_overlay(ui, state, plot_frame);
+    let legend_metrics = legend_overlay(ui, state, plot_frame);
+    ui.data_mut(|d| {
+        d.insert_temp(legend_metrics_id, legend_metrics);
+    });
 }
 
-pub(super) fn legend_overlay(ui: &mut Ui, state: &mut ChartPluginState, plot_rect: egui::Rect) {
+pub(super) const LEGEND_OVERLAY_MARGIN: f32 = 8.0;
+pub(super) const LEGEND_OVERLAY_WIDTH: f32 = 180.0;
+pub(super) const LEGEND_OVERLAY_PADDING_X: f32 = 6.0;
+pub(super) const LEGEND_OVERLAY_PADDING_Y: f32 = 6.0;
+pub(super) const LEGEND_ROW_HEIGHT: f32 = 20.0;
+pub(super) const LEGEND_ROW_GAP: f32 = 2.0;
+pub(super) const LEGEND_MAX_VISIBLE_ROWS: usize = 7;
+pub(super) const LEGEND_OVERLAY_MAX_HEIGHT: f32 = LEGEND_MAX_VISIBLE_ROWS as f32
+    * LEGEND_ROW_HEIGHT
+    + (LEGEND_MAX_VISIBLE_ROWS - 1) as f32 * LEGEND_ROW_GAP
+    + LEGEND_OVERLAY_PADDING_Y * 2.0;
+
+const LEGEND_ROW_PADDING_X: f32 = 4.0;
+const LEGEND_SWATCH_WIDTH: f32 = 8.0;
+const LEGEND_SWATCH_GAP: f32 = 6.0;
+const LEGEND_SCROLLBAR_WIDTH: f32 = 6.0;
+const LEGEND_SCROLLBAR_INNER_MARGIN: f32 = 3.0;
+const LEGEND_MIN_INNER_WIDTH: f32 = LEGEND_SWATCH_WIDTH
+    + LEGEND_ROW_PADDING_X * 2.0
+    + LEGEND_SCROLLBAR_WIDTH
+    + LEGEND_SCROLLBAR_INNER_MARGIN;
+const LEGEND_FONT_SIZE: f32 = 11.0;
+const LEGEND_OVERLAY_BG_ALPHA: f32 = 0.45;
+const LEGEND_OVERLAY_BORDER_ALPHA: f32 = 0.65;
+const LEGEND_ROW_HOVER_ALPHA: f32 = 0.45;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LegendOverlayLayout {
+    pub outer_rect: egui::Rect,
+    pub inner_rect: egui::Rect,
+    #[cfg(test)]
+    pub content_height: f32,
+    pub scrollable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LegendOverlayMetrics {
+    pub outer_rect: egui::Rect,
+    #[cfg(test)]
+    pub inner_rect: egui::Rect,
+    #[cfg(test)]
+    pub row_width: f32,
+    #[cfg(test)]
+    pub content_size: egui::Vec2,
+    #[cfg(test)]
+    pub scroll_offset_y: f32,
+}
+
+pub(super) fn legend_content_height(legend_count: usize) -> f32 {
+    if legend_count == 0 {
+        0.0
+    } else {
+        legend_count as f32 * LEGEND_ROW_HEIGHT + (legend_count - 1) as f32 * LEGEND_ROW_GAP
+    }
+}
+
+pub(super) fn legend_overlay_layout(
+    plot_rect: egui::Rect,
+    legend_count: usize,
+) -> Option<LegendOverlayLayout> {
+    if legend_count == 0 {
+        return None;
+    }
+
+    let available_width = (plot_rect.width() - LEGEND_OVERLAY_MARGIN * 2.0).max(0.0);
+    let available_height = (plot_rect.height() - LEGEND_OVERLAY_MARGIN * 2.0).max(0.0);
+    let width = LEGEND_OVERLAY_WIDTH.min(available_width);
+    let max_height = LEGEND_OVERLAY_MAX_HEIGHT.min(available_height);
+    if width < LEGEND_OVERLAY_PADDING_X * 2.0 + LEGEND_MIN_INNER_WIDTH
+        || max_height <= LEGEND_OVERLAY_PADDING_Y * 2.0
+    {
+        return None;
+    }
+
+    let content_height = legend_content_height(legend_count);
+    let desired_height = content_height + LEGEND_OVERLAY_PADDING_Y * 2.0;
+    let height = desired_height.min(max_height);
+    let scrollable = desired_height > max_height;
+
+    let right = plot_rect.right() - LEGEND_OVERLAY_MARGIN;
+    let top = plot_rect.top() + LEGEND_OVERLAY_MARGIN;
+    let outer_rect =
+        egui::Rect::from_min_size(egui::pos2(right - width, top), egui::vec2(width, height));
+    let inner_rect = outer_rect.shrink2(egui::vec2(
+        LEGEND_OVERLAY_PADDING_X,
+        LEGEND_OVERLAY_PADDING_Y,
+    ));
+
+    Some(LegendOverlayLayout {
+        outer_rect,
+        inner_rect,
+        #[cfg(test)]
+        content_height,
+        scrollable,
+    })
+}
+
+pub(super) fn layout_truncated_legend_name(
+    painter: &egui::Painter,
+    name: &str,
+    max_width: f32,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        name.to_owned(),
+        egui::TextFormat::simple(egui::FontId::proportional(LEGEND_FONT_SIZE), color),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(0.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    painter.layout_job(job)
+}
+
+pub(super) fn legend_overlay_colors(ui: &Ui) -> (Color32, Color32, Color32) {
     let colors = theme::palette(ui);
+    let bg_base = if ui.visuals().dark_mode {
+        colors.panel_bg
+    } else {
+        colors.surface_bg
+    };
+    (
+        bg_base.gamma_multiply(LEGEND_OVERLAY_BG_ALPHA),
+        colors
+            .border_strong
+            .gamma_multiply(LEGEND_OVERLAY_BORDER_ALPHA),
+        colors.border.gamma_multiply(LEGEND_ROW_HOVER_ALPHA),
+    )
+}
+
+pub(super) fn legend_overlay(
+    ui: &mut Ui,
+    state: &mut ChartPluginState,
+    plot_rect: egui::Rect,
+) -> Option<LegendOverlayMetrics> {
+    let layout = legend_overlay_layout(plot_rect, state.legends.len())?;
+    let colors = theme::palette(ui);
+    let (overlay_bg, overlay_border, row_hover_bg) = legend_overlay_colors(ui);
+
+    let overlay_clip = layout.outer_rect.intersect(ui.clip_rect());
+    ui.painter().with_clip_rect(overlay_clip).rect(
+        layout.outer_rect,
+        egui::CornerRadius::same(6),
+        overlay_bg,
+        egui::Stroke::new(1.0_f32, overlay_border),
+        egui::StrokeKind::Inside,
+    );
+
+    // Absorb pointer interactions over the legend window so clicks/drags do not
+    // leak through to the plot underneath.
+    let _bg_resp = ui.interact(
+        layout.outer_rect,
+        ui.make_persistent_id(("chart_legend_overlay_bg", ui.ctx().viewport_id())),
+        egui::Sense::click_and_drag(),
+    );
+
     let mut toggle = None;
     let mut edit = None;
-    let mut y = plot_rect.top() + 9.0;
-    for (i, legend) in state.legends.iter().enumerate() {
-        let op = if legend.visible { 1.0 } else { 0.35 };
-        let tc = if legend.visible {
-            colors.text
-        } else {
-            colors.text_muted
-        };
-        let text = legend.curve_name.clone();
-        let g = ui
-            .painter()
-            .layout_no_wrap(text, egui::FontId::proportional(11.0), tc);
-        let w = g.rect.width() + 24.0;
-        let h = g.rect.height() + 6.0;
-        let r = right_aligned_legend_rect(plot_rect, y, egui::vec2(w, h));
-        let resp = ui.interact(r, egui::Id::new(("chart_legend", i)), egui::Sense::click());
-        let bg = if resp.hovered() {
-            colors.elevated_bg
-        } else {
-            colors.tooltip_bg
-        };
-        ui.painter().rect_filled(r, egui::CornerRadius::same(3), bg);
-        let bar = egui::Rect::from_min_size(
-            egui::pos2(r.left() + 4.0, r.top() + 3.0),
-            egui::vec2(8.0, h - 6.0),
-        );
-        ui.painter().rect_filled(
-            bar,
-            egui::CornerRadius::same(2),
-            legend.color.linear_multiply(op),
-        );
-        ui.painter()
-            .galley(egui::pos2(r.left() + 14.0, r.top() + 3.0), g, tc);
-        if resp.clicked() {
-            toggle = Some(i);
-        }
-        if resp.secondary_clicked() {
-            edit = Some(i);
-        }
-        y += h + 3.0;
+
+    let mut content_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("chart_legend_overlay_content", ui.ctx().viewport_id()))
+            .max_rect(layout.inner_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    content_ui.set_clip_rect(layout.inner_rect.intersect(ui.clip_rect()));
+    content_ui.spacing_mut().item_spacing = egui::vec2(0.0, LEGEND_ROW_GAP);
+    {
+        let scroll_style = &mut content_ui.spacing_mut().scroll;
+        scroll_style.floating = false;
+        scroll_style.bar_width = LEGEND_SCROLLBAR_WIDTH;
+        scroll_style.bar_inner_margin = LEGEND_SCROLLBAR_INNER_MARGIN;
+        scroll_style.bar_outer_margin = 0.0;
     }
+
+    let mut scroll_area = egui::ScrollArea::vertical()
+        .id_salt(("chart_legend_scroll", ui.ctx().viewport_id()))
+        .max_width(layout.inner_rect.width())
+        .min_scrolled_height(0.0)
+        .max_height(layout.inner_rect.height())
+        .auto_shrink([false, false])
+        .scroll_source(if layout.scrollable {
+            egui::scroll_area::ScrollSource {
+                scroll_bar: true,
+                drag: false,
+                mouse_wheel: true,
+            }
+        } else {
+            egui::scroll_area::ScrollSource::NONE
+        })
+        .scroll_bar_visibility(if layout.scrollable {
+            egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+        } else {
+            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        });
+    if !layout.scrollable {
+        scroll_area = scroll_area.vertical_scroll_offset(0.0);
+    }
+
+    #[cfg_attr(not(test), allow(unused_assignments, unused_variables))]
+    let mut row_width = layout.inner_rect.width();
+    #[cfg_attr(not(test), allow(unused_variables))]
+    let scroll_output = scroll_area.show(&mut content_ui, |ui| {
+        row_width = ui.available_width().max(0.0);
+        for (i, legend) in state.legends.iter().enumerate() {
+            let (_, row_rect) = ui.allocate_space(egui::vec2(row_width, LEGEND_ROW_HEIGHT));
+            if !ui.is_rect_visible(row_rect) {
+                continue;
+            }
+
+            let resp = ui
+                .interact(
+                    row_rect,
+                    ui.make_persistent_id(("chart_legend_row", i)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+            if resp.clicked() {
+                toggle = Some(i);
+            }
+            if resp.secondary_clicked() {
+                edit = Some(i);
+            }
+
+            if resp.hovered() {
+                ui.painter()
+                    .rect_filled(row_rect, egui::CornerRadius::same(4), row_hover_bg);
+            }
+
+            let op = if legend.visible { 1.0 } else { 0.35 };
+            let text_color = if legend.visible {
+                colors.text
+            } else {
+                colors.text_muted
+            };
+
+            let swatch_rect = egui::Rect::from_min_size(
+                egui::pos2(row_rect.left() + LEGEND_ROW_PADDING_X, row_rect.top() + 3.0),
+                egui::vec2(LEGEND_SWATCH_WIDTH, (LEGEND_ROW_HEIGHT - 6.0).max(0.0)),
+            );
+            ui.painter().rect_filled(
+                swatch_rect,
+                egui::CornerRadius::same(2),
+                legend.color.linear_multiply(op),
+            );
+
+            let text_left = swatch_rect.right() + LEGEND_SWATCH_GAP;
+            let text_right = (row_rect.right() - LEGEND_ROW_PADDING_X).max(text_left);
+            let text_max_width = (text_right - text_left).max(0.0);
+            if text_max_width > 0.0 {
+                let galley = layout_truncated_legend_name(
+                    ui.painter(),
+                    &legend.curve_name,
+                    text_max_width,
+                    text_color,
+                );
+                let elided = galley.elided;
+                let text_pos = egui::pos2(text_left, row_rect.center().y - galley.size().y * 0.5);
+                let text_clip = egui::Rect::from_min_max(
+                    egui::pos2(text_left, row_rect.top()),
+                    egui::pos2(text_right, row_rect.bottom()),
+                )
+                .intersect(ui.clip_rect());
+                ui.painter()
+                    .with_clip_rect(text_clip)
+                    .galley(text_pos, galley, text_color);
+
+                if elided {
+                    resp.on_hover_text(&legend.curve_name);
+                }
+            }
+        }
+    });
+
     if let Some(i) = toggle {
         state.legends[i].visible = !state.legends[i].visible;
     }
@@ -286,18 +533,16 @@ pub(super) fn legend_overlay(ui: &mut Ui, state: &mut ChartPluginState, plot_rec
         state.edit_buffer_size = legend.buffer_size;
         state.edit_visible = legend.visible;
     }
-}
 
-pub(super) fn right_aligned_legend_rect(
-    plot_rect: egui::Rect,
-    y: f32,
-    desired_size: egui::Vec2,
-) -> egui::Rect {
-    let right = plot_rect.right() - 5.0;
-    let available_width = (right - plot_rect.left() - 5.0).max(0.0);
-    let width = desired_size.x.min(available_width);
-    egui::Rect::from_min_size(
-        egui::pos2(right - width, y),
-        egui::vec2(width, desired_size.y),
-    )
+    Some(LegendOverlayMetrics {
+        outer_rect: layout.outer_rect,
+        #[cfg(test)]
+        inner_rect: layout.inner_rect,
+        #[cfg(test)]
+        row_width,
+        #[cfg(test)]
+        content_size: scroll_output.content_size,
+        #[cfg(test)]
+        scroll_offset_y: scroll_output.state.offset.y,
+    })
 }

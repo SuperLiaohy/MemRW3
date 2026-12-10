@@ -10,7 +10,12 @@ use super::data::{
     sparse_visible_points, update_chart_data, visible_history_bounds, write_log_frame,
 };
 use super::fft_view::{confined_overlay_rect, fft_toggle_button, zoom_mode_button};
-use super::td_view::right_aligned_legend_rect;
+use super::td_view::{
+    LEGEND_MAX_VISIBLE_ROWS, LEGEND_OVERLAY_MARGIN, LEGEND_OVERLAY_MAX_HEIGHT,
+    LEGEND_OVERLAY_PADDING_Y, LEGEND_OVERLAY_WIDTH, LEGEND_ROW_GAP, LEGEND_ROW_HEIGHT,
+    LegendOverlayMetrics, layout_truncated_legend_name, legend_overlay, legend_overlay_colors,
+    legend_overlay_layout, render_chart,
+};
 use super::{ChartPluginState, FFT_TOGGLE_BUTTON_SIZE, FftScrollMode, ZOOM_MODE_BUTTON_SIZE};
 use crate::ui::chart_plugin::legend::ChartLegend;
 
@@ -203,16 +208,308 @@ fn cursor_overlays_are_confined_to_their_plot_rect() {
 }
 
 #[test]
-fn legend_rows_with_different_widths_share_the_plot_right_edge() {
-    let plot = egui::Rect::from_min_max(egui::pos2(50.0, 20.0), egui::pos2(450.0, 300.0));
-    let short = right_aligned_legend_rect(plot, 30.0, egui::vec2(80.0, 20.0));
-    let long = right_aligned_legend_rect(plot, 55.0, egui::vec2(220.0, 20.0));
+fn legend_overlay_grows_with_lines_up_to_max_height_then_scrolls() {
+    let plot = egui::Rect::from_min_max(egui::pos2(50.0, 20.0), egui::pos2(550.0, 420.0));
+    assert!(legend_overlay_layout(plot, 0).is_none());
 
-    assert_eq!(short.right(), plot.right() - 5.0);
-    assert_eq!(long.right(), plot.right() - 5.0);
-    assert!(short.left() > long.left());
+    let one = legend_overlay_layout(plot, 1).unwrap();
+    assert_eq!(one.outer_rect.width(), LEGEND_OVERLAY_WIDTH);
+    assert_eq!(one.outer_rect.right(), plot.right() - LEGEND_OVERLAY_MARGIN);
+    assert_eq!(one.outer_rect.top(), plot.top() + LEGEND_OVERLAY_MARGIN);
+    assert_eq!(
+        one.outer_rect.height(),
+        LEGEND_ROW_HEIGHT + LEGEND_OVERLAY_PADDING_Y * 2.0
+    );
+    assert!(!one.scrollable);
 
-    let oversized = right_aligned_legend_rect(plot, 80.0, egui::vec2(800.0, 20.0));
-    assert_eq!(oversized.left(), plot.left() + 5.0);
-    assert_eq!(oversized.right(), plot.right() - 5.0);
+    let two = legend_overlay_layout(plot, 2).unwrap();
+    assert_eq!(two.outer_rect.width(), LEGEND_OVERLAY_WIDTH);
+    assert_eq!(
+        two.outer_rect.height() - one.outer_rect.height(),
+        LEGEND_ROW_HEIGHT + LEGEND_ROW_GAP
+    );
+    assert!(!two.scrollable);
+
+    let at_cap = legend_overlay_layout(plot, LEGEND_MAX_VISIBLE_ROWS).unwrap();
+    assert_eq!(at_cap.outer_rect.width(), LEGEND_OVERLAY_WIDTH);
+    assert_eq!(at_cap.outer_rect.height(), LEGEND_OVERLAY_MAX_HEIGHT);
+    assert!(!at_cap.scrollable);
+
+    let overflowing = legend_overlay_layout(plot, LEGEND_MAX_VISIBLE_ROWS + 3).unwrap();
+    assert_eq!(overflowing.outer_rect.width(), LEGEND_OVERLAY_WIDTH);
+    assert_eq!(overflowing.outer_rect.height(), LEGEND_OVERLAY_MAX_HEIGHT);
+    assert!(overflowing.scrollable);
+    assert!(overflowing.content_height > overflowing.inner_rect.height());
+}
+
+#[test]
+fn legend_overlay_clamps_to_small_plot_rect() {
+    let small_plot = egui::Rect::from_min_max(egui::pos2(20.0, 10.0), egui::pos2(140.0, 100.0));
+    let layout = legend_overlay_layout(small_plot, 5).unwrap();
+
+    assert!(small_plot.contains_rect(layout.outer_rect));
+    assert_eq!(
+        layout.outer_rect.left(),
+        small_plot.left() + LEGEND_OVERLAY_MARGIN
+    );
+    assert_eq!(
+        layout.outer_rect.right(),
+        small_plot.right() - LEGEND_OVERLAY_MARGIN
+    );
+    assert_eq!(
+        layout.outer_rect.top(),
+        small_plot.top() + LEGEND_OVERLAY_MARGIN
+    );
+    assert_eq!(
+        layout.outer_rect.bottom(),
+        small_plot.bottom() - LEGEND_OVERLAY_MARGIN
+    );
+    assert!(layout.scrollable);
+
+    let tiny_plot = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(12.0, 12.0));
+    assert!(legend_overlay_layout(tiny_plot, 2).is_none());
+}
+
+#[test]
+fn long_legend_names_truncate_on_the_right_with_ellipsis() {
+    let ctx = egui::Context::default();
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let max_width = 96.0;
+        let short = layout_truncated_legend_name(
+            ui.painter(),
+            "speed_rpm",
+            max_width,
+            egui::Color32::WHITE,
+        );
+        assert!(!short.elided);
+        assert_eq!(short.rows.len(), 1);
+        assert_eq!(short.rows[0].text(), "speed_rpm");
+
+        let long_ident = layout_truncated_legend_name(
+            ui.painter(),
+            "motor_controller_field_oriented_control_iq_reference",
+            max_width,
+            egui::Color32::WHITE,
+        );
+        assert!(long_ident.elided);
+        assert_eq!(long_ident.rows.len(), 1);
+        assert!(long_ident.rows[0].text().starts_with("motor"));
+        assert!(long_ident.rows[0].text().ends_with('…'));
+        assert!(long_ident.rect.width() <= max_width + 0.5);
+
+        let long_spaced = layout_truncated_legend_name(
+            ui.painter(),
+            "motor speed controller reference output value",
+            max_width,
+            egui::Color32::WHITE,
+        );
+        assert!(long_spaced.elided);
+        assert_eq!(long_spaced.rows.len(), 1);
+        assert!(long_spaced.rows[0].text().starts_with("motor"));
+        assert!(long_spaced.rows[0].text().ends_with('…'));
+        assert!(long_spaced.rect.width() <= max_width + 0.5);
+    });
+}
+
+#[test]
+fn legend_overlay_scrolls_without_zooming_plot_and_supports_row_clicks() {
+    let ctx = egui::Context::default();
+    let mut state = ChartPluginState::default();
+    for i in 0..(LEGEND_MAX_VISIBLE_ROWS + 5) {
+        let mut legend = ChartLegend::new(i, format!("channel_{i}_very_long_signal_name"));
+        legend.push_prepared(0.0, i as f64);
+        legend.push_prepared(1.0, (i + 1) as f64);
+        state.legends.push(legend);
+    }
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
+    let mut metrics = None;
+
+    // Frame 1: initial layout registers the legend overlay rect.
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                render_chart(ui, &mut state);
+                let metrics_id =
+                    ui.make_persistent_id(("chart_legend_overlay_metrics", ui.ctx().viewport_id()));
+                metrics = ui
+                    .data(|d| d.get_temp::<Option<LegendOverlayMetrics>>(metrics_id))
+                    .flatten();
+            });
+        },
+    );
+
+    let first_metrics = metrics.expect("legend overlay should render");
+    assert_eq!(first_metrics.outer_rect.width(), LEGEND_OVERLAY_WIDTH);
+    assert_eq!(first_metrics.outer_rect.height(), LEGEND_OVERLAY_MAX_HEIGHT);
+    assert!(first_metrics.content_size.y > first_metrics.inner_rect.height());
+    assert!(
+        first_metrics.row_width < first_metrics.inner_rect.width(),
+        "scrollable legend should reserve scrollbar width inside the fixed window"
+    );
+    assert!(state.auto_scroll);
+
+    // Frame 2: hover over the legend overlay so egui hit-tests the scroll area, then scroll down.
+    let hover_pos = first_metrics.outer_rect.center();
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(hover_pos)],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                render_chart(ui, &mut state);
+            });
+        },
+    );
+
+    let mut scrolled_metrics = None;
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(hover_pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -40.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                render_chart(ui, &mut state);
+                let metrics_id =
+                    ui.make_persistent_id(("chart_legend_overlay_metrics", ui.ctx().viewport_id()));
+                scrolled_metrics = ui
+                    .data(|d| d.get_temp::<Option<LegendOverlayMetrics>>(metrics_id))
+                    .flatten();
+            });
+        },
+    );
+    let scrolled_metrics = scrolled_metrics.expect("legend overlay should remain rendered");
+    assert!(
+        state.auto_scroll,
+        "scrolling over the legend overlay should not trigger chart scroll zoom"
+    );
+    assert!(
+        scrolled_metrics.scroll_offset_y > 0.0,
+        "mouse wheel over an overflowing legend overlay should scroll the legend list"
+    );
+
+    // Verify non-scrolling overlay uses full inner width and left/right clicks work.
+    let mut click_state = ChartPluginState::default();
+    click_state
+        .legends
+        .push(ChartLegend::new(0, "alpha".to_owned()));
+    let plot_rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(400.0, 300.0));
+    let expected_layout = legend_overlay_layout(plot_rect, 1).unwrap();
+    let first_row_center = egui::pos2(
+        expected_layout.inner_rect.center().x,
+        expected_layout.inner_rect.top() + LEGEND_ROW_HEIGHT * 0.5,
+    );
+
+    let click_ctx = egui::Context::default();
+    let mut single_metrics = None;
+    for events in [
+        vec![egui::Event::PointerMoved(first_row_center)],
+        vec![
+            egui::Event::PointerMoved(first_row_center),
+            egui::Event::PointerButton {
+                pos: first_row_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        vec![
+            egui::Event::PointerMoved(first_row_center),
+            egui::Event::PointerButton {
+                pos: first_row_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    ] {
+        let _ = click_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    single_metrics = legend_overlay(ui, &mut click_state, plot_rect);
+                });
+            },
+        );
+    }
+    let single_metrics = single_metrics.expect("single-row legend should render");
+    assert_eq!(single_metrics.row_width, single_metrics.inner_rect.width());
+    assert_eq!(single_metrics.scroll_offset_y, 0.0);
+    assert!(!click_state.legends[0].visible);
+
+    for events in [
+        vec![
+            egui::Event::PointerMoved(first_row_center),
+            egui::Event::PointerButton {
+                pos: first_row_center,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        vec![
+            egui::Event::PointerMoved(first_row_center),
+            egui::Event::PointerButton {
+                pos: first_row_center,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    ] {
+        let _ = click_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    legend_overlay(ui, &mut click_state, plot_rect);
+                });
+            },
+        );
+    }
+    assert!(click_state.show_line_dialog);
+    assert_eq!(click_state.editing_legend, Some(0));
+}
+
+#[test]
+fn legend_overlay_uses_lightly_transparent_colors_in_both_themes() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::install(&ctx);
+
+    for preference in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
+        crate::ui::theme::set_theme_preference(&ctx, preference);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let (bg, border, hover) = legend_overlay_colors(ui);
+            assert!(
+                bg.a() > 0 && bg.a() < 140,
+                "expected sheer background alpha, got {}",
+                bg.a()
+            );
+            assert!(border.a() > bg.a() && border.a() < 220);
+            assert!(hover.a() > 0 && hover.a() < 160);
+        });
+    }
 }
