@@ -10,14 +10,14 @@ fn discovers_project_sources_from_the_test_elf() {
     assert!(
         sources
             .iter()
-            .any(|path| path.ends_with("src/dwarf/extract.rs")),
-        "source list did not contain extract.rs: {sources:?}"
+            .any(|path| path.ends_with("src/dwarf/extract/mod.rs")),
+        "source list did not contain extract/mod.rs: {sources:?}"
     );
     assert!(
         index
             .executable_lines
             .iter()
-            .any(|row| row.path.ends_with("src/dwarf/extract.rs") && row.address != 0),
-        "source line index did not contain executable extract.rs rows"
+            .any(|row| row.path.ends_with("src/dwarf/extract/mod.rs") && row.address != 0),
+        "source line index did not contain executable extract/mod.rs rows"
     );
 }
