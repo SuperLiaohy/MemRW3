@@ -23,7 +23,8 @@
 - **采集状态提示**: Control Bar 的底色、描边和开始/暂停按钮随未连接、已暂停、采集中状态联动
 - **断开数据保留**: 断开 Probe 只停止采集并释放连接，Chart、Table 与 SVD 保留最后一次显示值
 - **物理断链检测**: 采集、空槽及暂停状态都会检测 Probe/Core 链路；连续失败后自动断开并显示 Toast
-- **配置保存/加载**: JSON 格式保存 Probe 配置、变量池、插件 payload、ELF 路径；Chart/Table 各自保存图例和表格条目
+- **中英双语界面**: 控制栏支持运行时切换简体中文/英文界面，语言偏好随配置文件保存（旧配置默认回退中文）
+- **配置保存/加载**: JSON 格式保存 Probe 配置、变量池、插件 payload、ELF 路径与界面语言；Chart/Table 各自保存图例和表格条目
 - **多探针支持**: CMSIS-DAP / ST-Link / J-Link，SWD / JTAG 协议，可调速度 100-20000 kHz
 - **跨平台**: Linux / macOS / Windows
 
@@ -232,6 +233,7 @@ src/
 │   ├── shell.rs         # eframe::App 根视图
 │   ├── config.rs        # 配置保存/加载
 │   └── fonts.rs         # 系统中文字体加载
+├── i18n.rs              # 中英双语切换与 tr! 宏
 ├── dwarf/
 │   ├── mod.rs           # DWARF 模块入口
 │   ├── types.rs         # TreeNode / DwarfState / ExtendConfig / ExtendType
@@ -240,7 +242,8 @@ src/
 │       ├── cus.rs       # 编译单元扫描
 │       ├── variables.rs # 变量/字段节点构建
 │       ├── resolve.rs   # 类型解析
-│       └── fields.rs    # 属性取值、成员偏移、基础类型映射
+│       ├── fields.rs    # 属性取值、成员偏移、基础类型映射
+│       └── tests.rs
 ├── model/
 │   ├── debug.rs         # 调试命令、目标状态、断点/栈/局部变量/汇编快照 DTO
 │   ├── mod.rs           # Model 模块入口
