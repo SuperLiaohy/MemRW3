@@ -24,7 +24,7 @@ pub(super) fn render_navigator(ui: &mut Ui, state: &mut DebugPluginState) {
                 "Breakpoints ({})",
                 state.snapshot.breakpoints.len()
             ),
-            96.0,
+            118.0,
         );
     });
     ui.separator();

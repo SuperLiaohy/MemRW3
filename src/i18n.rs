@@ -85,25 +85,24 @@ pub const fn has_brace(text: &str) -> bool {
 ///   `format!` 语法。
 #[macro_export]
 macro_rules! tr {
-    ($zh:literal, $en:literal) => {{
+    ($zh:literal, $en:literal $(,)?) => {{
         const _: () = assert!(
-            !$crate::i18n::has_brace(stringify!($zh))
-                && !$crate::i18n::has_brace(stringify!($en)),
+            !$crate::i18n::has_brace($zh) && !$crate::i18n::has_brace($en),
             "tr! 静态文案不能包含花括号占位符：请显式传入 format 参数"
         );
         $crate::i18n::lang().text($zh, $en)
     }};
-    ($zh:literal, $en:literal, $($arg:tt)*) => {
+    ($zh:literal, $en:literal, $($arg:tt)+) => {
         match $crate::i18n::lang() {
-            $crate::i18n::Lang::Zh => format!($zh, $($arg)*),
-            $crate::i18n::Lang::En => format!($en, $($arg)*),
+            $crate::i18n::Lang::Zh => format!($zh, $($arg)+),
+            $crate::i18n::Lang::En => format!($en, $($arg)+),
         }
     };
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Lang;
+    use super::{Lang, has_brace};
 
     #[test]
     fn lang_selects_the_matching_literal() {
@@ -125,5 +124,13 @@ mod tests {
             assert_eq!(parsed, lang);
         }
         assert_eq!(serde_json::to_string(&Lang::En).unwrap(), "\"en\"");
+    }
+
+    #[test]
+    fn has_brace_ignores_unicode_escapes_and_static_trailing_comma_works() {
+        assert!(!has_brace("plain text \u{2014}"));
+        assert!(has_brace("value: {}"));
+        let label: &'static str = crate::tr!("采集", "Acquire",);
+        assert!(matches!(label, "采集" | "Acquire"));
     }
 }

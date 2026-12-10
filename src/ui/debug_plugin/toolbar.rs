@@ -53,7 +53,7 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
         |ui| {
             ui.label(RichText::new("●").color(color));
             ui.add_sized(
-                [76.0, 20.0],
+                [92.0, 20.0],
                 egui::Label::new(RichText::new(status).strong()).truncate(),
             );
             if state.command_pending {
@@ -300,10 +300,7 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
 pub(super) fn step_method_label(method: Option<StepExecutionMethod>) -> &'static str {
     match method {
         Some(StepExecutionMethod::HardwareBreakpoint) => {
-            tr!(
-                "步进: 硬件断点加速",
-                "Step: hardware breakpoint acceleration"
-            )
+            tr!("步进: 硬件断点加速", "Step: HW breakpoint")
         }
         Some(StepExecutionMethod::SingleStep) => tr!("步进: SingleStep", "Step: SingleStep"),
         None => tr!("步进: —", "Step: —"),

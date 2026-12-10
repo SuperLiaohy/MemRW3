@@ -16,6 +16,8 @@ use crate::ui::plugin::{
 };
 use crate::ui::theme;
 
+const REFRESH_COL_WIDTH: f32 = 92.0;
+
 pub struct TablePluginState {
     roots: Vec<TableNode>,
     next_node_id: u64,
@@ -289,7 +291,7 @@ fn render_variable_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &Varia
             egui::Label::new(RichText::new(tr!("当前值", "Current Value")).strong()),
         );
         ui.add_sized(
-            [75.0, 18.0],
+            [REFRESH_COL_WIDTH, 18.0],
             egui::Label::new(RichText::new(tr!("刷新频率", "Refresh Rate")).strong()),
         );
         ui.label(RichText::new(tr!("写入", "Write")).strong());
@@ -400,7 +402,7 @@ fn render_node(
                     .truncate(),
             );
             ui.add_sized(
-                [75.0, 20.0],
+                [REFRESH_COL_WIDTH, 20.0],
                 egui::DragValue::new(&mut leaf.refresh_hz)
                     .range(1..=60)
                     .speed(1)
@@ -433,7 +435,7 @@ fn render_node(
                         .color(theme::muted_text(ui)),
                 ),
             );
-            ui.add_space(75.0);
+            ui.add_space(REFRESH_COL_WIDTH);
         }
 
         if is_root

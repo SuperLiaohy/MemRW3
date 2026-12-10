@@ -130,8 +130,6 @@ impl MemRW3App {
             }
         };
 
-        i18n::set_lang(config.lang);
-
         let mut new_pool = VariablePool::default();
         for sv in &config.variables {
             let c = dwarf::types::ExtendConfig {
@@ -192,6 +190,7 @@ impl MemRW3App {
         self.session.config.probe_protocol = config.probe_protocol;
         self.session.config.probe_speed_khz = config.probe_speed_khz;
         self.session.config.pool = new_pool;
+        i18n::set_lang(config.lang);
         let request_id = self.next_request_id();
         let _ = self.probe_worker.send(ProbeCommand::Debug {
             request_id,

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use eframe::egui::{self, RichText, Ui};
 
+use crate::i18n::{self, Lang};
 use crate::model::VariablePool;
 use crate::tr;
 use crate::ui::plugin::{MemRWPlugin, PluginAction, PluginRenderContext};
@@ -464,8 +465,12 @@ fn dock_control_bar(
             } else {
                 tr!("暂停插件", "Pause plugin")
             };
+            let pause_width = match i18n::lang() {
+                Lang::Zh => 72.0,
+                Lang::En => 108.0,
+            };
             action.toggle_paused = ui
-                .add_sized([72.0, 22.0], egui::Button::new(pause_label))
+                .add_sized([pause_width, 22.0], egui::Button::new(pause_label))
                 .on_hover_text(if paused {
                     tr!(
                         "恢复此插件的数据更新和交互",

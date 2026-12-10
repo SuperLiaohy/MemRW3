@@ -124,7 +124,7 @@ pub fn chart_panel(
                     }
                 }
                 ui.separator();
-                egui::ComboBox::from_label(tr!("X轴", "X axis"))
+                egui::ComboBox::new("chart_x_axis", tr!("X轴", "X axis"))
                     .selected_text(x_mode_label(&state.x_mode))
                     .width(80.0)
                     .show_ui(ui, |ui| {
@@ -162,7 +162,7 @@ pub fn chart_panel(
                     }
                     ui.label("s");
                 }
-                egui::ComboBox::from_label(tr!("Y轴", "Y axis"))
+                egui::ComboBox::new("chart_y_axis", tr!("Y轴", "Y axis"))
                     .selected_text(y_mode_label(&state.y_mode))
                     .width(80.0)
                     .show_ui(ui, |ui| {

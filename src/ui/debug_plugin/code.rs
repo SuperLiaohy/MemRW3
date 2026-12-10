@@ -15,7 +15,7 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
             &mut state.code_view,
             CodeView::Assembly,
             tr!("汇编", "Disassembly"),
-            64.0,
+            96.0,
         )
         .clicked();
         ui.separator();

@@ -10,14 +10,14 @@ pub(super) fn render_inspector(ui: &mut Ui, state: &mut DebugPluginState) {
             &mut state.inspector_tab,
             InspectorTab::CallStack,
             tr!("调用栈", "Call stack"),
-            72.0,
+            88.0,
         );
         stable_selectable_value(
             ui,
             &mut state.inspector_tab,
             InspectorTab::StackMemory,
             tr!("栈内存", "Stack memory"),
-            72.0,
+            104.0,
         );
     });
     ui.separator();
