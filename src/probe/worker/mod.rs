@@ -164,6 +164,9 @@ pub enum ProbeCommand {
         path: PathBuf,
         generation: u64,
     },
+    ClearProgram {
+        generation: u64,
+    },
     Debug {
         request_id: u64,
         command: DebugCommand,
@@ -592,6 +595,9 @@ impl ProbeWorker {
             ProbeCommand::LoadProgram { path, generation } => {
                 self.handle_load_program(&path, generation, None);
             }
+            ProbeCommand::ClearProgram { generation } => {
+                self.handle_clear_program(generation, None);
+            }
             ProbeCommand::Debug {
                 request_id,
                 command,
@@ -800,6 +806,9 @@ impl ProbeWorker {
             }
             ProbeCommand::LoadProgram { path, generation } => {
                 self.handle_load_program(&path, generation, Some(core));
+            }
+            ProbeCommand::ClearProgram { generation } => {
+                self.handle_clear_program(generation, Some(core));
             }
             ProbeCommand::Debug {
                 request_id,
@@ -1020,5 +1029,26 @@ impl ProbeWorker {
         };
         self.publish_debug(None);
         self.emit(ProbeEvent::ProgramLoaded { generation, result });
+    }
+
+    fn handle_clear_program(&mut self, generation: u64, mut core: Option<&mut probe_rs::Core<'_>>) {
+        self.last_step_method = None;
+        self.clear_temporary_breakpoint(core.as_deref_mut());
+        self.clear_installed_breakpoints(core.as_deref_mut());
+        self.debug_info = None;
+        self.program_generation = generation;
+        self.program_path = None;
+        self.source_files.clear();
+        self.source_lines = Arc::from([]);
+        self.program_code = None;
+        self.latest_instructions.clear();
+        self.stop_id = self.stop_id.wrapping_add(1);
+        self.invalidate_halted_data();
+        self.reconcile_breakpoints(core);
+        self.publish_debug(None);
+        self.emit(ProbeEvent::ProgramLoaded {
+            generation,
+            result: Ok(()),
+        });
     }
 }

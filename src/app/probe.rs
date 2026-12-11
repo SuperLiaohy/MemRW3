@@ -243,17 +243,14 @@ impl MemRW3App {
         if generation == 0 || generation == self.sent_program_generation {
             return;
         }
-        let Some(path) = self.variable_tree.loaded_elf_path() else {
-            return;
-        };
-        if self
-            .probe_worker
-            .send(ProbeCommand::LoadProgram {
+        let command = match self.variable_tree.loaded_elf_path() {
+            Some(path) => ProbeCommand::LoadProgram {
                 path: path.into(),
                 generation,
-            })
-            .is_ok()
-        {
+            },
+            None => ProbeCommand::ClearProgram { generation },
+        };
+        if self.probe_worker.send(command).is_ok() {
             self.sent_program_generation = generation;
         }
     }

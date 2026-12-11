@@ -63,7 +63,15 @@ impl eframe::App for MemRW3App {
         }
         self.handle_plugin_actions(update_actions);
 
-        let bs_open = self.variable_tree.is_open_in(ui.ctx().viewport_id());
+        if let Some(active_id) = self.dock.active_plugin_id() {
+            self.variable_tree
+                .close_if_not_plugin(ui.ctx().viewport_id(), active_id);
+        } else {
+            self.variable_tree.close_in(ui.ctx().viewport_id());
+        }
+        let bs_open = self
+            .variable_tree
+            .is_open_in(ui.ctx().viewport_id(), self.dock.active_plugin_id());
         let dialog_open = self.plugins.iter().any(|plugin| plugin.is_dialog_open());
         let running = self.session.is_running();
         let interaction_enabled = !self.is_flashing();

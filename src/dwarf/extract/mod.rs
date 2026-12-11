@@ -17,7 +17,7 @@ use gimli::{
 use object::{Object, ObjectSection};
 use typed_path::{TypedPath, UnixPath, WindowsPath};
 
-use super::model::{CompositeKind, DwarfModel, NodeId, NodeKind, NodeLocation};
+use super::model::{CompositeKind, DwarfModel};
 use crate::model::ScalarType;
 use cus::collect_model;
 use fields::attr_to_string;
@@ -269,93 +269,6 @@ pub(crate) fn load_elf_model_from_bytes(data: &[u8]) -> Result<DwarfModel, Strin
     };
     let dwarf = load_dwarf(&object, endian).map_err(|e| format!("加载 DWARF 失败: {e}"))?;
     collect_model(&dwarf).map_err(|e| format!("解析 DWARF 数据失败: {e}"))
-}
-
-/// Transitional adapter retained for Batch 3a so existing UI compiles unchanged until Batch 3b.
-pub fn load_elf(path: &str) -> Result<Vec<super::types::CuInfo>, String> {
-    let model = load_elf_model(path)?;
-    Ok(model_to_legacy_cus(&model))
-}
-
-fn model_to_legacy_cus(model: &DwarfModel) -> Vec<super::types::CuInfo> {
-    use super::types::{BasicType, CuInfo, TreeNode};
-
-    fn scalar_to_basic(st: ScalarType) -> BasicType {
-        match st {
-            ScalarType::U8 => BasicType::U8,
-            ScalarType::U16 => BasicType::U16,
-            ScalarType::U32 => BasicType::U32,
-            ScalarType::U64 => BasicType::U64,
-            ScalarType::I8 => BasicType::I8,
-            ScalarType::I16 => BasicType::I16,
-            ScalarType::I32 => BasicType::I32,
-            ScalarType::I64 => BasicType::I64,
-            ScalarType::Float => BasicType::Float,
-            ScalarType::Double => BasicType::Double,
-            ScalarType::Other => BasicType::Other(String::new()),
-        }
-    }
-
-    fn convert_node(
-        model: &DwarfModel,
-        id: NodeId,
-        parent_legacy_id: Option<usize>,
-        next_id: &mut usize,
-    ) -> TreeNode {
-        *next_id += 1;
-        let my_id = *next_id;
-        let node = model.node(id).expect("valid NodeId in DwarfModel");
-        let children: Vec<TreeNode> = node
-            .children
-            .iter()
-            .map(|&child_id| convert_node(model, child_id, Some(my_id), next_id))
-            .collect();
-        let basic_type = match &node.kind {
-            NodeKind::Scalar { scalar_type } => scalar_to_basic(*scalar_type),
-            NodeKind::Pointer { .. } => BasicType::Pointer(node.size.min(u32::from(u8::MAX)) as u8),
-            NodeKind::Composite { .. } => BasicType::Struct(node.type_name.clone()),
-            NodeKind::Array { count, .. } => {
-                let elem_bt = children
-                    .first()
-                    .map(|c| c.basic_type.clone())
-                    .unwrap_or_else(|| BasicType::Other(node.type_name.clone()));
-                BasicType::ArrayElem(Box::new(elem_bt), *count)
-            }
-            NodeKind::Bitfield { .. } | NodeKind::Other => BasicType::Other(node.type_name.clone()),
-        };
-        let address = match node.location {
-            NodeLocation::Absolute(a) | NodeLocation::FieldOffset(a) => a,
-            NodeLocation::ArrayPrototype => 0,
-        };
-        TreeNode {
-            id: my_id,
-            parent_id: parent_legacy_id,
-            name: node.name.clone(),
-            type_name: node.type_name.clone(),
-            basic_type,
-            address,
-            size: node.size,
-            children,
-        }
-    }
-
-    let mut next_id = 0usize;
-    let mut cus = Vec::with_capacity(model.cus.len());
-    for cu in &model.cus {
-        next_id += 1;
-        let dir_id = next_id;
-        let variables = cu
-            .variables
-            .iter()
-            .map(|&id| convert_node(model, id, None, &mut next_id))
-            .collect();
-        cus.push(CuInfo {
-            cu_name: cu.cu_name.clone(),
-            variables,
-            dir_id,
-        });
-    }
-    cus
 }
 
 pub type SourceLineRecord = crate::model::ExecutableLineView;

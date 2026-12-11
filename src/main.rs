@@ -33,7 +33,7 @@ fn default_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 }
 
 fn main() -> Result<()> {
-    let dwarf_state = dwarf::types::DwarfState::new(Vec::new());
+    let dwarf_model = dwarf::model::DwarfModel::default();
 
     eframe::run_native(
         "MemRW3 - Memory Read/Write Monitor",
@@ -46,7 +46,7 @@ fn main() -> Result<()> {
         },
         Box::new(move |cc| {
             app::setup_fonts(&cc.egui_ctx);
-            Ok(Box::new(MemRW3App::new(dwarf_state, cc.egui_ctx.clone())))
+            Ok(Box::new(MemRW3App::new(dwarf_model, cc.egui_ctx.clone())))
         }),
     )
     .map_err(|e| anyhow!("{}", e))?;

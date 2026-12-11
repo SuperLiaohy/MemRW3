@@ -35,7 +35,7 @@ impl DockLayoutState {
         self.paused.insert(plugin_id.to_owned(), paused);
     }
 
-    fn active_plugin_id(&self) -> Option<&str> {
+    pub fn active_plugin_id(&self) -> Option<&str> {
         self.active_plugin.as_deref()
     }
 
@@ -343,7 +343,7 @@ fn show_plugin_docked(
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_height(ui.available_height());
-            let overlay_open = variable_tree.is_open_in(ui.ctx().viewport_id());
+            let overlay_open = variable_tree.is_open_in(ui.ctx().viewport_id(), Some(plugin.id()));
             let paused = dock.is_plugin_paused(plugin.id());
             let controls = dock_control_bar(ui, Some(plugin.title()), "Pop out", paused);
             if controls.toggle_paused {
@@ -351,6 +351,7 @@ fn show_plugin_docked(
                 actions.extend(plugin.on_enabled_changed(!dock.is_plugin_paused(plugin.id())));
             }
             if controls.move_viewport {
+                variable_tree.close_in(ui.ctx().viewport_id());
                 dock.set_popped(plugin.id(), true);
             } else {
                 let paused = dock.is_plugin_paused(plugin.id());
@@ -393,7 +394,8 @@ fn show_popout_viewports(
                 }
                 let mut pop_in = false;
                 egui::CentralPanel::default().show_inside(viewport_ui, |ui| {
-                    let overlay_open = variable_tree.is_open_in(ui.ctx().viewport_id());
+                    let overlay_open =
+                        variable_tree.is_open_in(ui.ctx().viewport_id(), Some(plugin.id()));
                     let paused = dock.is_plugin_paused(plugin.id());
                     let controls = dock_control_bar(ui, Some(plugin.title()), "Pop in", paused);
                     if controls.toggle_paused {

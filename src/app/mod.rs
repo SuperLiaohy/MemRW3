@@ -50,7 +50,7 @@ impl MemRW3App {
         ]
     }
 
-    pub fn new(dwarf_state: dwarf::types::DwarfState, repaint_ctx: egui::Context) -> Self {
+    pub fn new(dwarf_model: dwarf::model::DwarfModel, repaint_ctx: egui::Context) -> Self {
         let mut session = AppSession::default();
         let mut chips: Vec<String> = probe_rs::config::Registry::from_builtin_families()
             .families()
@@ -73,7 +73,7 @@ impl MemRW3App {
             dock: DockLayoutState::default(),
             session,
             probe_settings: ui::ProbeSettingsModal::default(),
-            variable_tree: VariableTreePanel::new(dwarf_state),
+            variable_tree: VariableTreePanel::new(dwarf_model),
             plugins: Self::default_plugins(),
             probe_worker,
             toasts: egui_notify::Toasts::default().with_anchor(egui_notify::Anchor::BottomRight),

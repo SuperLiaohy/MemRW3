@@ -9,6 +9,7 @@ pub mod theme;
 mod vari_properties;
 mod vari_tree;
 pub mod variable_tree_panel;
+pub mod variable_tree_state;
 
 pub use control_bar::*;
 pub use native_dialog::*;

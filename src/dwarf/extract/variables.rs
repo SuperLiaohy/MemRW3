@@ -43,7 +43,6 @@ pub(super) fn build_node_in_arena(
     };
 
     nodes.push(DwarfNode {
-        id: my_id,
         parent,
         name,
         type_name,
@@ -85,7 +84,6 @@ pub(super) fn build_node_in_arena(
                         let field_size =
                             u32::try_from(field.type_ref.size.unwrap_or(0)).unwrap_or(0);
                         nodes.push(DwarfNode {
-                            id: child_id,
                             parent: Some(my_id),
                             name: field_name,
                             type_name: format!("{field_type_name} : {bit_size}"),

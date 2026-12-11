@@ -49,7 +49,6 @@ pub enum NodeLocation {
 
 #[derive(Debug, Clone)]
 pub struct DwarfNode {
-    pub id: NodeId,
     pub parent: Option<NodeId>,
     pub name: String,
     pub type_name: String,
@@ -70,10 +69,6 @@ impl DwarfNode {
             | NodeKind::Bitfield { .. }
             | NodeKind::Other => ScalarType::Other,
         }
-    }
-
-    pub fn is_array(&self) -> bool {
-        matches!(self.kind, NodeKind::Array { .. })
     }
 
     pub fn is_array_prototype(&self) -> bool {
@@ -205,14 +200,11 @@ impl DwarfModel {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.cus.is_empty()
-    }
-
     pub fn node(&self, id: NodeId) -> Option<&DwarfNode> {
         self.nodes.get(id.0)
     }
 
+    #[cfg(test)]
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
@@ -613,7 +605,6 @@ mod tests {
         // Root 3: Samples: u32 @ 0x2000_0100 (case-sensitivity check)
         let nodes = vec![
             DwarfNode {
-                id: NodeId(0),
                 parent: None,
                 name: "samples".to_owned(),
                 type_name: "Sample[2]".to_owned(),
@@ -627,7 +618,6 @@ mod tests {
                 children: vec![NodeId(1)],
             },
             DwarfNode {
-                id: NodeId(1),
                 parent: Some(NodeId(0)),
                 name: "[0]".to_owned(),
                 type_name: "Sample".to_owned(),
@@ -639,7 +629,6 @@ mod tests {
                 children: vec![NodeId(2)],
             },
             DwarfNode {
-                id: NodeId(2),
                 parent: Some(NodeId(1)),
                 name: "value".to_owned(),
                 type_name: "uint32_t".to_owned(),
@@ -651,7 +640,6 @@ mod tests {
                 children: Vec::new(),
             },
             DwarfNode {
-                id: NodeId(3),
                 parent: None,
                 name: "Samples".to_owned(),
                 type_name: "uint32_t".to_owned(),
