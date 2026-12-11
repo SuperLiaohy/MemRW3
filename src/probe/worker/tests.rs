@@ -697,6 +697,223 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
 }
 
 #[test]
+#[ignore = "requires a connected hardware probe and MEMRW3_HARDWARE_CONFIG"]
+fn hardware_acquires_live_stream_latest_and_registers() {
+    let config_path = std::env::var("MEMRW3_HARDWARE_CONFIG")
+        .expect("set MEMRW3_HARDWARE_CONFIG to a MemRW3 JSON config");
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).expect("read hardware config"))
+            .expect("parse hardware config");
+    let elf_path = config["elf_path"].as_str().expect("elf_path");
+    let chip_name = config["probe_chip"]
+        .as_str()
+        .expect("probe_chip")
+        .to_owned();
+    let speed_khz = config["probe_speed_khz"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .expect("probe_speed_khz");
+    let protocol = match config["probe_protocol"]
+        .as_str()
+        .unwrap_or("SWD")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "JTAG" => WireProtocol::Jtag,
+        _ => WireProtocol::Swd,
+    };
+
+    // 1. Parse real ELF via DwarfModel and trace s_abc.{a, b, c}.
+    let model = crate::dwarf::extract::load_elf_model(elf_path).expect("load real ELF model");
+    let trace_one = |sym: &str| {
+        let path = crate::dwarf::model::SymbolPath::parse(sym).unwrap();
+        let mut hits = model.trace_exact(&path);
+        assert_eq!(hits.len(), 1, "expected unique match for {sym}");
+        hits.remove(0)
+    };
+    let var_a = trace_one("s_abc.a");
+    let var_b = trace_one("s_abc.b");
+    let var_c = trace_one("s_abc.c");
+
+    let mut pool = crate::model::VariablePool::default();
+    let (id_a, _bind_a_stream) = pool.intern_and_bind(
+        &crate::model::VariableSpec {
+            name: "s_abc.a".into(),
+            address: var_a.address,
+            scalar_type: var_a.scalar_type,
+            size: var_a.size,
+        },
+        true,
+        crate::model::VariableReadClass::Stream,
+    );
+    let _bind_a_latest = pool
+        .bind(id_a, true, crate::model::VariableReadClass::Latest)
+        .unwrap();
+    let (id_b, _) = pool.intern_and_bind(
+        &crate::model::VariableSpec {
+            name: "s_abc.b".into(),
+            address: var_b.address,
+            scalar_type: var_b.scalar_type,
+            size: var_b.size,
+        },
+        true,
+        crate::model::VariableReadClass::Latest,
+    );
+    let (id_c, _) = pool.intern_and_bind(
+        &crate::model::VariableSpec {
+            name: "s_abc.c".into(),
+            address: var_c.address,
+            scalar_type: var_c.scalar_type,
+            size: var_c.size,
+        },
+        true,
+        crate::model::VariableReadClass::Latest,
+    );
+
+    // Build validated AcqPlan from VariablePool.
+    let mut slot_map = std::collections::HashMap::new();
+    let mut slots = Vec::new();
+    let mut mappings = Vec::new();
+    for var in pool.iter() {
+        let addrs = crate::probe::ProbeSession::slot_addresses(var.address, var.size);
+        let byte_offset = (var.address & 3) as usize;
+        let mut slot_indices = Vec::new();
+        for addr in addrs {
+            let idx = *slot_map.entry(addr).or_insert_with(|| {
+                let i = slots.len();
+                slots.push(crate::probe::AcqSlot {
+                    address: addr,
+                    needed_for_latest: var.latest_readers() > 0,
+                });
+                i
+            });
+            if var.latest_readers() > 0 {
+                slots[idx].needed_for_latest = true;
+            }
+            slot_indices.push(idx);
+        }
+        mappings.push(crate::probe::VarSlotMapping {
+            slot_indices,
+            size: var.size,
+            byte_offset,
+            incoming: var.incoming.clone(),
+            latest: var.latest.clone(),
+            stream_enabled: var.stream_readers() > 0,
+            latest_enabled: var.latest_readers() > 0,
+        });
+    }
+    let plan = crate::probe::session::AcqPlan::new(slots, mappings).expect("valid AcqPlan");
+
+    // 2. Connect to live STM32 and ensure MCU is running.
+    let mut probe_session = crate::probe::ProbeSession::default();
+    probe_session.chip_name = chip_name;
+    probe_session.protocol = protocol;
+    probe_session.speed_khz = speed_khz;
+    probe_session.selected_probe = None;
+    probe_session.set_acq_plan(plan);
+    let mut session = probe_session.connect().expect("connect live STM32");
+    let mut core = session.core(0).expect("open core 0");
+    if core.status().is_ok_and(|s| s.is_halted()) {
+        core.run().expect("resume core 0");
+    }
+
+    // 3. Acquire live Stream + Latest samples across ~40ms so s_abc.a (1ms loop) advances.
+    let start = Instant::now();
+    probe_session.timer = start;
+    let mut cycles = 0usize;
+    while start.elapsed() < Duration::from_millis(40) || cycles < 20 {
+        let acquired = probe_session
+            .acquire_from_slots(&mut core)
+            .expect("live acquire_from_slots");
+        assert!(acquired);
+        cycles += 1;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let mut samples_a = Vec::new();
+    pool.get(id_a).unwrap().incoming.drain_into(&mut samples_a);
+    assert!(
+        samples_a.len() >= 10,
+        "expected >= 10 streamed samples for s_abc.a, got {}",
+        samples_a.len()
+    );
+    assert!(
+        samples_a.windows(2).all(|w| w[0].0 < w[1].0),
+        "stream timestamps must be strictly increasing"
+    );
+    let values_a: Vec<i32> = samples_a
+        .iter()
+        .map(|(_, raw)| i32::from_le_bytes(raw[..4].try_into().unwrap()))
+        .collect();
+    assert!(
+        values_a.iter().all(|&v| (0..100).contains(&v)),
+        "expected s_abc.a in 0..100, got {values_a:?}"
+    );
+    let min_a = *values_a.iter().min().unwrap();
+    let max_a = *values_a.iter().max().unwrap();
+    assert_ne!(
+        min_a, max_a,
+        "expected live s_abc.a to increment during 40ms acquisition"
+    );
+
+    let (ver_a, latest_a_raw) = pool
+        .get(id_a)
+        .unwrap()
+        .latest
+        .load()
+        .expect("LatestValue for s_abc.a");
+    assert!(ver_a >= cycles as u64);
+    let latest_a = i32::from_le_bytes(latest_a_raw[..4].try_into().unwrap());
+    assert_eq!(latest_a, *values_a.last().unwrap());
+
+    let (_, latest_b_raw) = pool
+        .get(id_b)
+        .unwrap()
+        .latest
+        .load()
+        .expect("LatestValue for s_abc.b");
+    let val_b = f32::from_le_bytes(latest_b_raw[..4].try_into().unwrap());
+    assert!(
+        (val_b - 0.1_f32).abs() < 1e-5,
+        "expected s_abc.b ≈ 0.1, got {val_b}"
+    );
+
+    let (_, latest_c_raw) = pool
+        .get(id_c)
+        .unwrap()
+        .latest
+        .load()
+        .expect("LatestValue for s_abc.c");
+    assert_eq!(latest_c_raw[0], 2, "expected s_abc.c == 2");
+
+    // 4. Read Cortex-M CPUID register (0xE000_ED00) via ProbeSession::read_registers.
+    let reg_results = crate::probe::ProbeSession::read_registers(
+        &mut core,
+        &[crate::model::RegisterReadRequest {
+            id: 1,
+            address: 0xE000_ED00,
+            width: crate::model::RegisterWidth::B4,
+        }],
+    );
+    assert_eq!(reg_results.len(), 1);
+    assert_eq!(reg_results[0].0, 1);
+    let cpuid = reg_results[0]
+        .1
+        .as_ref()
+        .copied()
+        .expect("read Cortex-M CPUID");
+    assert_eq!(
+        (cpuid >> 24) & 0xFF,
+        0x41,
+        "expected ARM implementer 0x41 in CPUID 0x{cpuid:08X}"
+    );
+    println!(
+        "Live STM32 acquisition OK: {cycles} cycles, s_abc.a range [{min_a}..{max_a}] (latest={latest_a}), s_abc.b={val_b}, s_abc.c={}, CPUID=0x{cpuid:08X}",
+        latest_c_raw[0]
+    );
+}
+
+#[test]
 #[ignore = "parses the complete host test binary and is intentionally slow"]
 fn resolves_a_real_source_breakpoint_from_the_test_elf() {
     if !cfg!(debug_assertions) {
