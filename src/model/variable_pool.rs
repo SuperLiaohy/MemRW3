@@ -184,10 +184,12 @@ impl VariablePool {
         self.id_index.contains_key(&id)
     }
 
-    pub fn find_by_name_addr(&self, name: &str, address: u64) -> Option<&PooledVariable> {
-        self.variables
-            .iter()
-            .find(|v| v.name == name && v.address == address)
+    pub fn index_of(&self, id: usize) -> Option<usize> {
+        self.id_index.get(&id).copied()
+    }
+
+    pub fn id_at_index(&self, index: usize) -> Option<usize> {
+        self.variables.get(index).map(|variable| variable.id)
     }
 
     pub fn find_compatible(

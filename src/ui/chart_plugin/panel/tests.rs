@@ -96,24 +96,50 @@ fn point_markers_use_only_points_inside_the_current_plot_view() {
 }
 
 #[test]
-fn sparse_point_settings_are_saved_and_legacy_configs_still_load() {
-    let current = serde_json::json!({
-        "legends": [],
-        "show_sparse_points": true,
-        "sparse_point_threshold": 17
-    });
-    match serde_json::from_value::<super::SavedChartPayload>(current).unwrap() {
-        super::SavedChartPayload::Current(config) => {
-            assert!(config.show_sparse_points);
-            assert_eq!(config.sparse_point_threshold, 17);
-        }
-        super::SavedChartPayload::Legacy(_) => panic!("expected current chart config"),
-    }
+fn chart_config_v2_roundtrips_pool_indices_and_rejects_legacy_array() {
+    let mut pool = VariablePool::default();
+    let dropped_id = add_u8(&mut pool, "dropped", 0x1000);
+    let kept_id = add_u8(&mut pool, "kept", 0x1004);
+    pool.remove(dropped_id);
 
-    match serde_json::from_value::<super::SavedChartPayload>(serde_json::json!([])).unwrap() {
-        super::SavedChartPayload::Legacy(legends) => assert!(legends.is_empty()),
-        super::SavedChartPayload::Current(_) => panic!("expected legacy chart config"),
-    }
+    let mut state = ChartPluginState::default();
+    state.show_sparse_points = true;
+    state.sparse_point_threshold = 17;
+    state.add_legend(kept_id, None, &pool, "Kept".into(), egui::Color32::GREEN);
+    let payload = state.save_config(&pool);
+
+    let mut restored_pool = VariablePool::default();
+    add_u8(&mut restored_pool, "kept", 0x1004);
+    let mut restored = ChartPluginState::default();
+    restored.load_config(&payload, &mut restored_pool).unwrap();
+    assert!(restored.show_sparse_points);
+    assert_eq!(restored.sparse_point_threshold, 17);
+    assert_eq!(restored.legends.len(), 1);
+    assert_eq!(restored.legends[0].curve_name, "Kept");
+    assert_eq!(restored.legends[0].variable_id, 0);
+
+    // Legacy array format and zero buffer_size are rejected cleanly.
+    assert!(
+        restored
+            .load_config(&serde_json::json!([]), &mut restored_pool)
+            .is_err()
+    );
+    assert!(
+        restored
+            .load_config(
+                &serde_json::json!({
+                    "legends": [{
+                        "pool_index": 0,
+                        "curve_name": "zero",
+                        "color": [255, 255, 255, 255],
+                        "visible": true,
+                        "buffer_size": 0
+                    }]
+                }),
+                &mut restored_pool
+            )
+            .is_err()
+    );
 }
 
 #[test]

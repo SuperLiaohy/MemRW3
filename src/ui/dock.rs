@@ -35,6 +35,10 @@ impl DockLayoutState {
         self.paused.insert(plugin_id.to_owned(), paused);
     }
 
+    pub fn reset_paused(&mut self) {
+        self.paused.clear();
+    }
+
     pub fn active_plugin_id(&self) -> Option<&str> {
         self.active_plugin.as_deref()
     }
@@ -507,6 +511,11 @@ mod tests {
 
         dock.toggle_plugin_paused("chart");
         assert!(!dock.is_plugin_paused("chart"));
+
+        dock.toggle_plugin_paused("table");
+        assert!(dock.is_plugin_paused("table"));
+        dock.reset_paused();
+        assert!(!dock.is_plugin_paused("table"));
     }
 
     #[test]

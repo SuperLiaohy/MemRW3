@@ -241,13 +241,8 @@ impl ChartPluginState {
 }
 
 #[derive(Serialize, Deserialize)]
-struct SavedChartLegend {
-    variable_name: String,
-    variable_address: u64,
-    #[serde(default)]
-    variable_type: Option<ExtendType>,
-    #[serde(default)]
-    variable_size: Option<u32>,
+struct SavedChartLegendV2 {
+    pool_index: usize,
     curve_name: String,
     color: [u8; 4],
     visible: bool,
@@ -255,19 +250,12 @@ struct SavedChartLegend {
 }
 
 #[derive(Serialize, Deserialize)]
-struct SavedChartConfig {
-    legends: Vec<SavedChartLegend>,
+struct SavedChartConfigV2 {
+    legends: Vec<SavedChartLegendV2>,
     #[serde(default)]
     show_sparse_points: bool,
     #[serde(default = "default_point_marker_threshold")]
     sparse_point_threshold: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SavedChartPayload {
-    Current(SavedChartConfig),
-    Legacy(Vec<SavedChartLegend>),
 }
 
 fn default_point_marker_threshold() -> usize {
@@ -415,16 +403,13 @@ impl MemRWPlugin for ChartPluginState {
     }
 
     fn save_config(&self, pool: &VariablePool) -> serde_json::Value {
-        let legends: Vec<SavedChartLegend> = self
+        let legends: Vec<SavedChartLegendV2> = self
             .legends
             .iter()
-            .map(|legend| {
-                let var = pool.get(legend.variable_id);
-                SavedChartLegend {
-                    variable_name: var.map(|v| v.name.clone()).unwrap_or_default(),
-                    variable_address: var.map(|v| v.address).unwrap_or(0),
-                    variable_type: var.map(|v| v.ext_type.clone()),
-                    variable_size: var.map(|v| v.size),
+            .filter_map(|legend| {
+                let pool_index = pool.index_of(legend.variable_id)?;
+                Some(SavedChartLegendV2 {
+                    pool_index,
                     curve_name: legend.curve_name.clone(),
                     color: [
                         legend.color.r(),
@@ -434,10 +419,10 @@ impl MemRWPlugin for ChartPluginState {
                     ],
                     visible: legend.visible,
                     buffer_size: legend.buffer_size,
-                }
+                })
             })
             .collect();
-        serde_json::to_value(SavedChartConfig {
+        serde_json::to_value(SavedChartConfigV2 {
             legends,
             show_sparse_points: self.show_sparse_points,
             sparse_point_threshold: self.sparse_point_threshold,
@@ -450,54 +435,41 @@ impl MemRWPlugin for ChartPluginState {
         payload: &serde_json::Value,
         pool: &mut VariablePool,
     ) -> Result<(), String> {
-        let (legends, show_sparse_points, sparse_point_threshold) = match serde_json::from_value::<
-            SavedChartPayload,
-        >(payload.clone())
-        .map_err(|e| e.to_string())?
-        {
-            SavedChartPayload::Current(config) => (
-                config.legends,
-                config.show_sparse_points,
-                config
-                    .sparse_point_threshold
-                    .clamp(MIN_POINT_MARKER_THRESHOLD, MAX_POINT_MARKER_THRESHOLD),
-            ),
-            SavedChartPayload::Legacy(legends) => (legends, false, DEFAULT_POINT_MARKER_THRESHOLD),
-        };
+        let config: SavedChartConfigV2 =
+            serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
 
         self.legends.clear();
-        self.show_sparse_points = show_sparse_points;
-        self.sparse_point_threshold = sparse_point_threshold;
-        for saved in legends {
-            let var_id = saved
-                .variable_type
-                .as_ref()
-                .zip(saved.variable_size)
-                .and_then(|(ext_type, size)| {
-                    pool.find_compatible(
-                        &saved.variable_name,
-                        saved.variable_address,
-                        ext_type,
-                        size,
-                    )
-                })
-                .or_else(|| pool.find_by_name_addr(&saved.variable_name, saved.variable_address))
-                .map(|v| v.id)
-                .ok_or_else(|| {
-                    tr!(
-                        "图表变量 \"{}\" 匹配失败",
-                        "Chart variable \"{}\" could not be matched.",
-                        saved.variable_name
-                    )
-                })?;
+        self.next_legend_id = 1;
+        self.editing_legend = None;
+        self.show_line_dialog = false;
+        self.show_sparse_points = config.show_sparse_points;
+        self.sparse_point_threshold = config
+            .sparse_point_threshold
+            .clamp(MIN_POINT_MARKER_THRESHOLD, MAX_POINT_MARKER_THRESHOLD);
 
+        for saved in config.legends {
+            if saved.buffer_size == 0 {
+                return Err(tr!(
+                    "图表曲线 \"{}\" 的缓冲区大小无效（必须 >= 1）",
+                    "Chart curve \"{}\" has an invalid buffer_size (must be >= 1).",
+                    saved.curve_name
+                ));
+            }
+            let var_id = pool.id_at_index(saved.pool_index).ok_or_else(|| {
+                tr!(
+                    "图表曲线 \"{}\" 引用的变量索引 {} 超出范围",
+                    "Chart curve \"{}\" references out-of-range pool index {}.",
+                    saved.curve_name,
+                    saved.pool_index
+                )
+            })?;
             let binding_id = pool
                 .bind(var_id, true, VariableReadClass::Stream)
                 .ok_or_else(|| {
                     tr!(
-                        "图表变量 \"{}\" 匹配失败",
-                        "Chart variable \"{}\" could not be matched.",
-                        saved.variable_name
+                        "图表变量 \"{}\" 绑定失败",
+                        "Chart variable \"{}\" could not be bound.",
+                        saved.curve_name
                     )
                 })?;
             let id = self.alloc_legend_id();
@@ -509,7 +481,7 @@ impl MemRWPlugin for ChartPluginState {
                 saved.color[3],
             );
             legend.visible = saved.visible;
-            legend.buffer_size = saved.buffer_size.max(1);
+            legend.buffer_size = saved.buffer_size;
             self.legends.push(legend);
         }
         Ok(())

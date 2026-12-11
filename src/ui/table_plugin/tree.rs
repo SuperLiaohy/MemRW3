@@ -89,47 +89,35 @@ impl TableNode {
     }
 
     pub fn from_saved(
-        saved: SavedTableNode,
+        saved: SavedTableNodeV2,
         pool: &mut VariablePool,
         next_id: &mut u64,
     ) -> Result<Self, String> {
         let id = *next_id;
         *next_id = next_id.saturating_add(1);
-        let leaf = match saved.variable {
+        let mut source_name = saved.source_name;
+        let mut source_address = saved.source_address;
+        let leaf = match saved.leaf {
             Some(saved_leaf) => {
-                let variable_id = saved_leaf
-                    .variable_type
-                    .as_ref()
-                    .zip(saved_leaf.variable_size)
-                    .and_then(|(ext_type, size)| {
-                        pool.find_compatible(
-                            &saved_leaf.variable_name,
-                            saved_leaf.variable_address,
-                            ext_type,
-                            size,
-                        )
-                    })
-                    .or_else(|| {
-                        pool.find_by_name_addr(
-                            &saved_leaf.variable_name,
-                            saved_leaf.variable_address,
-                        )
-                    })
-                    .map(|variable| variable.id)
-                    .ok_or_else(|| {
-                        tr!(
-                            "表格变量 \"{}\" 匹配失败",
-                            "Table variable \"{}\" could not be matched.",
-                            saved_leaf.variable_name
-                        )
-                    })?;
+                let variable_id = pool.id_at_index(saved_leaf.pool_index).ok_or_else(|| {
+                    tr!(
+                        "表格节点 \"{}\" 引用的变量索引 {} 超出范围",
+                        "Table node \"{}\" references out-of-range pool index {}.",
+                        saved.label,
+                        saved_leaf.pool_index
+                    )
+                })?;
+                if let Some(variable) = pool.get(variable_id) {
+                    source_name = variable.name.clone();
+                    source_address = variable.address;
+                }
                 let binding_id = pool
                     .bind(variable_id, saved_leaf.enabled, VariableReadClass::Latest)
                     .ok_or_else(|| {
                         tr!(
-                            "表格变量 \"{}\" 匹配失败",
-                            "Table variable \"{}\" could not be matched.",
-                            saved_leaf.variable_name
+                            "表格变量 \"{}\" 绑定失败",
+                            "Table variable \"{}\" could not be bound.",
+                            saved.label
                         )
                     })?;
                 Some(TableLeaf {
@@ -154,31 +142,29 @@ impl TableNode {
         Ok(Self {
             id,
             label: saved.label,
-            source_name: saved.source_name,
-            source_address: saved.source_address,
+            source_name,
+            source_address,
             expanded: saved.expanded,
             leaf,
             children,
         })
     }
 
-    pub fn to_saved(&self, pool: &VariablePool) -> SavedTableNode {
-        let variable = self.leaf.as_ref().and_then(|leaf| {
-            pool.get(leaf.variable_id).map(|variable| SavedTableLeaf {
-                variable_name: variable.name.clone(),
-                variable_address: variable.address,
-                variable_type: Some(variable.ext_type.clone()),
-                variable_size: Some(variable.size),
+    pub fn to_saved(&self, pool: &VariablePool) -> SavedTableNodeV2 {
+        let leaf = self.leaf.as_ref().and_then(|leaf| {
+            let pool_index = pool.index_of(leaf.variable_id)?;
+            Some(SavedTableLeafV2 {
+                pool_index,
                 enabled: leaf.enabled,
                 refresh_hz: leaf.refresh_hz,
             })
         });
-        SavedTableNode {
+        SavedTableNodeV2 {
             label: self.label.clone(),
-            source_name: self.source_name.clone(),
-            source_address: self.source_address,
+            source_name: self.live_name(pool).to_owned(),
+            source_address: self.live_address(pool),
             expanded: self.expanded,
-            variable,
+            leaf,
             children: self
                 .children
                 .iter()
@@ -320,25 +306,21 @@ impl TableNode {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct SavedTableNode {
+pub struct SavedTableNodeV2 {
     pub label: String,
     pub source_name: String,
+    #[serde(default)]
     pub source_address: u64,
     #[serde(default = "default_expanded")]
     pub expanded: bool,
-    pub variable: Option<SavedTableLeaf>,
+    pub leaf: Option<SavedTableLeafV2>,
     #[serde(default)]
-    pub children: Vec<SavedTableNode>,
+    pub children: Vec<SavedTableNodeV2>,
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct SavedTableLeaf {
-    pub variable_name: String,
-    pub variable_address: u64,
-    #[serde(default)]
-    pub variable_type: Option<crate::dwarf::types::ExtendType>,
-    #[serde(default)]
-    pub variable_size: Option<u32>,
+pub struct SavedTableLeafV2 {
+    pub pool_index: usize,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default = "default_refresh_hz")]

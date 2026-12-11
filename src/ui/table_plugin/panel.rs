@@ -4,7 +4,7 @@ use eframe::egui::{self, RichText, Ui};
 use serde::{Deserialize, Serialize};
 
 use super::svd_panel::{SavedSvdRegister, SvdPanelState, render_svd_panel};
-use super::tree::{CheckState, SavedTableLeaf, SavedTableNode, TableNode};
+use super::tree::{CheckState, SavedTableNodeV2, TableNode};
 use crate::dwarf::types::ExtendType;
 use crate::model::{BindingId, VariablePool};
 use crate::tr;
@@ -43,26 +43,12 @@ impl Default for TablePluginState {
 }
 
 #[derive(Serialize, Deserialize)]
-struct SavedTableConfig {
-    roots: Vec<SavedTableNode>,
+struct SavedTableConfigV2 {
+    roots: Vec<SavedTableNodeV2>,
     #[serde(default)]
     svd_path: Option<String>,
     #[serde(default)]
     svd_registers: Vec<SavedSvdRegister>,
-}
-
-#[derive(Deserialize)]
-struct LegacyTableEntry {
-    variable_name: String,
-    variable_address: u64,
-    display_name: String,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SavedTablePayload {
-    Current(SavedTableConfig),
-    Legacy(Vec<LegacyTableEntry>),
 }
 
 impl MemRWPlugin for TablePluginState {
@@ -233,7 +219,7 @@ impl MemRWPlugin for TablePluginState {
     }
 
     fn save_config(&self, pool: &VariablePool) -> serde_json::Value {
-        let config = SavedTableConfig {
+        let config = SavedTableConfigV2 {
             roots: self.roots.iter().map(|root| root.to_saved(pool)).collect(),
             svd_path: self.svd.path().map(|path| path.display().to_string()),
             svd_registers: self.svd.saved_registers(),
@@ -246,44 +232,17 @@ impl MemRWPlugin for TablePluginState {
         payload: &serde_json::Value,
         pool: &mut VariablePool,
     ) -> Result<(), String> {
-        let payload: SavedTablePayload =
+        let config: SavedTableConfigV2 =
             serde_json::from_value(payload.clone()).map_err(|error| error.to_string())?;
-        let (saved_roots, svd_path, svd_registers) = match payload {
-            SavedTablePayload::Current(config) => {
-                (config.roots, config.svd_path, config.svd_registers)
-            }
-            SavedTablePayload::Legacy(entries) => (
-                entries
-                    .into_iter()
-                    .map(|entry| SavedTableNode {
-                        label: entry.display_name,
-                        source_name: entry.variable_name.clone(),
-                        source_address: entry.variable_address,
-                        expanded: true,
-                        variable: Some(SavedTableLeaf {
-                            variable_name: entry.variable_name,
-                            variable_address: entry.variable_address,
-                            variable_type: None,
-                            variable_size: None,
-                            enabled: true,
-                            refresh_hz: 10,
-                        }),
-                        children: Vec::new(),
-                    })
-                    .collect(),
-                None,
-                Vec::new(),
-            ),
-        };
 
         self.roots.clear();
         self.next_node_id = 1;
-        for saved in saved_roots {
+        for saved in config.roots {
             self.roots
                 .push(TableNode::from_saved(saved, pool, &mut self.next_node_id)?);
         }
-        self.svd.set_saved_registers(svd_registers);
-        if let Some(path) = svd_path.filter(|path| !path.is_empty()) {
+        self.svd.set_saved_registers(config.svd_registers);
+        if let Some(path) = config.svd_path.filter(|path| !path.is_empty()) {
             self.svd.queue_load_path(PathBuf::from(path));
         }
         Ok(())
@@ -623,9 +582,9 @@ fn format_value_into(data: &[u8], ext_type: &ExtendType, output: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SavedTablePayload, TablePluginState, validate_write};
+    use super::{TablePluginState, validate_write};
     use crate::dwarf::types::ExtendType;
-    use crate::model::VariablePool;
+    use crate::model::{VariablePool, VariableSpec};
     use crate::ui::plugin::{MemRWPlugin, PluginAction, VariableCandidate};
 
     #[test]
@@ -702,16 +661,44 @@ mod tests {
     }
 
     #[test]
-    fn accepts_legacy_flat_table_configuration() {
-        let payload = serde_json::json!([{
+    fn table_config_v2_roundtrips_pool_indices_and_rejects_legacy_array() {
+        let mut pool = VariablePool::default();
+        let mut state = TablePluginState::default();
+        let candidate = VariableCandidate {
+            label: "counter".into(),
+            name: "counter".into(),
+            address: 0x2000_0000,
+            ext_type: ExtendType::U32,
+            size: 4,
+            children: Vec::new(),
+        };
+        state
+            .add_composite_candidate("Counter".into(), candidate, &mut pool)
+            .unwrap();
+        let payload = state.save_config(&pool);
+
+        let mut restored_pool = VariablePool::default();
+        restored_pool.add(&VariableSpec {
+            name: "counter".into(),
+            address: 0x2000_0000,
+            scalar_type: ExtendType::U32,
+            size: 4,
+        });
+        let mut restored = TablePluginState::default();
+        restored.load_config(&payload, &mut restored_pool).unwrap();
+        assert_eq!(restored.roots.len(), 1);
+        assert_eq!(restored.roots[0].label, "Counter");
+        assert_eq!(restored.roots[0].leaf.as_ref().unwrap().variable_id, 0);
+
+        let legacy_payload = serde_json::json!([{
             "variable_name": "counter",
             "variable_address": 536870912,
             "display_name": "Counter"
         }]);
-
-        assert!(matches!(
-            serde_json::from_value::<SavedTablePayload>(payload).unwrap(),
-            SavedTablePayload::Legacy(entries) if entries.len() == 1
-        ));
+        assert!(
+            restored
+                .load_config(&legacy_payload, &mut restored_pool)
+                .is_err()
+        );
     }
 }
