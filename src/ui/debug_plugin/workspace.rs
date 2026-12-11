@@ -44,8 +44,15 @@ pub(super) struct WorkspaceRects {
 }
 
 impl WorkspaceLayoutState {
-    pub fn layout(&mut self, bounds: Rect) -> WorkspaceRects {
-        let column_width = (bounds.width() - SPLITTER_SIZE * 2.0).max(0.0);
+    /// Compute clamped render rectangles without mutating the user's persisted pane preferences.
+    /// Guarantees every returned `Rect` stays inside `bounds` with non-negative width & height.
+    pub fn layout(&self, bounds: Rect) -> WorkspaceRects {
+        let total_w = bounds.width().max(0.0);
+        let total_h = bounds.height().max(0.0);
+        let splitter_w = SPLITTER_SIZE.min(total_w * 0.5);
+        let splitter_h = SPLITTER_SIZE.min(total_h);
+
+        let column_width = (total_w - splitter_w * 2.0).max(0.0);
         let minimum_width = NAVIGATOR_MIN_WIDTH + EDITOR_MIN_WIDTH + INSPECTOR_MIN_WIDTH;
 
         let (navigator_width, inspector_width) = if column_width >= minimum_width {
@@ -61,14 +68,10 @@ impl WorkspaceLayoutState {
                 .clamp(INSPECTOR_MIN_WIDTH, inspector_max.min(420.0));
             (navigator, inspector)
         } else {
-            // Keep the editor useful in very small docked windows. Side panes shrink
-            // proportionally, but every rectangle remains inside the workspace.
             (column_width * 0.24, column_width * 0.28)
         };
-        self.navigator_width = navigator_width;
-        self.inspector_width = inspector_width;
 
-        let row_height = (bounds.height() - SPLITTER_SIZE).max(0.0);
+        let row_height = (total_h - splitter_h).max(0.0);
         let call_stack_height = if row_height >= EDITOR_MIN_HEIGHT + CALL_STACK_MIN_HEIGHT {
             self.call_stack_height.clamp(
                 CALL_STACK_MIN_HEIGHT,
@@ -77,27 +80,37 @@ impl WorkspaceLayoutState {
         } else {
             row_height * 0.28
         };
-        self.call_stack_height = call_stack_height;
 
-        let main_bottom = bounds.bottom() - call_stack_height - SPLITTER_SIZE;
-        let navigator_right = bounds.left() + navigator_width;
-        let inspector_left = bounds.right() - inspector_width;
-        self.bottom_split_ratio = self.bottom_split_ratio.clamp(0.25, 0.75);
-        let bottom_content_width = (bounds.width() - SPLITTER_SIZE).max(0.0);
-        let bottom_split_x = bounds.left() + bottom_content_width * self.bottom_split_ratio;
+        let main_bottom =
+            (bounds.bottom() - call_stack_height - splitter_h).clamp(bounds.top(), bounds.bottom());
+        let bottom_top = (main_bottom + splitter_h).min(bounds.bottom());
+
+        let navigator_right =
+            (bounds.left() + navigator_width).clamp(bounds.left(), bounds.right());
+        let nav_split_right = (navigator_right + splitter_w).min(bounds.right());
+        let inspector_left =
+            (bounds.right() - inspector_width).clamp(nav_split_right, bounds.right());
+        let insp_split_left = (inspector_left - splitter_w).max(nav_split_right);
+
+        let bottom_splitter_w = SPLITTER_SIZE.min(total_w);
+        let bottom_ratio = self.bottom_split_ratio.clamp(0.25, 0.75);
+        let bottom_content_width = (total_w - bottom_splitter_w).max(0.0);
+        let bottom_split_x = (bounds.left() + bottom_content_width * bottom_ratio)
+            .clamp(bounds.left(), bounds.right());
+        let bottom_split_right = (bottom_split_x + bottom_splitter_w).min(bounds.right());
 
         WorkspaceRects {
             navigator: Rect::from_min_max(bounds.min, egui::pos2(navigator_right, main_bottom)),
             navigator_splitter: Rect::from_min_max(
                 egui::pos2(navigator_right, bounds.top()),
-                egui::pos2(navigator_right + SPLITTER_SIZE, main_bottom),
+                egui::pos2(nav_split_right, main_bottom),
             ),
             editor: Rect::from_min_max(
-                egui::pos2(navigator_right + SPLITTER_SIZE, bounds.top()),
-                egui::pos2(inspector_left - SPLITTER_SIZE, main_bottom),
+                egui::pos2(nav_split_right, bounds.top()),
+                egui::pos2(insp_split_left, main_bottom),
             ),
             inspector_splitter: Rect::from_min_max(
-                egui::pos2(inspector_left - SPLITTER_SIZE, bounds.top()),
+                egui::pos2(insp_split_left, bounds.top()),
                 egui::pos2(inspector_left, main_bottom),
             ),
             inspector: Rect::from_min_max(
@@ -106,18 +119,18 @@ impl WorkspaceLayoutState {
             ),
             call_stack_splitter: Rect::from_min_max(
                 egui::pos2(bounds.left(), main_bottom),
-                egui::pos2(bounds.right(), main_bottom + SPLITTER_SIZE),
+                egui::pos2(bounds.right(), bottom_top),
             ),
             bottom_left: Rect::from_min_max(
-                egui::pos2(bounds.left(), main_bottom + SPLITTER_SIZE),
+                egui::pos2(bounds.left(), bottom_top),
                 egui::pos2(bottom_split_x, bounds.bottom()),
             ),
             bottom_splitter: Rect::from_min_max(
-                egui::pos2(bottom_split_x, main_bottom + SPLITTER_SIZE),
-                egui::pos2(bottom_split_x + SPLITTER_SIZE, bounds.bottom()),
+                egui::pos2(bottom_split_x, bottom_top),
+                egui::pos2(bottom_split_right, bounds.bottom()),
             ),
             bottom_right: Rect::from_min_max(
-                egui::pos2(bottom_split_x + SPLITTER_SIZE, main_bottom + SPLITTER_SIZE),
+                egui::pos2(bottom_split_right, bottom_top),
                 bounds.max,
             ),
         }
@@ -135,7 +148,8 @@ impl WorkspaceLayoutState {
             egui::Sense::drag(),
         );
         if navigator.dragged() {
-            self.navigator_width += navigator.drag_delta().x;
+            self.navigator_width = (rects.navigator.width() + navigator.drag_delta().x)
+                .clamp(NAVIGATOR_MIN_WIDTH, 360.0);
         }
 
         let inspector = ui.interact(
@@ -144,7 +158,8 @@ impl WorkspaceLayoutState {
             egui::Sense::drag(),
         );
         if inspector.dragged() {
-            self.inspector_width -= inspector.drag_delta().x;
+            self.inspector_width = (rects.inspector.width() - inspector.drag_delta().x)
+                .clamp(INSPECTOR_MIN_WIDTH, 420.0);
         }
 
         let call_stack = ui.interact(
@@ -153,7 +168,8 @@ impl WorkspaceLayoutState {
             egui::Sense::drag(),
         );
         if call_stack.dragged() {
-            self.call_stack_height -= call_stack.drag_delta().y;
+            self.call_stack_height = (rects.bottom_left.height() - call_stack.drag_delta().y)
+                .clamp(CALL_STACK_MIN_HEIGHT, 260.0);
         }
 
         let bottom = ui.interact(
@@ -164,7 +180,9 @@ impl WorkspaceLayoutState {
         if bottom.dragged() && rects.bottom_splitter.left() > rects.bottom_left.left() {
             let total_width = rects.bottom_right.right() - rects.bottom_left.left() - SPLITTER_SIZE;
             if total_width > 0.0 {
-                self.bottom_split_ratio += bottom.drag_delta().x / total_width;
+                self.bottom_split_ratio = (self.bottom_split_ratio
+                    + bottom.drag_delta().x / total_width)
+                    .clamp(0.25, 0.75);
             }
         }
 
@@ -214,17 +232,23 @@ mod tests {
     use eframe::egui::{Rect, pos2};
 
     fn assert_rect_is_inside(inner: Rect, outer: Rect) {
-        assert!(inner.left() >= outer.left());
-        assert!(inner.right() <= outer.right());
-        assert!(inner.top() >= outer.top());
-        assert!(inner.bottom() <= outer.bottom());
+        assert!(inner.left() >= outer.left() - 0.01);
+        assert!(inner.right() <= outer.right() + 0.01);
+        assert!(inner.top() >= outer.top() - 0.01);
+        assert!(inner.bottom() <= outer.bottom() + 0.01);
         assert!(inner.width() >= 0.0);
         assert!(inner.height() >= 0.0);
     }
 
     #[test]
-    fn layout_stays_inside_normal_and_small_workspaces() {
-        for size in [(1100.0, 620.0), (760.0, 350.0), (320.0, 180.0)] {
+    fn layout_stays_inside_normal_small_and_degenerate_workspaces() {
+        for size in [
+            (1100.0, 620.0),
+            (760.0, 350.0),
+            (320.0, 180.0),
+            (8.0, 4.0),
+            (0.0, 0.0),
+        ] {
             let bounds = Rect::from_min_max(pos2(10.0, 20.0), pos2(10.0 + size.0, 20.0 + size.1));
             let rects = WorkspaceLayoutState::default().layout(bounds);
             for rect in [
@@ -240,14 +264,43 @@ mod tests {
             ] {
                 assert_rect_is_inside(rect, bounds);
             }
-            assert!((rects.bottom_left.top() - rects.editor.bottom() - SPLITTER_SIZE).abs() < 0.01);
+            if size.1 >= SPLITTER_SIZE {
+                assert!(
+                    (rects.bottom_left.top() - rects.editor.bottom() - SPLITTER_SIZE).abs() < 0.01
+                );
+            }
         }
+    }
+
+    #[test]
+    fn narrow_window_clamping_preserves_user_saved_pane_sizes() {
+        let layout = WorkspaceLayoutState {
+            navigator_width: 310.0,
+            inspector_width: 340.0,
+            call_stack_height: 210.0,
+            bottom_split_ratio: 0.65,
+            code_split_ratio: 0.6,
+        };
+        let tiny_bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 120.0));
+        let tiny_rects = layout.layout(tiny_bounds);
+        assert_rect_is_inside(tiny_rects.editor, tiny_bounds);
+
+        // Persisted preferences are unchanged when restored to a normal window.
+        assert_eq!(layout.navigator_width, 310.0);
+        assert_eq!(layout.inspector_width, 340.0);
+        assert_eq!(layout.call_stack_height, 210.0);
+        assert_eq!(layout.bottom_split_ratio, 0.65);
+
+        let wide_bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0, 720.0));
+        let wide_rects = layout.layout(wide_bounds);
+        assert!((wide_rects.navigator.width() - 310.0).abs() < 0.01);
+        assert!((wide_rects.inspector.width() - 340.0).abs() < 0.01);
     }
 
     #[test]
     fn stale_oversized_pane_preferences_are_clamped() {
         let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 420.0));
-        let mut layout = WorkspaceLayoutState {
+        let layout = WorkspaceLayoutState {
             navigator_width: 10_000.0,
             inspector_width: 10_000.0,
             call_stack_height: 10_000.0,

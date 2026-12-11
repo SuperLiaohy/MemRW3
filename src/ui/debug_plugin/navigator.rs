@@ -1,5 +1,6 @@
 use super::*;
 
+use super::code::normalize_code_address_for_isa;
 use super::source_paths::{breakpoint_label, short_path};
 use super::toolbar::{
     stable_left_selectable_label_sized, stable_selectable_label, stable_selectable_label_sized,
@@ -37,12 +38,16 @@ pub(super) fn render_navigator(ui: &mut Ui, state: &mut DebugPluginState) {
 pub(super) fn render_breakpoints(ui: &mut Ui, state: &mut DebugPluginState) {
     ui.heading(tr!("断点", "Breakpoints"));
     let capacity_label = if let Some(capacity) = state.snapshot.breakpoint_capacity {
+        let isa = state.snapshot.instruction_set;
         let used = state
             .snapshot
             .breakpoints
             .iter()
             .filter(|breakpoint| breakpoint.verified)
-            .count();
+            .filter_map(|breakpoint| breakpoint.address)
+            .map(|addr| normalize_code_address_for_isa(addr, isa))
+            .collect::<HashSet<u64>>()
+            .len();
         tr!(
             "硬件断点 {}/{}",
             "Hardware breakpoints {}/{}",
@@ -124,7 +129,7 @@ pub(super) fn render_breakpoints(ui: &mut Ui, state: &mut DebugPluginState) {
 pub(super) fn render_call_stack(ui: &mut Ui, state: &mut DebugPluginState) {
     ui.horizontal(|ui| {
         ui.strong(tr!("调用栈", "Call stack"));
-        ui.small(format!("{} frames", state.snapshot.frames.len()));
+        ui.small(tr!("{} 层栈帧", "{} frames", state.snapshot.frames.len()));
     });
     egui::ScrollArea::both()
         .id_salt("debug_call_stack")
@@ -161,24 +166,10 @@ pub(super) fn render_call_stack(ui: &mut Ui, state: &mut DebugPluginState) {
 pub(super) fn render_project(ui: &mut Ui, state: &mut DebugPluginState) {
     ui.horizontal(|ui| {
         if ui
-            .button(tr!("映射源码根目录", "Map source root"))
+            .button(tr!("路径映射与调试设置", "Path rules & settings"))
             .clicked()
-            && let Some(path) = crate::ui::file_dialog().pick_folder()
         {
-            let prefix = state.debug_source_root.clone();
-            if !prefix.is_empty() {
-                state
-                    .path_mapping_rules
-                    .retain(|rule| rule.dwarf_prefix != prefix);
-                state.path_mapping_rules.insert(
-                    0,
-                    SourcePathMappingRule {
-                        dwarf_prefix: prefix,
-                        local_dir: path.display().to_string(),
-                    },
-                );
-                state.invalidate_source_caches();
-            }
+            state.show_settings_modal = true;
         }
     });
     if let Some(program) = &state.snapshot.program_path {
@@ -208,6 +199,7 @@ pub(super) fn render_project(ui: &mut Ui, state: &mut DebugPluginState) {
         }
     });
     let source_filter = state.source_filter.trim().to_lowercase();
+    let mut path_segments = Vec::new();
     let selected = egui::ScrollArea::both()
         .id_salt("debug_project_tree")
         .max_height(ui.available_height())
@@ -217,7 +209,7 @@ pub(super) fn render_project(ui: &mut Ui, state: &mut DebugPluginState) {
                 &state.project_tree,
                 0,
                 state.selected_source_path.as_deref(),
-                "sources",
+                &mut path_segments,
                 &source_filter,
             )
         })
@@ -241,16 +233,16 @@ pub(super) fn render_source_tree(
     node: &SourceTreeNode,
     depth: usize,
     selected_path: Option<&str>,
-    parent_key: &str,
+    path_segments: &mut Vec<String>,
     filter: &str,
 ) -> Option<String> {
     let mut selected = None;
-    for child in node.children.values() {
+    for (child_key, child) in &node.children {
         let (display_name, display_node) = compressed_directory(child);
         if !source_node_matches(display_node, &display_name, filter) {
             continue;
         }
-        let child_key = format!("{parent_key}/{display_name}");
+        path_segments.push(child_key.clone());
         if let Some(path) = &display_node.debug_path {
             if stable_left_selectable_label_sized(
                 ui,
@@ -264,8 +256,14 @@ pub(super) fn render_source_tree(
                 selected = Some(path.clone());
             }
         } else {
+            // Hash unambiguous component slice instead of concatenated string to prevent collisions.
+            let header_salt = (
+                "debug_source_dir",
+                path_segments.clone(),
+                display_name.clone(),
+            );
             let response = egui::CollapsingHeader::new(format!("▸ {display_name}"))
-                .id_salt(("debug_source_dir", &child_key))
+                .id_salt(header_salt)
                 .default_open(depth < 1 || !filter.is_empty())
                 .show(ui, |ui| {
                     render_source_tree(
@@ -273,7 +271,7 @@ pub(super) fn render_source_tree(
                         display_node,
                         depth + 1,
                         selected_path,
-                        &child_key,
+                        path_segments,
                         filter,
                     )
                 });
@@ -281,6 +279,7 @@ pub(super) fn render_source_tree(
                 selected = Some(path);
             }
         }
+        path_segments.pop();
     }
     selected
 }

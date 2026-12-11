@@ -43,7 +43,11 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 ui.visuals().warn_fg_color,
                 Some(reason.label()),
             ),
-            TargetState::LockedUp => ("Locked up", ui.visuals().error_fg_color, None),
+            TargetState::LockedUp => (
+                tr!("已锁死", "Locked up"),
+                ui.visuals().error_fg_color,
+                None,
+            ),
         }
     };
     let row_width = ui.available_width();
@@ -337,62 +341,62 @@ pub(super) fn debug_icon_button(
     selected: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(28.0, 24.0),
-        if enabled {
-            egui::Sense::click()
-        } else {
-            egui::Sense::hover()
-        },
-    );
-    let fill = if !enabled {
-        ui.visuals()
-            .widgets
-            .inactive
-            .weak_bg_fill
-            .gamma_multiply(0.55)
-    } else if selected {
-        ui.visuals().selection.bg_fill
-    } else if enabled && response.hovered() {
-        ui.visuals().selection.bg_fill.gamma_multiply(0.72)
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, 3.0, fill);
-    let border = if !enabled {
-        egui::Stroke::new(
-            1.0,
-            ui.visuals()
-                .widgets
-                .inactive
-                .bg_stroke
-                .color
-                .gamma_multiply(0.45),
-        )
-    } else if response.hovered() || selected {
-        egui::Stroke::new(1.5, ui.visuals().selection.stroke.color)
-    } else {
-        ui.visuals().widgets.inactive.bg_stroke
-    };
-    ui.painter()
-        .rect_stroke(rect, 3.0, border, egui::StrokeKind::Inside);
-    let color = if !enabled {
-        ui.visuals().weak_text_color().gamma_multiply(0.45)
-    } else if response.hovered() || selected {
-        ui.visuals().selection.stroke.color
-    } else {
-        ui.visuals().text_color()
-    };
-    paint_debug_icon(
-        ui.painter(),
-        rect.shrink(if response.hovered() && enabled {
-            4.0
-        } else {
-            5.0
-        }),
-        icon,
-        color,
-    );
+    let effective_enabled = enabled && ui.is_enabled();
+    let response = ui
+        .add_enabled_ui(effective_enabled, |ui| {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(28.0, 24.0), egui::Sense::click());
+            let fill = if !effective_enabled {
+                ui.visuals()
+                    .widgets
+                    .inactive
+                    .weak_bg_fill
+                    .gamma_multiply(0.55)
+            } else if selected {
+                ui.visuals().selection.bg_fill
+            } else if response.hovered() {
+                ui.visuals().selection.bg_fill.gamma_multiply(0.72)
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            ui.painter().rect_filled(rect, 3.0, fill);
+            let border = if !effective_enabled {
+                egui::Stroke::new(
+                    1.0_f32,
+                    ui.visuals()
+                        .widgets
+                        .inactive
+                        .bg_stroke
+                        .color
+                        .gamma_multiply(0.45),
+                )
+            } else if response.hovered() || selected {
+                egui::Stroke::new(1.5_f32, ui.visuals().selection.stroke.color)
+            } else {
+                ui.visuals().widgets.inactive.bg_stroke
+            };
+            ui.painter()
+                .rect_stroke(rect, 3.0, border, egui::StrokeKind::Inside);
+            let color = if !effective_enabled {
+                ui.visuals().weak_text_color().gamma_multiply(0.45)
+            } else if response.hovered() || selected {
+                ui.visuals().selection.stroke.color
+            } else {
+                ui.visuals().text_color()
+            };
+            paint_debug_icon(
+                ui.painter(),
+                rect.shrink(if response.hovered() && effective_enabled {
+                    4.0
+                } else {
+                    5.0
+                }),
+                icon,
+                color,
+            );
+            response
+        })
+        .inner;
     response.on_hover_text(tooltip)
 }
 

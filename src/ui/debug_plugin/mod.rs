@@ -416,6 +416,9 @@ impl MemRWPlugin for DebugPluginState {
             egui::vec2(program_bar_width, 26.0),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
+                if ui.button(tr!("调试设置", "Debug settings")).clicked() {
+                    self.show_settings_modal = true;
+                }
                 if ui.button(tr!("加载调试 ELF", "Load debug ELF")).clicked()
                     && let Some(path) = crate::ui::file_dialog()
                         .add_filter("ELF/AXF", &["elf", "axf", "out"])
@@ -566,6 +569,10 @@ impl MemRWPlugin for DebugPluginState {
         self.workspace_layout
             .show_splitters(ui, ctx.viewport_id, rects);
 
+        if self.show_settings_modal {
+            self.render_settings_modal(ui.ctx());
+        }
+
         actions.extend(self.drain_pending_actions());
         ui.style_mut().visuals.widgets = original_widgets;
         ui.style_mut().spacing.scroll = original_scroll;
@@ -629,5 +636,195 @@ impl MemRWPlugin for DebugPluginState {
         self.debug_settings = config.settings;
         self.queued_settings_sync = true;
         Ok(())
+    }
+}
+
+impl DebugPluginState {
+    fn render_settings_modal(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut rules_changed = false;
+        let mut settings_changed = false;
+
+        let modal = egui::Modal::new(egui::Id::new(("debug_settings_modal", ctx.viewport_id())))
+            .show(ctx, |ui| {
+                ui.set_min_width(540.0);
+                ui.set_max_width(680.0);
+                ui.heading(tr!("Debug 调试设置", "Debug Settings"));
+                ui.separator();
+
+                // ── Stepping compatibility settings ──
+                ui.strong(tr!("Cortex-M 源码步进", "Cortex-M Source Stepping"));
+                if ui
+                    .checkbox(
+                        &mut self.debug_settings.force_mask_primask,
+                        tr!(
+                            "强制屏蔽 PRIMASK（兼容模式）",
+                            "Force mask PRIMASK (compat mode)"
+                        ),
+                    )
+                    .on_hover_text(tr!(
+                        "默认仅使用 probe-rs 的 DHCSR.C_MASKINTS 屏蔽中断，避免改写架构级 PRIMASK。开启后将使用安全的 bit-0 Read-Modify-Write 额外屏蔽 PRIMASK（完整保留 CONTROL/BASEPRI/FAULTMASK）。",
+                        "By default, stepping relies on probe-rs DHCSR.C_MASKINTS without touching architectural PRIMASK. Enable to additionally mask PRIMASK bit 0 using safe RMW (preserving CONTROL/BASEPRI/FAULTMASK)."
+                    ))
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+
+                // ── Multi-prefix local source path mappings ──
+                ui.strong(tr!("本机源码路径映射规则", "Local Source Path Mapping Rules"));
+                ui.small(
+                    RichText::new(tr!(
+                        "按自上而下顺序严格按路径段边界匹配，用户规则优先于原始 DWARF 路径。",
+                        "Matched top-to-bottom on strict path-segment boundaries; user rules take priority over original DWARF paths."
+                    ))
+                    .color(ui.visuals().weak_text_color()),
+                );
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    if ui.button(tr!("+ 添加规则", "+ Add Rule")).clicked() {
+                        self.path_mapping_rules.push(SourcePathMappingRule {
+                            dwarf_prefix: self.debug_source_root.clone(),
+                            local_dir: String::new(),
+                        });
+                        rules_changed = true;
+                    }
+                    if !self.debug_source_root.is_empty()
+                        && ui
+                            .button(tr!(
+                                "+ 从检测到的公共根映射",
+                                "+ Map Detected Common Root"
+                            ))
+                            .clicked()
+                        && let Some(folder) = crate::ui::file_dialog().pick_folder()
+                    {
+                        let prefix = self.debug_source_root.clone();
+                        self.path_mapping_rules
+                            .retain(|rule| rule.dwarf_prefix != prefix);
+                        self.path_mapping_rules.insert(
+                            0,
+                            SourcePathMappingRule {
+                                dwarf_prefix: prefix,
+                                local_dir: folder.display().to_string(),
+                            },
+                        );
+                        rules_changed = true;
+                    }
+                });
+                if !self.debug_source_root.is_empty() {
+                    ui.small(tr!(
+                        "检测到的 ELF 公共源码根: {}",
+                        "Detected ELF common source root: {}",
+                        self.debug_source_root
+                    ));
+                }
+
+                ui.add_space(4.0);
+                let mut remove_idx: Option<usize> = None;
+                let mut swap_indices: Option<(usize, usize)> = None;
+                let rule_count = self.path_mapping_rules.len();
+                egui::ScrollArea::vertical()
+                    .id_salt(("debug_path_rules_scroll", ctx.viewport_id()))
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        if self.path_mapping_rules.is_empty() {
+                            ui.label(
+                                RichText::new(tr!(
+                                    "暂无映射规则，默认直接读取 DWARF 记录的原始源码路径。",
+                                    "No mapping rules configured; original DWARF paths are read directly."
+                                ))
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        }
+                        for (idx, rule) in self.path_mapping_rules.iter_mut().enumerate() {
+                            ui.push_id(idx, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut rule.dwarf_prefix)
+                                                .hint_text(tr!("DWARF 前缀", "DWARF prefix"))
+                                                .desired_width(210.0),
+                                        )
+                                        .changed()
+                                    {
+                                        rules_changed = true;
+                                    }
+                                    ui.label("→");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut rule.local_dir)
+                                                .hint_text(tr!("本机目录", "Local directory"))
+                                                .desired_width(210.0),
+                                        )
+                                        .changed()
+                                    {
+                                        rules_changed = true;
+                                    }
+                                    if ui
+                                        .small_button("…")
+                                        .on_hover_text(tr!("选择本机目录", "Pick local folder"))
+                                        .clicked()
+                                        && let Some(folder) = crate::ui::file_dialog().pick_folder()
+                                    {
+                                        rule.local_dir = folder.display().to_string();
+                                        rules_changed = true;
+                                    }
+                                    if ui
+                                        .add_enabled(idx > 0, egui::Button::new("↑").small())
+                                        .clicked()
+                                    {
+                                        swap_indices = Some((idx - 1, idx));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            idx + 1 < rule_count,
+                                            egui::Button::new("↓").small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        swap_indices = Some((idx, idx + 1));
+                                    }
+                                    if ui.small_button("×").clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            });
+                        }
+                    });
+                if let Some((a, b)) = swap_indices {
+                    self.path_mapping_rules.swap(a, b);
+                    rules_changed = true;
+                }
+                if let Some(idx) = remove_idx {
+                    self.path_mapping_rules.remove(idx);
+                    rules_changed = true;
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(tr!("关闭", "Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        if settings_changed {
+            let settings = self.debug_settings;
+            self.enqueue_command(DebugCommand::UpdateSettings(settings));
+        }
+        if rules_changed {
+            self.invalidate_source_caches();
+        }
+        if close
+            || modal.backdrop_response.clicked()
+            || ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.show_settings_modal = false;
+        }
     }
 }
