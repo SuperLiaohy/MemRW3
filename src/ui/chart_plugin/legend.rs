@@ -4,6 +4,11 @@ use std::collections::VecDeque;
 
 use crate::model::BindingId;
 
+pub const DEFAULT_TD_LINE_WIDTH: f32 = 2.2;
+pub const DEFAULT_FFT_LINE_WIDTH: f32 = 1.8;
+pub const MIN_LINE_WIDTH: f32 = 0.5;
+pub const MAX_LINE_WIDTH: f32 = 6.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LegendId(pub u64);
 
@@ -14,6 +19,7 @@ pub struct ChartLegend {
     pub binding_id: Option<BindingId>,
     pub curve_name: String,
     pub color: Color32,
+    pub line_width: Option<f32>,
     pub visible: bool,
     pub buffer_size: usize,
     pub data_history: VecDeque<PlotPoint>,
@@ -30,12 +36,27 @@ impl ChartLegend {
             binding_id: None,
             curve_name,
             color: default_color(variable_id),
+            line_width: None,
             visible: true,
             buffer_size: 5000,
             data_history: VecDeque::with_capacity(5000),
             plot_bridge: None,
             mutation_seq: 0,
         }
+    }
+
+    pub fn effective_td_width(&self, global_width: f32) -> f32 {
+        let raw = self.line_width.unwrap_or(global_width);
+        if raw.is_finite() {
+            raw.clamp(MIN_LINE_WIDTH, MAX_LINE_WIDTH)
+        } else {
+            DEFAULT_TD_LINE_WIDTH
+        }
+    }
+
+    pub fn effective_fft_width(&self, global_width: f32) -> f32 {
+        let scale = DEFAULT_FFT_LINE_WIDTH / DEFAULT_TD_LINE_WIDTH;
+        (self.effective_td_width(global_width) * scale).clamp(MIN_LINE_WIDTH, MAX_LINE_WIDTH)
     }
 
     pub fn with_binding(
@@ -50,6 +71,7 @@ impl ChartLegend {
     }
 
     pub fn clear_history(&mut self) {
+        self.fft_cache.clear();
         if !self.data_history.is_empty() || self.plot_bridge.is_some() {
             self.data_history.clear();
             self.plot_bridge = None;

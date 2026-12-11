@@ -7,16 +7,20 @@ use crate::ui::plugin::{MemRWPlugin, PluginAction, ToastLevel};
 
 use super::data::{
     csv_escape, sparse_visible_points, update_chart_data, visible_history_bounds, write_log_frame,
+    y_axis_decimals, y_axis_fmt,
 };
 use super::fft_view::{confined_overlay_rect, fft_toggle_button, zoom_mode_button};
 use super::td_view::{
-    LEGEND_MAX_VISIBLE_ROWS, LEGEND_OVERLAY_MARGIN, LEGEND_OVERLAY_MAX_HEIGHT,
-    LEGEND_OVERLAY_PADDING_Y, LEGEND_OVERLAY_WIDTH, LEGEND_ROW_GAP, LEGEND_ROW_HEIGHT,
-    LegendOverlayMetrics, format_td_cursor_line, layout_truncated_legend_name, legend_overlay,
-    legend_overlay_colors, legend_overlay_layout, render_chart,
+    LEGEND_COLLAPSED_HEIGHT, LEGEND_HEADER_GAP, LEGEND_HEADER_HEIGHT, LEGEND_MAX_VISIBLE_ROWS,
+    LEGEND_OVERLAY_MARGIN, LEGEND_OVERLAY_MAX_HEIGHT, LEGEND_OVERLAY_PADDING_Y,
+    LEGEND_OVERLAY_WIDTH, LEGEND_ROW_GAP, LEGEND_ROW_HEIGHT, LegendOverlayMetrics,
+    format_td_cursor_line, layout_truncated_legend_name, legend_overlay, legend_overlay_colors,
+    legend_overlay_layout, render_chart,
 };
 use super::{ChartPluginState, FFT_TOGGLE_BUTTON_SIZE, FftScrollMode, ZOOM_MODE_BUTTON_SIZE};
-use crate::ui::chart_plugin::legend::{ChartLegend, LegendId};
+use crate::ui::chart_plugin::legend::{
+    ChartLegend, DEFAULT_FFT_LINE_WIDTH, DEFAULT_TD_LINE_WIDTH, LegendId,
+};
 
 fn add_u8(pool: &mut VariablePool, name: &str, address: u64) -> usize {
     pool.add(&VariableSpec {
@@ -258,7 +262,10 @@ fn legend_overlay_grows_with_lines_up_to_max_height_then_scrolls() {
     assert_eq!(one.outer_rect.top(), plot.top() + LEGEND_OVERLAY_MARGIN);
     assert_eq!(
         one.outer_rect.height(),
-        LEGEND_ROW_HEIGHT + LEGEND_OVERLAY_PADDING_Y * 2.0
+        LEGEND_HEADER_HEIGHT
+            + LEGEND_HEADER_GAP
+            + LEGEND_ROW_HEIGHT
+            + LEGEND_OVERLAY_PADDING_Y * 2.0
     );
     assert!(!one.scrollable);
 
@@ -680,4 +687,196 @@ fn legend_overlay_uses_lightly_transparent_colors_in_both_themes() {
             assert!(hover.a() > 0 && hover.a() < 160);
         });
     }
+}
+
+#[test]
+fn line_width_defaults_per_curve_override_and_config_v2_roundtrip() {
+    let mut pool = VariablePool::default();
+    let var_a = add_u8(&mut pool, "a", 0x1000);
+    let var_b = add_u8(&mut pool, "b", 0x1001);
+
+    let mut state = ChartPluginState::default();
+    assert!((state.line_width - DEFAULT_TD_LINE_WIDTH).abs() < 1e-5);
+    let id_a = state
+        .add_legend(var_a, None, &pool, "A".into(), egui::Color32::RED)
+        .unwrap();
+    let id_b = state
+        .add_legend(var_b, None, &pool, "B".into(), egui::Color32::BLUE)
+        .unwrap();
+    assert!(
+        (state
+            .legend_by_id(id_a)
+            .unwrap()
+            .effective_td_width(state.line_width)
+            - DEFAULT_TD_LINE_WIDTH)
+            .abs()
+            < 1e-5
+    );
+    assert!(
+        (state
+            .legend_by_id(id_a)
+            .unwrap()
+            .effective_fft_width(state.line_width)
+            - DEFAULT_FFT_LINE_WIDTH)
+            .abs()
+            < 1e-5
+    );
+
+    state.line_width = 3.0;
+    state.td_split_ratio = 0.65;
+    state.legend_by_id_mut(id_b).unwrap().line_width = Some(4.5);
+    assert!(
+        (state
+            .legend_by_id(id_a)
+            .unwrap()
+            .effective_td_width(state.line_width)
+            - 3.0)
+            .abs()
+            < 1e-5
+    );
+    assert!(
+        (state
+            .legend_by_id(id_b)
+            .unwrap()
+            .effective_td_width(state.line_width)
+            - 4.5)
+            .abs()
+            < 1e-5
+    );
+
+    let payload = state.save_config(&pool);
+    let mut restored_pool = VariablePool::default();
+    add_u8(&mut restored_pool, "a", 0x1000);
+    add_u8(&mut restored_pool, "b", 0x1001);
+    let mut restored = ChartPluginState::default();
+    restored.load_config(&payload, &mut restored_pool).unwrap();
+    assert!((restored.line_width - 3.0).abs() < 1e-5);
+    assert!((restored.td_split_ratio - 0.65).abs() < 1e-5);
+    assert_eq!(restored.legends[0].line_width, None);
+    assert_eq!(restored.legends[1].line_width, Some(4.5));
+
+    // Legacy v2 config missing line_width/td_split_ratio still loads cleanly with defaults.
+    let v2_without_width = serde_json::json!({
+        "legends": [{
+            "pool_index": 0,
+            "curve_name": "A",
+            "color": [255, 0, 0, 255],
+            "visible": true,
+            "buffer_size": 5000
+        }]
+    });
+    let mut compat = ChartPluginState::default();
+    compat
+        .load_config(&v2_without_width, &mut restored_pool)
+        .unwrap();
+    assert!((compat.line_width - DEFAULT_TD_LINE_WIDTH).abs() < 1e-5);
+    assert_eq!(compat.legends[0].line_width, None);
+}
+
+#[test]
+fn collapsed_legend_keeps_full_width_and_collapses_height_in_place() {
+    let ctx = egui::Context::default();
+    let mut state = ChartPluginState {
+        legend_collapsed: false,
+        ..Default::default()
+    };
+    state
+        .legends
+        .push(ChartLegend::new(LegendId(1), 0, "sig".to_owned()));
+    let plot_rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(400.0, 300.0));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+
+    let mut expanded_metrics = None;
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                expanded_metrics = legend_overlay(ui, &mut state, plot_rect);
+            });
+        },
+    );
+    let expanded = expanded_metrics.expect("expanded legend should render");
+
+    state.legend_collapsed = true;
+    let mut collapsed_metrics = None;
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                collapsed_metrics = legend_overlay(ui, &mut state, plot_rect);
+            });
+        },
+    );
+    let collapsed = collapsed_metrics.expect("collapsed legend should render");
+    assert!(plot_rect.contains_rect(collapsed.outer_rect));
+    assert_eq!(collapsed.outer_rect.width(), LEGEND_OVERLAY_WIDTH);
+    assert_eq!(collapsed.outer_rect.width(), expanded.outer_rect.width());
+    assert_eq!(collapsed.outer_rect.left(), expanded.outer_rect.left());
+    assert_eq!(collapsed.outer_rect.right(), expanded.outer_rect.right());
+    assert_eq!(collapsed.outer_rect.top(), expanded.outer_rect.top());
+    assert_eq!(collapsed.outer_rect.height(), LEGEND_COLLAPSED_HEIGHT);
+    assert!(collapsed.outer_rect.height() < expanded.outer_rect.height());
+}
+
+#[test]
+fn clear_history_resets_fft_cache_and_deduplicates_variable_ids() {
+    let mut pool = VariablePool::default();
+    let var_a = add_u8(&mut pool, "a", 0x2000_0000);
+    let var_b = add_u8(&mut pool, "b", 0x2000_0004);
+    let mut state = ChartPluginState::default();
+    state.add_legend(var_b, None, &pool, "B".into(), egui::Color32::BLUE);
+    state.add_legend(var_a, None, &pool, "A1".into(), egui::Color32::RED);
+    state.add_legend(var_a, None, &pool, "A2".into(), egui::Color32::GREEN);
+    for i in 0..16 {
+        state.legends[0].push_prepared(i as f64 * 0.01, (i as f64).sin());
+    }
+    state.cursor_txt = "t:0.1s v:0.5".to_owned();
+    let window_type = state.fft_window_type;
+    {
+        let legend = &mut state.legends[0];
+        let _ = legend
+            .fft_cache
+            .get(&legend.data_history, legend.mutation_seq, 16, window_type);
+    }
+
+    state.clear_history_only();
+    assert!(state.legends[0].data_history.is_empty());
+    assert!(state.cursor_txt.is_empty());
+    {
+        let legend = &mut state.legends[0];
+        assert!(
+            legend
+                .fft_cache
+                .get(&legend.data_history, legend.mutation_seq, 16, window_type)
+                .is_none()
+        );
+    }
+    assert_eq!(state.legend_variable_ids(), vec![var_a, var_b]);
+}
+
+#[test]
+fn y_axis_fmt_adapts_decimal_precision_when_zoomed_finer_than_0_001() {
+    // Coarse and 0.001-level zooms keep 3 decimal places.
+    assert_eq!(y_axis_fmt(0.2, 0.1, &(0.0..=1.0)), "0.200");
+    assert_eq!(y_axis_fmt(-1e-16, 0.1, &(-1.0..=1.0)), "0.000");
+    assert_eq!(y_axis_fmt(0.003, 0.001, &(0.0..=0.01)), "0.003");
+
+    // Zooming past 0.001 resolution expands precision automatically, even far from 0.
+    assert_eq!(y_axis_fmt(1.2342, 0.0002, &(1.2340..=1.2350)), "1.2342");
+    // Major tick inside the same zoomed range uses matching precision so labels align.
+    assert_eq!(y_axis_fmt(1.234, 0.001, &(1.2340..=1.2350)), "1.2340");
+
+    // Finer zooms expand further without truncation.
+    assert_eq!(y_axis_fmt(10.00001, 1e-5, &(10.0..=10.00005)), "10.000010");
+    assert_eq!(y_axis_fmt(2e-7, 1e-7, &(0.0..=1e-6)), "0.0000002");
+
+    // Extreme zooms clamp cleanly without panicking.
+    assert_eq!(y_axis_decimals(1e-16, 1e-15), 12);
+    assert_eq!(y_axis_fmt(0.0, 1e-16, &(0.0..=1e-15)), "0.000000000000");
 }

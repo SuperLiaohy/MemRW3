@@ -142,6 +142,12 @@ pub struct FftCache {
 }
 
 impl FftCache {
+    pub fn clear(&mut self) {
+        self.mutation_seq = None;
+        self.window_type = None;
+        self.result = None;
+    }
+
     pub fn get(
         &mut self,
         data: &VecDeque<PlotPoint>,

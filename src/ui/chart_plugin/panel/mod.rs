@@ -1,5 +1,7 @@
 use super::fft::{FftResult, FftWindowType};
-use super::legend::{ChartLegend, LegendId};
+use super::legend::{
+    ChartLegend, DEFAULT_TD_LINE_WIDTH, LegendId, MAX_LINE_WIDTH, MIN_LINE_WIDTH, preset_colors,
+};
 use crate::dwarf::types::ExtendType;
 use crate::model::{BindingId, VariablePool, VariableReadClass};
 use crate::tr;
@@ -8,21 +10,30 @@ use crate::ui::plugin::{
     VariableCandidate, temp_text_value,
 };
 use crate::ui::theme;
+use crate::ui::widgets::{TOOLBAR_BUTTON_HEIGHT, status_pill};
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_plot::{Line, Plot, PlotBounds, PlotPoint, PlotPoints, Points};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 
-const ZOOM_MODE_BUTTON_SIZE: [f32; 2] = [42.0, 22.0];
-const FFT_TOGGLE_BUTTON_SIZE: [f32; 2] = [80.0, 22.0];
+pub(super) const ZOOM_MODE_BUTTON_SIZE: [f32; 2] = [32.0, TOOLBAR_BUTTON_HEIGHT];
+pub(super) const FFT_TOGGLE_BUTTON_SIZE: [f32; 2] = [66.0, TOOLBAR_BUTTON_HEIGHT];
+const DEFAULT_TD_SPLIT_RATIO: f32 = 0.58;
 const SCROLL_ZOOM_STEP: f64 = 1.02;
 const MIN_POINT_MARKER_THRESHOLD: usize = 2;
 const DEFAULT_POINT_MARKER_THRESHOLD: usize = 32;
 const MAX_POINT_MARKER_THRESHOLD: usize = 1000;
 type CursorValue = (String, f64, f64, Color32);
 type CursorOverlay = (f32, f32, Vec<CursorValue>);
-type FftSeries<'a> = (LegendId, &'a str, Color32, std::sync::Arc<FftResult>, f64);
+type FftSeries<'a> = (
+    LegendId,
+    &'a str,
+    Color32,
+    f32,
+    std::sync::Arc<FftResult>,
+    f64,
+);
 
 #[derive(Clone, PartialEq)]
 pub enum YAxisMode {
@@ -79,8 +90,12 @@ pub struct ChartPluginState {
     pending_toasts: Vec<(ToastLevel, String)>,
     pub edit_curve_name: String,
     pub edit_color: Color32,
+    pub edit_line_width: Option<f32>,
     pub edit_buffer_size: usize,
     pub edit_visible: bool,
+    pub line_width: f32,
+    pub legend_collapsed: bool,
+    pub td_split_ratio: f32,
     pub log_file: Option<std::path::PathBuf>,
     log_writer: Option<BufWriter<std::fs::File>>,
     log_positions: Vec<usize>,
@@ -120,8 +135,12 @@ impl Default for ChartPluginState {
             pending_toasts: Vec::new(),
             edit_curve_name: String::new(),
             edit_color: Color32::WHITE,
+            edit_line_width: None,
             edit_buffer_size: 10000,
             edit_visible: true,
+            line_width: DEFAULT_TD_LINE_WIDTH,
+            legend_collapsed: false,
+            td_split_ratio: DEFAULT_TD_SPLIT_RATIO,
             log_file: None,
             log_writer: None,
             log_positions: Vec::new(),
@@ -205,11 +224,19 @@ impl ChartPluginState {
         for legend in &mut self.legends {
             legend.clear_history();
         }
+        self.cursor_txt.clear();
         self.auto_scroll = true;
         self.td_plot_bounds = None;
         self.fft_plot_bounds = None;
         self.fft_manual_bounds = false;
         self.fft_reset_auto_bounds = true;
+    }
+
+    pub(super) fn legend_variable_ids(&self) -> Vec<usize> {
+        let mut var_ids: Vec<usize> = self.legends.iter().map(|l| l.variable_id).collect();
+        var_ids.sort_unstable();
+        var_ids.dedup();
+        var_ids
     }
 
     pub(super) fn stop_logging(&mut self) -> Option<(ToastLevel, String)> {
@@ -238,6 +265,28 @@ impl ChartPluginState {
                 .map(|(level, message)| PluginAction::Toast { level, message }),
         );
     }
+
+    fn open_legend_editor(&mut self, id: LegendId) {
+        if let Some((curve_name, color, line_width, buffer_size, visible)) =
+            self.legend_by_id(id).map(|legend| {
+                (
+                    legend.curve_name.clone(),
+                    legend.color,
+                    legend.line_width,
+                    legend.buffer_size,
+                    legend.visible,
+                )
+            })
+        {
+            self.editing_legend = Some(id);
+            self.show_line_dialog = true;
+            self.edit_curve_name = curve_name;
+            self.edit_color = color;
+            self.edit_line_width = line_width;
+            self.edit_buffer_size = buffer_size;
+            self.edit_visible = visible;
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -247,6 +296,8 @@ struct SavedChartLegendV2 {
     color: [u8; 4],
     visible: bool,
     buffer_size: usize,
+    #[serde(default)]
+    line_width: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -256,10 +307,22 @@ struct SavedChartConfigV2 {
     show_sparse_points: bool,
     #[serde(default = "default_point_marker_threshold")]
     sparse_point_threshold: usize,
+    #[serde(default = "default_line_width")]
+    line_width: f32,
+    #[serde(default = "default_td_split_ratio")]
+    td_split_ratio: f32,
 }
 
 fn default_point_marker_threshold() -> usize {
     DEFAULT_POINT_MARKER_THRESHOLD
+}
+
+fn default_line_width() -> f32 {
+    DEFAULT_TD_LINE_WIDTH
+}
+
+fn default_td_split_ratio() -> f32 {
+    DEFAULT_TD_SPLIT_RATIO
 }
 
 impl MemRWPlugin for ChartPluginState {
@@ -273,6 +336,10 @@ impl MemRWPlugin for ChartPluginState {
 
     fn icon(&self) -> &'static str {
         "📈"
+    }
+
+    fn short_label(&self) -> &'static str {
+        tr!("图表", "Chart")
     }
 
     fn native_window_title(&self) -> &'static str {
@@ -332,13 +399,81 @@ impl MemRWPlugin for ChartPluginState {
         self.needs_monotonic_check = false;
     }
 
-    fn render(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
+    fn render_header(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
         let mut actions = Vec::new();
-        if chart_panel(ui, self, ctx.pool, ctx.running) {
+        let colors = theme::palette(ui);
+        ui.label(
+            RichText::new(format!("📈 {}", self.title()))
+                .strong()
+                .size(13.0)
+                .color(colors.text),
+        );
+        if ui
+            .add_enabled(
+                !self.logging_active,
+                egui::Button::new(RichText::new(tr!("+ 添加变量", "+ Add variable")).size(11.5))
+                    .min_size(egui::vec2(0.0, TOOLBAR_BUTTON_HEIGHT)),
+            )
+            .on_hover_text(tr!(
+                "打开变量树添加监控曲线",
+                "Open variable tree to add curves"
+            ))
+            .on_disabled_hover_text(tr!(
+                "CSV 记录期间不可添加曲线",
+                "Cannot add curves while CSV logging is active"
+            ))
+            .clicked()
+        {
             actions.push(PluginAction::OpenVariableTree {
                 plugin_id: self.id().to_owned(),
                 viewport_id: ctx.viewport_id,
             });
+        }
+        if !self.auto_scroll {
+            let pill_resp = status_pill(
+                ui,
+                tr!("手动查看 · 回到最新", "Manual · Back to latest"),
+                colors.accent_hover,
+            )
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if pill_resp.clicked() {
+                self.auto_scroll = true;
+                self.td_plot_bounds = None;
+            }
+        }
+        if !self.cursor_txt.is_empty() {
+            ui.label(
+                RichText::new(&self.cursor_txt)
+                    .size(11.0)
+                    .monospace()
+                    .color(colors.text_muted),
+            );
+        }
+        actions
+    }
+
+    fn render(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
+        let mut actions = Vec::new();
+        let outcome = chart_panel(ui, self, ctx.pool, ctx.running, ctx.timer_started);
+        if outcome.open_tree {
+            actions.push(PluginAction::OpenVariableTree {
+                plugin_id: self.id().to_owned(),
+                viewport_id: ctx.viewport_id,
+            });
+        }
+        if outcome.clear_stream_buffers {
+            let var_ids = self.legend_variable_ids();
+            if !var_ids.is_empty() {
+                actions.push(PluginAction::ClearStreamBuffers { var_ids });
+            }
+        }
+        if outcome.reset_timer {
+            if ctx.running {
+                self.clear_history_only();
+                self.needs_monotonic_check = true;
+            }
+            actions.push(PluginAction::ResetAcquisitionTimer);
         }
 
         for binding_id in self.removed_binding_ids.drain(..) {
@@ -360,8 +495,8 @@ impl MemRWPlugin for ChartPluginState {
         let color_id = ui.make_persistent_id(format!("chart_add_color_{node_id}"));
         let name_id = ui.make_persistent_id(format!("chart_add_name_{node_id}"));
         let name_default_id = ui.make_persistent_id(format!("chart_add_name_default_{node_id}"));
-        let mut chart_color =
-            ui.data_mut(|d| *d.get_temp_mut_or(color_id, Color32::from_rgb(66, 133, 244)));
+        let default_color = preset_colors()[self.legends.len() % preset_colors().len()];
+        let mut chart_color = ui.data_mut(|d| *d.get_temp_mut_or(color_id, default_color));
         let mut curve_name = temp_text_value(ui, name_id, name_default_id, default_name);
 
         let mut added = false;
@@ -398,6 +533,29 @@ impl MemRWPlugin for ChartPluginState {
         }
     }
 
+    fn quick_add_scalar(
+        &mut self,
+        candidate: VariableCandidate,
+        pool: &mut VariablePool,
+    ) -> Result<bool, String> {
+        if self.logging_active {
+            return Err(tr!(
+                "CSV 记录期间不可添加曲线",
+                "Cannot add curves while CSV logging is active."
+            )
+            .to_owned());
+        }
+        let color = preset_colors()[self.legends.len() % preset_colors().len()];
+        let curve_name = candidate.name.clone();
+        let (variable_id, binding_id) = pool.intern_and_bind(
+            &candidate.to_spec(),
+            !self.paused,
+            VariableReadClass::Stream,
+        );
+        self.add_legend(variable_id, Some(binding_id), pool, curve_name, color);
+        Ok(true)
+    }
+
     fn is_dialog_open(&self) -> bool {
         self.show_line_dialog
     }
@@ -419,6 +577,7 @@ impl MemRWPlugin for ChartPluginState {
                     ],
                     visible: legend.visible,
                     buffer_size: legend.buffer_size,
+                    line_width: legend.line_width,
                 })
             })
             .collect();
@@ -426,6 +585,8 @@ impl MemRWPlugin for ChartPluginState {
             legends,
             show_sparse_points: self.show_sparse_points,
             sparse_point_threshold: self.sparse_point_threshold,
+            line_width: self.line_width,
+            td_split_ratio: self.td_split_ratio,
         })
         .unwrap_or(serde_json::Value::Null)
     }
@@ -446,6 +607,16 @@ impl MemRWPlugin for ChartPluginState {
         self.sparse_point_threshold = config
             .sparse_point_threshold
             .clamp(MIN_POINT_MARKER_THRESHOLD, MAX_POINT_MARKER_THRESHOLD);
+        self.line_width = if config.line_width.is_finite() {
+            config.line_width.clamp(MIN_LINE_WIDTH, MAX_LINE_WIDTH)
+        } else {
+            DEFAULT_TD_LINE_WIDTH
+        };
+        self.td_split_ratio = if config.td_split_ratio.is_finite() {
+            config.td_split_ratio.clamp(0.25, 0.80)
+        } else {
+            DEFAULT_TD_SPLIT_RATIO
+        };
 
         for saved in config.legends {
             if saved.buffer_size == 0 {
@@ -480,6 +651,10 @@ impl MemRWPlugin for ChartPluginState {
                 saved.color[2],
                 saved.color[3],
             );
+            legend.line_width = saved
+                .line_width
+                .filter(|w| w.is_finite())
+                .map(|w| w.clamp(MIN_LINE_WIDTH, MAX_LINE_WIDTH));
             legend.visible = saved.visible;
             legend.buffer_size = saved.buffer_size;
             self.legends.push(legend);

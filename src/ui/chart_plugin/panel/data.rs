@@ -228,19 +228,19 @@ pub(super) fn compute_scroll_zoom(
     let bounds = current.unwrap_or_else(|| {
         let x_min = fft_series
             .iter()
-            .filter_map(|s| s.3.points.first().map(|point| point.x))
+            .filter_map(|s| s.4.points.first().map(|point| point.x))
             .fold(f64::MAX, f64::min);
         let x_max = fft_series
             .iter()
-            .filter_map(|s| s.3.points.last().map(|point| point.x))
+            .filter_map(|s| s.4.points.last().map(|point| point.x))
             .fold(0.0, f64::max);
         let y_min = fft_series
             .iter()
-            .flat_map(|s| s.3.points.iter().map(|point| point.y))
+            .flat_map(|s| s.4.points.iter().map(|point| point.y))
             .fold(f64::MAX, f64::min);
         let y_max = fft_series
             .iter()
-            .flat_map(|s| s.3.points.iter().map(|point| point.y))
+            .flat_map(|s| s.4.points.iter().map(|point| point.y))
             .fold(f64::NEG_INFINITY, f64::max);
         let y_pad = ((y_max - y_min).max(0.001) * 0.1).max(0.001);
         (x_min, x_max, y_min - y_pad, y_max + y_pad)
@@ -380,12 +380,39 @@ pub(super) fn find_point_at(
     (point.x, point.y)
 }
 
-pub(super) fn y_axis_fmt(v: f64) -> String {
-    if v.abs() < 0.01 && v != 0.0 {
-        format!("{v:.5}")
+const MIN_Y_AXIS_DECIMALS: usize = 3;
+const MAX_Y_AXIS_DECIMALS: usize = 12;
+
+/// Compute the decimal places needed for Y-axis labels based on the current
+/// grid tick spacing and visible Y span. Uses at least 3 decimals by default,
+/// and automatically expands precision whenever zoom resolution goes finer than 0.001.
+pub(super) fn y_axis_decimals(step_size: f64, span: f64) -> usize {
+    let step_res = (step_size.is_finite() && step_size > 0.0).then_some(step_size);
+    let span_res = (span.is_finite() && span > 0.0).then_some(span / 10.0);
+    let resolution = match (step_res, span_res) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return MIN_Y_AXIS_DECIMALS,
+    };
+    if resolution >= 1e-3 {
+        MIN_Y_AXIS_DECIMALS
     } else {
-        format!("{v:.3}")
+        ((-resolution.log10()) - 1e-9)
+            .ceil()
+            .clamp(MIN_Y_AXIS_DECIMALS as f64, MAX_Y_AXIS_DECIMALS as f64) as usize
     }
+}
+
+pub(super) fn y_axis_fmt(v: f64, step_size: f64, range: &std::ops::RangeInclusive<f64>) -> String {
+    let span = (*range.end() - *range.start()).abs();
+    let decimals = y_axis_decimals(step_size, span);
+    let normalized = if v.is_finite() && v.abs() < 0.5 * 10_f64.powi(-(decimals as i32)) {
+        0.0
+    } else {
+        v
+    };
+    format!("{normalized:.decimals$}")
 }
 
 pub(super) fn fmt_time(t: f64) -> String {
@@ -409,6 +436,6 @@ pub(super) fn y_mode_label(mode: &YAxisMode) -> String {
 pub(super) fn x_mode_label(mode: &XAxisMode) -> String {
     match mode {
         XAxisMode::Auto => tr!("自动", "Auto").to_string(),
-        XAxisMode::Fixed(w) => format!("{:.3}s", w),
+        XAxisMode::Fixed(_) => tr!("固定", "Fixed").to_string(),
     }
 }
