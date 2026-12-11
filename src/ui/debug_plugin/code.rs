@@ -1,10 +1,77 @@
 use super::*;
 
-use super::source_paths::{resolve_local_source_path, short_path};
+use super::source_paths::short_path;
 use super::toolbar::{
     compact_expander, stable_selectable_job, stable_selectable_label,
     stable_selectable_label_sized, stable_selectable_value,
 };
+
+pub(super) fn normalize_code_address_for_isa(address: u64, isa: Option<TargetIsa>) -> u64 {
+    match isa {
+        Some(isa) => isa.normalize_code_address(address),
+        None => address,
+    }
+}
+
+/// Single authoritative source-breakpoint matcher used by source gutter rendering,
+/// click/double-click toggling, and `F9` shortcuts.
+///
+/// Matches either `resolved_source` OR the original `spec` so a breakpoint relocated onto
+/// another line is recognized at both locations without creating duplicates.
+pub(super) fn find_source_breakpoint<'a>(
+    state: &'a DebugPluginState,
+    path: &str,
+    line: u64,
+) -> Option<&'a BreakpointView> {
+    state.snapshot.breakpoints.iter().find(|breakpoint| {
+        if let Some(resolved) = &breakpoint.resolved_source
+            && resolved.path == path
+            && resolved.line == Some(line)
+        {
+            return true;
+        }
+        matches!(
+            &breakpoint.spec,
+            BreakpointSpec::Source {
+                path: bp_path,
+                line: bp_line,
+                ..
+            } if bp_path == path && *bp_line == line
+        )
+    })
+}
+
+/// Single authoritative instruction-breakpoint matcher using ISA-aware address normalization.
+pub(super) fn find_instruction_breakpoint<'a>(
+    state: &'a DebugPluginState,
+    address: u64,
+) -> Option<&'a BreakpointView> {
+    let isa = state.snapshot.instruction_set;
+    let target = normalize_code_address_for_isa(address, isa);
+    state.snapshot.breakpoints.iter().find(|breakpoint| {
+        if let Some(bp_addr) = breakpoint.address
+            && normalize_code_address_for_isa(bp_addr, isa) == target
+        {
+            return true;
+        }
+        matches!(
+            breakpoint.spec,
+            BreakpointSpec::Instruction { address: spec_addr }
+                if normalize_code_address_for_isa(spec_addr, isa) == target
+        )
+    })
+}
+
+/// Unified breakpoint matcher for any cursor `BreakpointSpec` (used by `F9` and gutter).
+pub(super) fn find_breakpoint_for_spec<'a>(
+    state: &'a DebugPluginState,
+    spec: &BreakpointSpec,
+) -> Option<&'a BreakpointView> {
+    match spec {
+        BreakpointSpec::Source { path, line, .. } => find_source_breakpoint(state, path, *line),
+        BreakpointSpec::Instruction { address } => find_instruction_breakpoint(state, *address),
+    }
+}
 
 pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
     let mut activate_source = None;
@@ -62,7 +129,7 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
                         column: None,
                     })
         {
-            state.pending.push(DebugCommand::Disassemble(location));
+            state.enqueue_command(DebugCommand::Disassemble(location));
         }
     });
     if let Some(path) = activate_source {
@@ -72,7 +139,8 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
         state.close_source(index);
     }
     if state.code_view == CodeView::Assembly {
-        ui.small(format!(
+        ui.small(tr!(
+            "{} 条指令",
             "{} instructions",
             state.snapshot.instructions.len()
         ));
@@ -87,9 +155,8 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
         CodeView::Source => render_source_code(ui, state),
         CodeView::Split => {
             let available = ui.available_rect_before_wrap();
-            let (source_rect, splitter_rect, assembly_rect, ratio) =
+            let (source_rect, splitter_rect, assembly_rect, _effective_ratio) =
                 split_code_rects(available, state.workspace_layout.code_split_ratio);
-            state.workspace_layout.code_split_ratio = ratio;
             let mut source_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("debug_split_source")
@@ -114,8 +181,9 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
                 )
                 .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
             if splitter.dragged() && available.width() > CODE_SPLITTER_SIZE {
-                state.workspace_layout.code_split_ratio +=
-                    splitter.drag_delta().x / (available.width() - CODE_SPLITTER_SIZE);
+                state.workspace_layout.code_split_ratio = (state.workspace_layout.code_split_ratio
+                    + splitter.drag_delta().x / (available.width() - CODE_SPLITTER_SIZE))
+                    .clamp(0.1, 0.9);
             }
             let splitter_color = if splitter.hovered() || splitter.dragged() {
                 ui.visuals().selection.stroke.color
@@ -128,9 +196,30 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
     }
 }
 
+fn breakpoint_marker(bp: Option<&BreakpointView>) -> Option<(&'static str, bool, bool)> {
+    bp.map(|b| {
+        if !b.enabled {
+            ("◌", false, false)
+        } else if b.verified {
+            ("●", true, true)
+        } else {
+            ("○", true, false)
+        }
+    })
+}
+
 pub(super) fn render_disassembly(ui: &mut Ui, state: &mut DebugPluginState, id: &'static str) {
-    let scroll_target = state.assembly_scroll_target;
+    let isa = state.snapshot.instruction_set;
+    let normalized_pc = state
+        .snapshot
+        .pc
+        .map(|pc| normalize_code_address_for_isa(pc, isa));
+    let scroll_target = state
+        .assembly_scroll_target
+        .map(|addr| normalize_code_address_for_isa(addr, isa));
     let mut target_found = false;
+    let has_instructions = !state.snapshot.instructions.is_empty();
+
     egui::ScrollArea::both().id_salt(id).show(ui, |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         for instruction in state.snapshot.instructions.clone() {
@@ -152,17 +241,16 @@ pub(super) fn render_disassembly(ui: &mut Ui, state: &mut DebugPluginState, id: 
             {
                 state.navigate_to_source(source.path.clone(), source.line, true);
             }
-            let current = state.snapshot.pc.map(|pc| pc & !1) == Some(instruction.address & !1);
-            let breakpoint = state.snapshot.breakpoints.iter().any(|breakpoint| {
-                breakpoint.enabled
-                    && breakpoint.address.map(|address| address & !1)
-                        == Some(instruction.address & !1)
-            });
-            let prefix = match (current, breakpoint) {
-                (true, true) => "▶●",
-                (true, false) => "▶ ",
-                (false, true) => " ●",
-                _ => "  ",
+            let norm_addr = normalize_code_address_for_isa(instruction.address, isa);
+            let current = normalized_pc == Some(norm_addr);
+            let bp = find_instruction_breakpoint(state, instruction.address);
+            let bp_id = bp.map(|b| b.id);
+            let bp_glyph = breakpoint_marker(bp).map(|(glyph, _, _)| glyph);
+            let prefix = match (current, bp_glyph) {
+                (true, Some(glyph)) => format!("▶{glyph}"),
+                (true, None) => "▶ ".to_owned(),
+                (false, Some(glyph)) => format!(" {glyph}"),
+                (false, None) => "  ".to_owned(),
             };
             let text = format!(
                 "{prefix} 0x{:08X}  {:<14} {}",
@@ -173,48 +261,41 @@ pub(super) fn render_disassembly(ui: &mut Ui, state: &mut DebugPluginState, id: 
             } else {
                 RichText::new(text).monospace()
             };
-            let response = stable_selectable_label(
-                ui,
-                state.assembly_cursor == Some(instruction.address),
-                rich,
-            );
-            if scroll_target.map(normalize_code_address)
-                == Some(normalize_code_address(instruction.address))
-            {
+            let selected = state
+                .assembly_cursor
+                .map(|cursor| normalize_code_address_for_isa(cursor, isa))
+                == Some(norm_addr);
+            let response = stable_selectable_label(ui, selected, rich);
+            if scroll_target == Some(norm_addr) {
                 response.scroll_to_me(Some(egui::Align::Center));
                 target_found = true;
             }
             if response.clicked() {
-                state.assembly_cursor = Some(instruction.address);
+                state.assembly_cursor = Some(norm_addr);
             }
             if response.double_clicked() {
-                if let Some(existing) = state.snapshot.breakpoints.iter().find(|breakpoint| {
-                    breakpoint.address.map(|address| address & !1) == Some(instruction.address & !1)
-                }) {
-                    state
-                        .pending
-                        .push(DebugCommand::RemoveBreakpoint(existing.id));
+                if let Some(existing_id) = bp_id {
+                    state.enqueue_command(DebugCommand::RemoveBreakpoint(existing_id));
                 } else {
                     state.add_breakpoint(BreakpointSpec::Instruction {
-                        address: instruction.address,
+                        address: norm_addr,
                     });
                 }
             }
         }
-        if state.snapshot.instructions.is_empty() {
+        if !has_instructions {
             ui.label(tr!(
                 "没有可显示的汇编。请加载带代码段的 ELF，或暂停目标后刷新。",
                 "No disassembly to show. Load an ELF with a code section, or pause the target and refresh."
             ));
         }
     });
-    if target_found {
+
+    // Expire the scroll target once rendered against a non-empty instruction list so it
+    // never locks user scrolling if the target address is outside the disassembled window.
+    if target_found || (has_instructions && state.pending_assembly_source.is_none()) {
         state.assembly_scroll_target = None;
     }
-}
-
-pub(super) fn normalize_code_address(address: u64) -> u64 {
-    address & !1
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -479,23 +560,24 @@ pub(super) fn split_code_rects(
     available: egui::Rect,
     requested_ratio: f32,
 ) -> (egui::Rect, egui::Rect, egui::Rect, f32) {
-    let content_width = (available.width() - CODE_SPLITTER_SIZE).max(0.0);
+    let splitter_w = CODE_SPLITTER_SIZE.min(available.width().max(0.0));
+    let content_width = (available.width() - splitter_w).max(0.0);
     let ratio = if content_width >= CODE_PANE_MIN_WIDTH * 2.0 {
         let minimum = CODE_PANE_MIN_WIDTH / content_width;
         requested_ratio.clamp(minimum, 1.0 - minimum)
     } else {
         0.5
     };
-    let split_x = available.left() + content_width * ratio;
+    let split_x =
+        (available.left() + content_width * ratio).clamp(available.left(), available.right());
+    let splitter_right = (split_x + splitter_w).min(available.right());
     let source = egui::Rect::from_min_max(available.min, egui::pos2(split_x, available.bottom()));
     let splitter = egui::Rect::from_min_max(
         egui::pos2(split_x, available.top()),
-        egui::pos2(split_x + CODE_SPLITTER_SIZE, available.bottom()),
+        egui::pos2(splitter_right, available.bottom()),
     );
-    let assembly = egui::Rect::from_min_max(
-        egui::pos2(split_x + CODE_SPLITTER_SIZE, available.top()),
-        available.max,
-    );
+    let assembly =
+        egui::Rect::from_min_max(egui::pos2(splitter_right, available.top()), available.max);
     (source, splitter, assembly, ratio)
 }
 
@@ -514,11 +596,17 @@ pub(super) fn source_expanded_rows(
             if expanded_path != path || line_index >= line_count {
                 return None;
             }
-            let instruction_count = state
+            let row_count = match state
                 .inline_assembly_cache
                 .get(&(expanded_path.clone(), *line))
-                .map_or(1, |instructions| instructions.len().max(1));
-            Some((line_index, instruction_count))
+            {
+                Some(InlineAsmEntry::Loaded(instructions)) => instructions.len().max(1),
+                Some(
+                    InlineAsmEntry::Pending | InlineAsmEntry::Empty | InlineAsmEntry::Failed(_),
+                )
+                | None => 1,
+            };
+            Some((line_index, row_count))
         })
         .collect::<Vec<_>>();
     rows.sort_unstable_by_key(|row| row.0);
@@ -584,23 +672,44 @@ pub(super) fn render_inline_source_row(
         return;
     };
     let key = (path.to_owned(), line_index as u64 + 1);
-    let text = state
-        .inline_assembly_cache
-        .get(&key)
-        .and_then(|instructions| instructions.get(instruction_index))
-        .map(|instruction| {
-            format!(
-                "    0x{:08X}  {:<14} {}",
-                instruction.address, instruction.bytes, instruction.instruction
+    let (text, color) = match state.inline_assembly_cache.get(&key) {
+        Some(InlineAsmEntry::Loaded(instructions)) => {
+            if let Some(instruction) = instructions.get(instruction_index) {
+                (
+                    format!(
+                        "    0x{:08X}  {:<14} {}",
+                        instruction.address, instruction.bytes, instruction.instruction
+                    ),
+                    ui.visuals().text_color(),
+                )
+            } else {
+                (
+                    tr!("    （无更多汇编指令）", "    (no additional instructions)").to_owned(),
+                    ui.visuals().weak_text_color(),
+                )
+            }
+        }
+        Some(InlineAsmEntry::Empty) => (
+            tr!(
+                "    该源码行未找到对应的机器指令",
+                "    No machine instructions mapped to this source line"
             )
-        })
-        .unwrap_or_else(|| {
+            .to_owned(),
+            ui.visuals().weak_text_color(),
+        ),
+        Some(InlineAsmEntry::Failed(error)) => (
+            tr!("    加载汇编失败: {}", "    Disassembly failed: {}", error),
+            ui.visuals().error_fg_color,
+        ),
+        Some(InlineAsmEntry::Pending) | None => (
             tr!(
                 "    正在加载该行对应汇编…",
                 "    Loading the disassembly for this line…"
             )
-            .to_owned()
-        });
+            .to_owned(),
+            ui.visuals().weak_text_color(),
+        ),
+    };
     let width = ui.available_width();
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(width, SOURCE_ROW_HEIGHT), egui::Sense::hover());
@@ -609,7 +718,7 @@ pub(super) fn render_inline_source_row(
         egui::Align2::LEFT_CENTER,
         text,
         egui::TextStyle::Monospace.resolve(ui.style()),
-        ui.visuals().text_color(),
+        color,
     );
 }
 
@@ -637,55 +746,63 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
         .filter(|source| source.path == debug_path)
         .and_then(|source| source.line)
         .map(|line| line.max(1) as usize);
-    let local_path = resolve_local_source_path(
-        &debug_path,
-        &state.debug_source_root,
-        state.source_root_override.as_deref(),
-    );
+    let local_path = state.resolve_local_path_cached(&debug_path);
+    let mut reload_file = false;
     ui.horizontal(|ui| {
         ui.monospace(short_path(&debug_path));
         ui.small(tr!(
-            "· 可执行行  ● 断点  ▶ PC",
-            "· Executable line  ● Breakpoint  ▶ PC"
+            "· 可执行行  ● 已装断点  ○ 待装  ◌ 已禁用  ▶ PC",
+            "· Executable  ● Verified  ○ Pending  ◌ Disabled  ▶ PC"
         ));
+        if ui
+            .small_button(tr!("刷新源码", "Reload"))
+            .on_hover_text(tr!(
+                "从磁盘重新加载当前源码文件",
+                "Reload this source file from disk"
+            ))
+            .clicked()
+        {
+            reload_file = true;
+        }
         if local_path != debug_path {
             ui.small(format!("→ {local_path}"));
         }
     });
+    if reload_file {
+        state.source_cache.remove(&local_path);
+    }
+
     let source = state
         .source_cache
         .entry(local_path.clone())
         .or_insert_with(|| {
             std::fs::read_to_string(&local_path)
                 .map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>().into())
-                .map_err(|error| {
-                    tr!(
-                        "无法读取源码文件 {}: {}",
-                        "Unable to read source file {}: {}",
-                        local_path,
-                        error
-                    )
+                .map_err(|error| SourceLoadError {
+                    path: local_path.clone(),
+                    detail: error.to_string(),
                 })
         });
     let Ok(lines) = source else {
-        ui.colored_label(
-            ui.visuals().error_fg_color,
-            source.as_ref().unwrap_err().as_str(),
-        );
+        let error_message = source.as_ref().unwrap_err().message();
+        ui.colored_label(ui.visuals().error_fg_color, error_message);
+        state.source_scroll_target = None;
         return;
     };
 
     // Keep the immutable file shared while navigation mutates the UI state;
     // cloning the handle avoids copying every source line on every repaint.
-    let lines = std::sync::Arc::clone(lines);
+    let lines = Arc::clone(lines);
     let expanded_rows = source_expanded_rows(state, &debug_path, lines.len());
     let visual_row_count = source_visual_row_count(lines.len(), &expanded_rows);
     let target = state
         .source_scroll_target
         .filter(|line| (1..=lines.len()).contains(line));
-    // Source rows fill the editor viewport. Long text is already clipped by
-    // the fixed row control, so horizontal content sizing only made the layout
-    // change while scrolling between short and long lines.
+    if state.source_scroll_target.is_some() && target.is_none() {
+        // Expire out-of-range scroll targets instead of sticking forever.
+        state.source_scroll_target = None;
+    }
+
     let mut scroll = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .id_salt(("debug_source", &debug_path));
@@ -695,6 +812,7 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
         let offset = (target_row as f32 * row_stride - ui.available_height() * 0.5).max(0.0);
         scroll = scroll.vertical_scroll_offset(offset);
     }
+    let mut consumed_scroll_target = false;
     scroll.show_rows(
         ui,
         SOURCE_ROW_HEIGHT,
@@ -714,18 +832,25 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                 };
                 let line = &lines[index];
                 let line_number = index + 1;
-                let has_breakpoint =
-                    source_breakpoint_at(state, &debug_path, line_number as u64).is_some();
+                let bp = find_source_breakpoint(state, &debug_path, line_number as u64);
+                let bp_id = bp.map(|b| b.id);
+                let bp_visual = breakpoint_marker(bp);
                 let executable_address =
                     executable_line_address(state, &debug_path, line_number as u64);
                 let current = current_line == Some(line_number);
-                let marker = match (current, has_breakpoint, executable_address.is_some()) {
-                    (true, true, _) => "▶●",
-                    (true, false, true) => "▶·",
-                    (true, false, false) => "▶ ",
-                    (false, true, _) => " ●",
-                    (false, false, true) => " ·",
-                    _ => "  ",
+                let marker = match (current, bp_visual, executable_address.is_some()) {
+                    (true, Some((glyph, _, _)), _) => format!("▶{glyph}"),
+                    (true, None, true) => "▶·".to_owned(),
+                    (true, None, false) => "▶ ".to_owned(),
+                    (false, Some((glyph, _, _)), _) => format!(" {glyph}"),
+                    (false, None, true) => " ·".to_owned(),
+                    (false, None, false) => "  ".to_owned(),
+                };
+                let marker_color = match bp_visual {
+                    Some((_, true, true)) => egui::Color32::from_rgb(220, 65, 65),
+                    Some((_, true, false)) => ui.visuals().warn_fg_color,
+                    Some((_, false, _)) => ui.visuals().weak_text_color(),
+                    None => ui.visuals().text_color(),
                 };
                 let mut toggle_breakpoint = false;
                 let mut toggle_inline_assembly = false;
@@ -738,8 +863,10 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                             toggle_breakpoint = ui
                                 .add_sized(
                                     [22.0, 18.0],
-                                    egui::Label::new(RichText::new(marker).monospace())
-                                        .sense(egui::Sense::click()),
+                                    egui::Label::new(
+                                        RichText::new(marker).monospace().color(marker_color),
+                                    )
+                                    .sense(egui::Sense::click()),
                                 )
                                 .on_hover_text(tr!(
                                     "单击设置或移除源码断点 (F9)",
@@ -777,18 +904,21 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                 SOURCE_ROW_WIDTHS.with(|widths| widths.borrow_mut().push(response.rect.width()));
                 if target == Some(line_number) {
                     response.scroll_to_me(Some(egui::Align::Center));
-                    state.source_scroll_target = None;
+                    consumed_scroll_target = true;
                 }
                 if select_line {
                     state.source_cursor = Some((debug_path.clone(), line_number as u64));
                     state.push_navigation(debug_path.clone(), Some(line_number as u64));
                     if let Some(address) = executable_address {
-                        state.assembly_cursor = Some(address);
+                        state.assembly_cursor = Some(normalize_code_address_for_isa(
+                            address,
+                            state.snapshot.instruction_set,
+                        ));
                     }
                 }
                 if toggle_breakpoint {
-                    if let Some(id) = source_breakpoint_at(state, &debug_path, line_number as u64) {
-                        state.pending.push(DebugCommand::RemoveBreakpoint(id));
+                    if let Some(id) = bp_id {
+                        state.enqueue_command(DebugCommand::RemoveBreakpoint(id));
                     } else {
                         state.add_breakpoint(BreakpointSpec::Source {
                             path: debug_path.clone(),
@@ -803,35 +933,15 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                         state.inline_assembly_cache.remove(&inline_key);
                     } else {
                         state.expanded_source_assembly.insert(inline_key.clone());
-                        state.cache_inline_assembly(&inline_key);
-                        state
-                            .pending
-                            .push(DebugCommand::Disassemble(CodeLocation::Source {
-                                path: debug_path.clone(),
-                                line: line_number as u64,
-                                column: None,
-                            }));
+                        state.request_inline_assembly(inline_key);
                     }
                 }
             }
         },
     );
-}
-
-pub(super) fn source_breakpoint_at(state: &DebugPluginState, path: &str, line: u64) -> Option<u64> {
-    state.snapshot.breakpoints.iter().find_map(|breakpoint| {
-        if let Some(resolved) = &breakpoint.resolved_source {
-            return (resolved.path == path && resolved.line == Some(line)).then_some(breakpoint.id);
-        }
-        match &breakpoint.spec {
-            BreakpointSpec::Source {
-                path: breakpoint_path,
-                line: breakpoint_line,
-                ..
-            } if breakpoint_path == path && *breakpoint_line == line => Some(breakpoint.id),
-            _ => None,
-        }
-    })
+    if consumed_scroll_target || target.is_some() {
+        state.source_scroll_target = None;
+    }
 }
 
 pub(super) fn executable_line_address(
@@ -850,7 +960,9 @@ pub(super) fn current_cursor_spec(state: &DebugPluginState) -> Option<Breakpoint
     match state.code_view {
         CodeView::Assembly => state
             .assembly_cursor
-            .map(|address| BreakpointSpec::Instruction { address }),
+            .map(|address| BreakpointSpec::Instruction {
+                address: normalize_code_address_for_isa(address, state.snapshot.instruction_set),
+            }),
         CodeView::Source | CodeView::Split => {
             state
                 .source_cursor

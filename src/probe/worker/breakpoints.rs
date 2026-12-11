@@ -449,6 +449,7 @@ impl ProbeWorker {
         self.latest_registers.clear();
         self.latest_stack_memory.clear();
         self.latest_debug_warnings.clear();
+        self.latest_inline_disassembly = None;
         self.local_value_overrides.clear();
     }
 }

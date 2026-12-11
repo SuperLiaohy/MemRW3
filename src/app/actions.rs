@@ -123,21 +123,29 @@ impl MemRW3App {
                 PluginAction::RebuildSlots => {
                     rebuild_slots = true;
                 }
-                PluginAction::Debug(command) => {
+                PluginAction::Debug {
+                    request_id,
+                    command,
+                } => {
                     if self.is_flashing() {
+                        let message = tr!(
+                            "固件烧录期间不能执行调试命令",
+                            "Cannot run debug commands while flashing"
+                        )
+                        .to_owned();
+                        self.debug_snapshot.last_handled_request_id = Some(request_id);
+                        self.debug_snapshot.last_error = Some(message.clone());
                         self.toasts
-                            .error(tr!(
-                                "固件烧录期间不能执行调试命令",
-                                "Cannot run debug commands while flashing"
-                            ))
+                            .error(message)
                             .duration(Some(Duration::from_secs(3)));
                         continue;
                     }
-                    let request_id = self.next_request_id();
                     if let Err(error) = self.probe_worker.send(ProbeCommand::Debug {
                         request_id,
                         command,
                     }) {
+                        self.debug_snapshot.last_handled_request_id = Some(request_id);
+                        self.debug_snapshot.last_error = Some(error.clone());
                         self.show_plugin_toast(ToastLevel::Error, error);
                     }
                 }

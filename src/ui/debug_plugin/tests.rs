@@ -1,20 +1,21 @@
-use super::CodeView;
 use super::code::{
     CODE_PANE_MIN_WIDTH, CODE_SPLITTER_SIZE, SOURCE_ROW_WIDTHS, SOURCE_ROWS_RENDERED,
-    SourceVisualRow, current_cursor_spec, render_source_code, source_highlight_job,
-    source_visual_row_at, source_visual_row_count, source_visual_row_for_line, split_code_rects,
+    SourceVisualRow, current_cursor_spec, find_breakpoint_for_spec, find_instruction_breakpoint,
+    find_source_breakpoint, render_source_code, source_highlight_job, source_visual_row_at,
+    source_visual_row_count, source_visual_row_for_line, split_code_rects,
 };
 use super::inspector::{editable_variable_value, single_line_variable_value};
 use super::navigator::{compressed_directory, source_node_matches};
 use super::source_paths::{
-    breakpoint_label, build_source_tree, canonical_source_path, canonicalize_snapshot_source_paths,
-    indexed_source_path, resolve_local_source_path,
+    breakpoint_label, build_source_tree, canonical_source_path, resolve_local_source_path,
 };
 use super::toolbar::{compact_expander, render_toolbar, stabilize_debug_style, step_method_label};
+use super::{CodeView, InlineAsmEntry};
 use crate::model::VariablePool;
 use crate::model::{
     BreakpointSpec, BreakpointStatus, BreakpointView, CodeLocation, DebugCommand, DebugStartMode,
-    HaltReason, InstructionView, SourceLocationView,
+    HaltReason, InlineDisassemblyResponse, InstructionView, SourceLocationView,
+    SourcePathMappingRule, TargetIsa,
 };
 use crate::ui::plugin::{
     FrameData, MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext,
@@ -53,106 +54,120 @@ fn canonicalizes_windows_source_paths_lexically() {
 }
 
 #[test]
-fn canonicalizes_all_snapshot_source_path_owners_and_deduplicates_indexes() {
-    let indexed = "D:/User/Code/Stm32/Core/Src/main.c";
-    let unresolved = r"D:\User\Code\Stm32\MDK\\\\../Core/Src/main.c";
-    let runtime = r"D:\User\Code\Stm32\MDK\Core\Src\main.c";
-    let mut snapshot = crate::model::DebugSnapshot {
-        source_files: vec![
-            unresolved.to_owned(),
-            indexed.to_owned(),
-            runtime.to_owned(),
-        ],
-        executable_lines: vec![
-            crate::model::ExecutableLineView {
-                path: unresolved.to_owned(),
-                line: 12,
-                address: 0x102,
-            },
-            crate::model::ExecutableLineView {
-                path: indexed.to_owned(),
-                line: 12,
-                address: 0x100,
-            },
-        ]
-        .into(),
-        frames: vec![crate::model::StackFrameView {
-            index: 0,
-            function: "main".to_owned(),
-            pc: 0x100,
-            source: Some(SourceLocationView {
-                path: runtime.to_owned(),
-                line: Some(12),
-                column: None,
-            }),
-            is_inline: false,
-        }],
-        instructions: vec![InstructionView {
-            address: 0x100,
-            bytes: "00 BF".to_owned(),
-            instruction: "nop".to_owned(),
-            source: Some(SourceLocationView {
-                path: runtime.to_owned(),
-                line: Some(12),
-                column: None,
-            }),
-        }],
-        breakpoints: vec![BreakpointView {
+fn unified_breakpoint_matchers_handle_relocation_disabled_and_isa_addresses() {
+    let mut plugin = super::DebugPluginState::default();
+    plugin.snapshot.instruction_set = Some(TargetIsa::Thumb2);
+    plugin.snapshot.breakpoints = vec![
+        BreakpointView {
             id: 1,
             spec: BreakpointSpec::Source {
-                path: unresolved.to_owned(),
-                line: 12,
+                path: "/src/main.c".to_owned(),
+                line: 10,
                 column: None,
             },
-            address: Some(0x100),
+            address: Some(0x0800_0100),
+            enabled: false,
+            verified: false,
+            status: BreakpointStatus::Disabled,
+            relocation: None,
+            resolved_source: Some(SourceLocationView {
+                path: "/src/main.c".to_owned(),
+                line: 12.into(),
+                column: None,
+            }),
+        },
+        BreakpointView {
+            id: 2,
+            spec: BreakpointSpec::Instruction {
+                address: 0x0800_0200,
+            },
+            address: Some(0x0800_0200),
             enabled: true,
             verified: true,
             status: BreakpointStatus::Installed,
             relocation: None,
-            resolved_source: Some(SourceLocationView {
-                path: runtime.to_owned(),
-                line: Some(12),
-                column: None,
-            }),
-        }],
-        ..Default::default()
-    };
+            resolved_source: None,
+        },
+    ];
 
-    canonicalize_snapshot_source_paths(&mut snapshot);
-
-    assert_eq!(snapshot.source_files, vec![indexed]);
-    assert_eq!(snapshot.executable_lines.len(), 1);
-    assert_eq!(snapshot.executable_lines[0].path, indexed);
-    assert_eq!(snapshot.executable_lines[0].address, 0x100);
-    assert_eq!(snapshot.frames[0].source.as_ref().unwrap().path, indexed);
+    // Source matcher recognizes BOTH requested line 10 AND relocated line 12 (even when disabled).
     assert_eq!(
-        snapshot.instructions[0].source.as_ref().unwrap().path,
-        indexed
+        find_source_breakpoint(&plugin, "/src/main.c", 10).map(|b| b.id),
+        Some(1)
     );
-    let BreakpointSpec::Source { path, .. } = &snapshot.breakpoints[0].spec else {
-        panic!("expected source breakpoint");
-    };
-    assert_eq!(path, indexed);
     assert_eq!(
-        snapshot.breakpoints[0]
-            .resolved_source
-            .as_ref()
-            .unwrap()
-            .path,
-        indexed
+        find_source_breakpoint(&plugin, "/src/main.c", 12).map(|b| b.id),
+        Some(1)
+    );
+    // Instruction matcher clears Thumb bit 0 on Thumb2.
+    assert_eq!(
+        find_instruction_breakpoint(&plugin, 0x0800_0201).map(|b| b.id),
+        Some(2)
+    );
+    assert_eq!(
+        find_breakpoint_for_spec(
+            &plugin,
+            &BreakpointSpec::Source {
+                path: "/src/main.c".to_owned(),
+                line: 12,
+                column: None,
+            }
+        )
+        .map(|b| b.id),
+        Some(1)
     );
 }
 
 #[test]
-fn maps_debugger_paths_to_the_longest_unique_source_index_suffix() {
-    let files = vec![
-        "D:/User/Code/Stm32/Core/Src/main.c".to_owned(),
-        "D:/User/Code/Stm32/Drivers/Src/gpio.c".to_owned(),
-    ];
-    assert_eq!(
-        indexed_source_path(r"D:\User\Code\Stm32\MDK\Core\Src\main.c", &files),
-        files[0]
-    );
+fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() {
+    let mut plugin = super::DebugPluginState::default();
+    let pool = VariablePool::default();
+    let frame_data = FrameData::default();
+    let register_data = crate::model::RegisterData::default();
+    let context = eframe::egui::Context::default();
+
+    let req_id = plugin.enqueue_command(DebugCommand::Step(crate::model::StepKind::Over));
+    assert!(plugin.is_command_pending());
+
+    // Background 50ms status poll carries older last_handled_request_id -> must NOT clear pending.
+    let poll_snapshot = crate::model::DebugSnapshot {
+        revision: 1,
+        last_handled_request_id: None,
+        active: true,
+        ..Default::default()
+    };
+    plugin.update(PluginUpdateContext {
+        pool: &pool,
+        frame_data: &frame_data,
+        register_data: &register_data,
+        running: false,
+        acquisition_requested: true,
+        connected: true,
+        hardware_busy: false,
+        debug_snapshot: &poll_snapshot,
+        egui_ctx: &context,
+    });
+    assert!(plugin.is_command_pending());
+
+    // Response snapshot carrying last_handled_request_id == req_id clears pending deterministically.
+    let done_snapshot = crate::model::DebugSnapshot {
+        revision: 2,
+        last_handled_request_id: Some(req_id),
+        active: true,
+        ..Default::default()
+    };
+    plugin.update(PluginUpdateContext {
+        pool: &pool,
+        frame_data: &frame_data,
+        register_data: &register_data,
+        running: false,
+        acquisition_requested: true,
+        connected: true,
+        hardware_busy: false,
+        debug_snapshot: &done_snapshot,
+        egui_ctx: &context,
+    });
+    assert!(!plugin.is_command_pending());
 }
 
 #[test]
@@ -183,7 +198,7 @@ fn equivalent_windows_paths_share_one_source_buffer() {
     let mut plugin = super::DebugPluginState::default();
     plugin.snapshot.source_files = vec!["D:/User/Code/Stm32/Core/Src/main.c".to_owned()];
     plugin.open_source(r"D:\User\Code\Stm32\MDK\\\\../Core/Src/main.c".to_owned());
-    plugin.open_source(r"D:\User\Code\Stm32\MDK\Core\Src\main.c".to_owned());
+    plugin.open_source(r"d:/User/Code/Stm32/Core/./Src/main.c".to_owned());
 
     assert_eq!(
         plugin.source_tabs,
@@ -281,10 +296,10 @@ fn source_and_assembly_jumps_preserve_split_mode_and_set_scroll_targets() {
     assert_eq!(plugin.assembly_scroll_target, Some(0x100));
     assert!(matches!(
         plugin.pending.last(),
-        Some(DebugCommand::Disassemble(CodeLocation::Source {
-            line: 42,
-            ..
-        }))
+        Some((
+            _,
+            DebugCommand::Disassemble(CodeLocation::Source { line: 42, .. })
+        ))
     ));
 
     plugin.jump_selected_instruction_to_source();
@@ -364,8 +379,27 @@ fn expanded_source_line_caches_matching_disassembly() {
         },
     ];
     plugin.capture_inline_assembly();
-    assert_eq!(plugin.inline_assembly_cache[&key].len(), 1);
-    assert_eq!(plugin.inline_assembly_cache[&key][0].address, 0x100);
+    match plugin.inline_assembly_cache.get(&key) {
+        Some(InlineAsmEntry::Loaded(insns)) => {
+            assert_eq!(insns.len(), 1);
+            assert_eq!(insns[0].address, 0x100);
+        }
+        other => panic!("expected loaded inline asm, got {other:?}"),
+    }
+
+    // Empty and Failed responses transition cleanly out of Pending.
+    let key2 = ("/src/main.cpp".to_owned(), 99);
+    plugin.expanded_source_assembly.insert(key2.clone());
+    plugin.snapshot.inline_disassembly = Some(InlineDisassemblyResponse {
+        path: key2.0.clone(),
+        line: 99,
+        result: Ok(Vec::new()),
+    });
+    plugin.capture_inline_assembly();
+    assert_eq!(
+        plugin.inline_assembly_cache.get(&key2),
+        Some(&InlineAsmEntry::Empty)
+    );
 }
 
 #[test]
@@ -382,8 +416,10 @@ fn builds_project_tree_and_maps_the_debug_source_root() {
     assert_eq!(
         resolve_local_source_path(
             "/build/fw/src/driver/gpio.c",
-            "/build/fw/src",
-            Some("/workspace/src"),
+            &[SourcePathMappingRule {
+                dwarf_prefix: "/build/fw/src".to_owned(),
+                local_dir: "/workspace/src".to_owned(),
+            }],
         ),
         "/workspace/src/driver/gpio.c"
     );
@@ -449,7 +485,10 @@ fn disabling_debug_plugin_requests_debug_stop_without_auto_restart() {
     let actions = plugin.on_enabled_changed(false);
     assert!(matches!(
         actions.as_slice(),
-        [PluginAction::Debug(DebugCommand::Stop)]
+        [PluginAction::Debug {
+            command: DebugCommand::Stop,
+            ..
+        }]
     ));
     assert!(plugin.on_enabled_changed(true).is_empty());
     assert_eq!(plugin.start_mode, DebugStartMode::Reset);
@@ -480,7 +519,10 @@ fn stopping_global_acquisition_stops_an_active_debug_engine_once() {
     });
     assert!(matches!(
         actions.as_slice(),
-        [PluginAction::Debug(DebugCommand::Stop)]
+        [PluginAction::Debug {
+            command: DebugCommand::Stop,
+            ..
+        }]
     ));
 
     let repeated = plugin.update(PluginUpdateContext {
@@ -522,7 +564,7 @@ fn toolbar_height_is_stable_across_status_pending_and_error_changes() {
             .height();
 
         plugin.connected = true;
-        plugin.command_pending = true;
+        plugin.pending_request_id = Some(1);
         plugin.snapshot.active = true;
         plugin.snapshot.target_state = crate::model::TargetState::Halted {
             reason: HaltReason::HardwareBreakpoint,
@@ -730,6 +772,6 @@ fn focusing_a_breakpoint_opens_its_resolved_source() {
         !plugin
             .pending
             .iter()
-            .any(|command| matches!(command, DebugCommand::Disassemble(_)))
+            .any(|(_, command)| matches!(command, DebugCommand::Disassemble(_)))
     );
 }

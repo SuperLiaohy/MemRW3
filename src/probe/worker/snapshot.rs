@@ -412,6 +412,7 @@ impl ProbeWorker {
             variables,
             breakpoints,
             instructions,
+            inline_disassembly: self.latest_inline_disassembly.clone(),
             stack_memory: self.latest_stack_memory.clone(),
             warnings: self.latest_debug_warnings.clone(),
             breakpoint_capacity: self.breakpoint_capacity,

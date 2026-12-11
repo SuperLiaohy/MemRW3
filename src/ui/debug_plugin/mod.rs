@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use eframe::egui::{self, RichText, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    BreakpointSpec, CodeLocation, DebugCommand, DebugSnapshot, DebugStartMode, LogicalBreakpoint,
-    SourceLocationView, StepExecutionMethod, StepKind, TargetState, VariablePool, VariableView,
+    BreakpointSpec, BreakpointView, CodeLocation, DebugCommand, DebugSettings, DebugSnapshot,
+    DebugStartMode, InstructionView, LogicalBreakpoint, SourceLocationView, SourcePathMappingRule,
+    StepExecutionMethod, StepKind, TargetIsa, TargetState, VariablePool, VariableView,
 };
 use crate::tr;
 use crate::ui::plugin::{
@@ -29,7 +31,7 @@ use code::render_code;
 use inspector::{render_inspector, render_locals, render_registers_panel};
 use navigation::handle_debug_shortcuts;
 use navigator::render_navigator;
-use source_paths::{build_source_tree, canonicalize_snapshot_source_paths, short_path};
+use source_paths::{build_source_tree, resolve_local_source_path, short_path};
 use toolbar::{DebugIcon, debug_icon_button, render_toolbar, stabilize_debug_style};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,23 +59,53 @@ struct SourceNavigation {
     line: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SourceLoadError {
+    pub(super) path: String,
+    pub(super) detail: String,
+}
+
+impl SourceLoadError {
+    pub(super) fn message(&self) -> String {
+        tr!(
+            "无法读取源码文件 {}: {}",
+            "Unable to read source file {}: {}",
+            self.path,
+            self.detail
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum InlineAsmEntry {
+    Pending,
+    Loaded(Vec<InstructionView>),
+    Empty,
+    Failed(String),
+}
+
 pub struct DebugPluginState {
     snapshot: DebugSnapshot,
     connected: bool,
     acquisition_requested: bool,
-    pending: Vec<DebugCommand>,
+    pending: Vec<(u64, DebugCommand)>,
+    next_command_id: u64,
+    pending_request_id: Option<u64>,
     next_breakpoint_id: u64,
     code_view: CodeView,
-    expanded_variables: HashSet<i64>,
+    expanded_variables: HashSet<(usize, i64)>,
     variable_edits: HashMap<i64, String>,
     queued_after_load: Vec<LogicalBreakpoint>,
-    source_cache: HashMap<String, Result<std::sync::Arc<[String]>, String>>,
+    queued_settings_sync: bool,
+    source_cache: HashMap<String, Result<Arc<[String]>, SourceLoadError>>,
+    resolved_path_cache: HashMap<String, String>,
     executable_line_index: HashMap<String, BTreeMap<u64, u64>>,
-    command_pending: bool,
     project_tree: SourceTreeNode,
     project_generation: u64,
     debug_source_root: String,
-    source_root_override: Option<String>,
+    path_mapping_rules: Vec<SourcePathMappingRule>,
+    debug_settings: DebugSettings,
+    show_settings_modal: bool,
     selected_source_path: Option<String>,
     source_tabs: Vec<String>,
     navigation_history: Vec<SourceNavigation>,
@@ -87,7 +119,7 @@ pub struct DebugPluginState {
     pending_assembly_source: Option<(String, u64)>,
     source_filter: String,
     expanded_source_assembly: HashSet<(String, u64)>,
-    inline_assembly_cache: HashMap<(String, u64), Vec<crate::model::InstructionView>>,
+    inline_assembly_cache: HashMap<(String, u64), InlineAsmEntry>,
     workspace_layout: WorkspaceLayoutState,
     start_mode: DebugStartMode,
 }
@@ -99,18 +131,23 @@ impl Default for DebugPluginState {
             connected: false,
             acquisition_requested: false,
             pending: Vec::new(),
+            next_command_id: 1,
+            pending_request_id: None,
             next_breakpoint_id: 1,
             code_view: CodeView::Assembly,
             expanded_variables: HashSet::new(),
             variable_edits: HashMap::new(),
             queued_after_load: Vec::new(),
+            queued_settings_sync: false,
             source_cache: HashMap::new(),
+            resolved_path_cache: HashMap::new(),
             executable_line_index: HashMap::new(),
-            command_pending: false,
             project_tree: SourceTreeNode::root(),
             project_generation: 0,
             debug_source_root: String::new(),
-            source_root_override: None,
+            path_mapping_rules: Vec::new(),
+            debug_settings: DebugSettings::default(),
+            show_settings_modal: false,
             selected_source_path: None,
             source_tabs: Vec::new(),
             navigation_history: Vec::new(),
@@ -128,6 +165,83 @@ impl Default for DebugPluginState {
             workspace_layout: WorkspaceLayoutState::default(),
             start_mode: DebugStartMode::Attach,
         }
+    }
+}
+
+impl DebugPluginState {
+    pub(super) fn is_command_pending(&self) -> bool {
+        self.pending_request_id.is_some()
+    }
+
+    pub(super) fn enqueue_command(&mut self, command: DebugCommand) -> u64 {
+        let request_id = self.next_command_id;
+        self.next_command_id = self.next_command_id.saturating_add(1).max(1);
+        let blocks_toolbar = !matches!(
+            command,
+            DebugCommand::DisassembleInline { .. } | DebugCommand::UpdateSettings(_)
+        );
+        if blocks_toolbar {
+            self.pending_request_id = Some(
+                self.pending_request_id
+                    .map_or(request_id, |cur| cur.max(request_id)),
+            );
+        }
+        self.pending.push((request_id, command));
+        request_id
+    }
+
+    pub(super) fn invalidate_source_caches(&mut self) {
+        self.source_cache.clear();
+        self.resolved_path_cache.clear();
+    }
+
+    pub(super) fn resolve_local_path_cached(&mut self, debug_path: &str) -> String {
+        if let Some(cached) = self.resolved_path_cache.get(debug_path) {
+            return cached.clone();
+        }
+        let resolved = resolve_local_source_path(debug_path, &self.path_mapping_rules);
+        self.resolved_path_cache
+            .insert(debug_path.to_owned(), resolved.clone());
+        resolved
+    }
+
+    fn drain_pending_actions(&mut self) -> Vec<PluginAction> {
+        self.pending
+            .drain(..)
+            .map(|(request_id, command)| PluginAction::Debug {
+                request_id,
+                command,
+            })
+            .collect()
+    }
+
+    fn reset_program_state(&mut self) {
+        let (tree, common_root) = build_source_tree(&self.snapshot.source_files);
+        self.executable_line_index.clear();
+        for line in self.snapshot.executable_lines.iter() {
+            self.executable_line_index
+                .entry(line.path.clone())
+                .or_default()
+                .entry(line.line)
+                .or_insert(line.address);
+        }
+        self.project_tree = tree;
+        self.debug_source_root = common_root;
+        self.project_generation = self.snapshot.program_generation;
+        self.invalidate_source_caches();
+        self.source_tabs.clear();
+        self.selected_source_path = None;
+        self.navigation_history.clear();
+        self.navigation_index = None;
+        self.source_cursor = None;
+        self.assembly_cursor = None;
+        self.source_scroll_target = None;
+        self.assembly_scroll_target = None;
+        self.pending_assembly_source = None;
+        self.expanded_source_assembly.clear();
+        self.inline_assembly_cache.clear();
+        self.expanded_variables.clear();
+        self.variable_edits.clear();
     }
 }
 
@@ -149,13 +263,16 @@ impl SourceTreeNode {
 
 #[derive(Serialize, Deserialize, Default)]
 struct SavedDebugConfig {
+    #[serde(default)]
     breakpoints: Vec<LogicalBreakpoint>,
     #[serde(default)]
-    source_root_override: Option<String>,
+    path_mapping_rules: Vec<SourcePathMappingRule>,
     #[serde(default)]
     workspace_layout: WorkspaceLayoutState,
     #[serde(default)]
     start_mode: DebugStartMode,
+    #[serde(default)]
+    settings: DebugSettings,
 }
 
 impl MemRWPlugin for DebugPluginState {
@@ -177,57 +294,64 @@ impl MemRWPlugin for DebugPluginState {
 
     fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
         let snapshot_changed = self.snapshot.revision != ctx.debug_snapshot.revision
-            || self.snapshot.program_generation != ctx.debug_snapshot.program_generation;
+            || self.snapshot.program_generation != ctx.debug_snapshot.program_generation
+            || self.snapshot.last_handled_request_id != ctx.debug_snapshot.last_handled_request_id;
         let old_stop_id = self.snapshot.stop_id;
         let old_selected_frame = self.snapshot.selected_frame;
+        let was_connected = self.connected;
+        let was_active = self.snapshot.active;
+
         if snapshot_changed {
-            self.command_pending = false;
-            self.variable_edits.clear();
             self.snapshot = ctx.debug_snapshot.clone();
-            canonicalize_snapshot_source_paths(&mut self.snapshot);
+            if let (Some(pending), Some(handled)) = (
+                self.pending_request_id,
+                self.snapshot.last_handled_request_id,
+            ) && handled >= pending
+            {
+                self.pending_request_id = None;
+            }
+        }
+
+        // Handle program_generation reset BEFORE capturing inline disassembly or scroll targets.
+        if self.project_generation != self.snapshot.program_generation {
+            self.reset_program_state();
+        }
+
+        if snapshot_changed {
             self.capture_inline_assembly();
             self.resolve_pending_assembly_scroll();
         }
+
+        if (was_connected && !ctx.connected) || (was_active && !self.snapshot.active) {
+            self.pending_request_id = None;
+        }
+
         if old_stop_id != self.snapshot.stop_id {
             self.expanded_variables.clear();
+            self.variable_edits.clear();
             if let Some(pc) = self.snapshot.pc {
-                self.assembly_cursor = Some(pc);
-                self.assembly_scroll_target = Some(pc);
+                let normalized_pc =
+                    code::normalize_code_address_for_isa(pc, self.snapshot.instruction_set);
+                self.assembly_cursor = Some(normalized_pc);
+                self.assembly_scroll_target = Some(normalized_pc);
             }
+        } else if old_selected_frame != self.snapshot.selected_frame {
+            self.variable_edits.clear();
         }
+
         self.connected = ctx.connected;
         self.acquisition_requested = ctx.acquisition_requested;
         if self.snapshot.active
             && !self.acquisition_requested
-            && !self.command_pending
+            && !self.is_command_pending()
             && !self
                 .pending
                 .iter()
-                .any(|command| matches!(command, DebugCommand::Stop))
+                .any(|(_, command)| matches!(command, DebugCommand::Stop))
         {
-            self.pending.push(DebugCommand::Stop);
+            self.enqueue_command(DebugCommand::Stop);
         }
-        if self.project_generation != self.snapshot.program_generation {
-            let (tree, common_root) = build_source_tree(&self.snapshot.source_files);
-            self.executable_line_index.clear();
-            for line in self.snapshot.executable_lines.iter() {
-                self.executable_line_index
-                    .entry(line.path.clone())
-                    .or_default()
-                    .entry(line.line)
-                    .or_insert(line.address);
-            }
-            self.project_tree = tree;
-            self.debug_source_root = common_root;
-            self.project_generation = self.snapshot.program_generation;
-            self.source_cache.clear();
-            self.source_tabs.clear();
-            self.selected_source_path = None;
-            self.navigation_history.clear();
-            self.navigation_index = None;
-            self.expanded_source_assembly.clear();
-            self.inline_assembly_cache.clear();
-        }
+
         if old_stop_id != self.snapshot.stop_id
             || old_selected_frame != self.snapshot.selected_frame
         {
@@ -242,28 +366,40 @@ impl MemRWPlugin for DebugPluginState {
                 self.code_view = current_view;
             }
         }
+
         if !self.queued_after_load.is_empty() {
-            self.pending.push(DebugCommand::ReplaceBreakpoints(
-                self.queued_after_load.drain(..).collect(),
-            ));
+            let breakpoints = self.queued_after_load.drain(..).collect();
+            self.enqueue_command(DebugCommand::ReplaceBreakpoints(breakpoints));
         }
-        if !self.pending.is_empty() {
-            self.command_pending = true;
+        if self.queued_settings_sync {
+            self.queued_settings_sync = false;
+            let settings = self.debug_settings;
+            self.enqueue_command(DebugCommand::UpdateSettings(settings));
         }
-        self.pending.drain(..).map(PluginAction::Debug).collect()
+
+        self.drain_pending_actions()
     }
 
     fn reset_data(&mut self) {
         self.expanded_variables.clear();
+        self.variable_edits.clear();
     }
 
     fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
         if enabled {
             Vec::new()
         } else {
-            self.command_pending = true;
-            vec![PluginAction::Debug(DebugCommand::Stop)]
+            let request_id = self.enqueue_command(DebugCommand::Stop);
+            self.pending.retain(|(id, _)| *id != request_id);
+            vec![PluginAction::Debug {
+                request_id,
+                command: DebugCommand::Stop,
+            }]
         }
+    }
+
+    fn is_dialog_open(&self) -> bool {
+        self.show_settings_modal
     }
 
     fn render(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
@@ -430,10 +566,7 @@ impl MemRWPlugin for DebugPluginState {
         self.workspace_layout
             .show_splitters(ui, ctx.viewport_id, rects);
 
-        if !self.pending.is_empty() {
-            self.command_pending = true;
-        }
-        actions.extend(self.pending.drain(..).map(PluginAction::Debug));
+        actions.extend(self.drain_pending_actions());
         ui.style_mut().visuals.widgets = original_widgets;
         ui.style_mut().spacing.scroll = original_scroll;
         actions
@@ -463,9 +596,10 @@ impl MemRWPlugin for DebugPluginState {
             .collect();
         serde_json::to_value(SavedDebugConfig {
             breakpoints,
-            source_root_override: self.source_root_override.clone(),
+            path_mapping_rules: self.path_mapping_rules.clone(),
             workspace_layout: self.workspace_layout,
             start_mode: self.start_mode,
+            settings: self.debug_settings,
         })
         .unwrap_or_default()
     }
@@ -488,9 +622,12 @@ impl MemRWPlugin for DebugPluginState {
             .unwrap_or(0)
             .saturating_add(1);
         self.queued_after_load = config.breakpoints;
-        self.source_root_override = config.source_root_override;
+        self.path_mapping_rules = config.path_mapping_rules;
+        self.invalidate_source_caches();
         self.workspace_layout = config.workspace_layout;
         self.start_mode = config.start_mode;
+        self.debug_settings = config.settings;
+        self.queued_settings_sync = true;
         Ok(())
     }
 }

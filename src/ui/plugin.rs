@@ -77,7 +77,10 @@ pub enum PluginAction {
     },
     ResetTimer,
     RebuildSlots,
-    Debug(DebugCommand),
+    Debug {
+        request_id: u64,
+        command: DebugCommand,
+    },
     Toast {
         level: ToastLevel,
         message: String,

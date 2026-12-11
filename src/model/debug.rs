@@ -101,7 +101,6 @@ impl TargetIsa {
         }
     }
 
-    #[allow(dead_code)] // Used by Phase 2/4 architecture-aware address normalization.
     pub const fn normalize_code_address(self, address: u64) -> u64 {
         match self {
             Self::Thumb2 | Self::Arm32 => address & !1,
@@ -141,7 +140,6 @@ pub struct DebugSettings {
 }
 
 /// Prefix mapping rule translating DWARF build-machine paths to host local paths.
-#[allow(dead_code)] // Wired in Phase 4 source path mapping UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourcePathMappingRule {
     pub dwarf_prefix: String,
@@ -289,8 +287,11 @@ pub enum DebugCommand {
     Continue,
     RunTo(CodeLocation),
     Disassemble(CodeLocation),
+    DisassembleInline {
+        path: String,
+        line: u64,
+    },
     Step(StepKind),
-    #[allow(dead_code)] // Dispatched from Debug settings UI in Phase 4.
     UpdateSettings(DebugSettings),
     SetBreakpoint(LogicalBreakpoint),
     RemoveBreakpoint(u64),
@@ -372,16 +373,21 @@ pub struct StackMemoryWord {
     pub value: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineDisassemblyResponse {
+    pub path: String,
+    pub line: u64,
+    pub result: Result<Vec<InstructionView>, String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DebugSnapshot {
     pub revision: u64,
-    #[allow(dead_code)] // Read by DebugPlugin command_pending tracking in Phase 4.
     pub last_handled_request_id: Option<u64>,
     pub program_generation: u64,
     pub stop_id: u64,
     pub target_state: TargetState,
     pub active: bool,
-    #[allow(dead_code)] // Used by architecture-aware Debug UI address normalization in Phase 4.
     pub instruction_set: Option<TargetIsa>,
     pub pc: Option<u64>,
     pub last_step_method: Option<StepExecutionMethod>,
@@ -390,6 +396,7 @@ pub struct DebugSnapshot {
     pub selected_frame: usize,
     pub variables: Vec<VariableView>,
     pub instructions: Vec<InstructionView>,
+    pub inline_disassembly: Option<InlineDisassemblyResponse>,
     pub stack_memory: Vec<StackMemoryWord>,
     pub breakpoints: Vec<BreakpointView>,
     pub last_error: Option<String>,

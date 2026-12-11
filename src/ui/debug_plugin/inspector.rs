@@ -3,6 +3,8 @@ use super::*;
 use super::navigator::render_call_stack;
 use super::toolbar::{compact_expander, stable_selectable_value};
 
+const MAX_LOCAL_VARIABLE_DEPTH: usize = 32;
+
 pub(super) fn render_inspector(ui: &mut Ui, state: &mut DebugPluginState) {
     ui.horizontal(|ui| {
         stable_selectable_value(
@@ -30,7 +32,11 @@ pub(super) fn render_inspector(ui: &mut Ui, state: &mut DebugPluginState) {
 pub(super) fn render_registers_panel(ui: &mut Ui, state: &DebugPluginState) {
     ui.horizontal(|ui| {
         ui.strong(tr!("寄存器", "Registers"));
-        ui.small(format!("{} registers", state.snapshot.registers.len()));
+        ui.small(tr!(
+            "{} 个寄存器",
+            "{} registers",
+            state.snapshot.registers.len()
+        ));
     });
     ui.separator();
     render_registers(ui, state);
@@ -98,14 +104,15 @@ pub(super) fn render_stack_memory(ui: &mut Ui, state: &DebugPluginState) {
 pub(super) fn render_locals(ui: &mut Ui, state: &mut DebugPluginState) {
     ui.horizontal(|ui| {
         ui.strong(tr!("局部变量", "Local variables"));
-        ui.small(format!("frame #{}", state.snapshot.selected_frame));
+        ui.small(tr!("栈帧 #{}", "frame #{}", state.snapshot.selected_frame));
     });
     ui.separator();
     egui::ScrollArea::both()
         .id_salt("debug_bottom_locals")
         .show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            render_variable_children(ui, state, 0, 0);
+            let mut visited = HashSet::new();
+            render_variable_children(ui, state, 0, 0, &mut visited);
             if state.snapshot.variables.is_empty() {
                 ui.label(tr!(
                     "当前栈帧没有可用的局部变量",
@@ -120,7 +127,13 @@ pub(super) fn render_variable_children(
     state: &mut DebugPluginState,
     parent_reference: i64,
     depth: usize,
+    visited: &mut HashSet<i64>,
 ) {
+    if depth >= MAX_LOCAL_VARIABLE_DEPTH || !visited.insert(parent_reference) {
+        return;
+    }
+
+    let frame_index = state.snapshot.selected_frame;
     let children: Vec<VariableView> = state
         .snapshot
         .variables
@@ -129,86 +142,92 @@ pub(super) fn render_variable_children(
         .cloned()
         .collect();
     for variable in children {
+        let expand_key = (frame_index, variable.reference);
         let mut commit_value = None;
-        ui.horizontal(|ui| {
-            ui.add_space(depth as f32 * 12.0);
-            if variable.has_children {
-                let expanded = state.expanded_variables.contains(&variable.reference);
-                if compact_expander(
-                    ui,
-                    expanded,
-                    tr!("展开变量", "Expand variable"),
-                    tr!("收起变量", "Collapse variable"),
-                )
-                .clicked()
-                {
-                    if expanded {
-                        state.expanded_variables.remove(&variable.reference);
-                    } else {
-                        state.expanded_variables.insert(variable.reference);
-                        state.pending.push(DebugCommand::ExpandVariable {
-                            stop_id: state.snapshot.stop_id,
-                            frame_index: state.snapshot.selected_frame,
-                            variable_ref: variable.reference,
-                        });
-                    }
-                }
-            } else {
-                ui.allocate_space(egui::vec2(16.0, 16.0));
-            }
-            ui.monospace(&variable.name);
-            ui.label(RichText::new(&variable.type_name).color(ui.visuals().weak_text_color()));
-            if variable.writable {
-                let edit = state
-                    .variable_edits
-                    .entry(variable.reference)
-                    .or_insert_with(|| {
-                        variable
-                            .editable_value
-                            .clone()
-                            .unwrap_or_else(|| editable_variable_value(&variable.value))
-                    });
-                let edit_width = (ui.available_width() - 38.0).max(1.0);
-                let response = ui.add(
-                    egui::TextEdit::singleline(edit)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(edit_width),
-                );
-                let enter =
-                    response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let submit = ui
-                    .add_enabled(
-                        !state.command_pending,
-                        egui::Button::new(tr!("写", "Write")).min_size(egui::vec2(28.0, 20.0)),
+        let command_pending = state.is_command_pending();
+        ui.push_id((frame_index, variable.reference), |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(depth as f32 * 12.0);
+                if variable.has_children {
+                    let expanded = state.expanded_variables.contains(&expand_key);
+                    if compact_expander(
+                        ui,
+                        expanded,
+                        tr!("展开变量", "Expand variable"),
+                        tr!("收起变量", "Collapse variable"),
                     )
-                    .on_hover_text(tr!(
-                        "写入局部变量；也可按 Enter",
-                        "Write the local variable; you can also press Enter"
-                    ))
-                    .clicked();
-                if enter || submit {
-                    commit_value = Some(edit.clone());
+                    .clicked()
+                    {
+                        if expanded {
+                            state.expanded_variables.remove(&expand_key);
+                        } else {
+                            state.expanded_variables.insert(expand_key);
+                            state.enqueue_command(DebugCommand::ExpandVariable {
+                                stop_id: state.snapshot.stop_id,
+                                frame_index,
+                                variable_ref: variable.reference,
+                            });
+                        }
+                    }
+                } else {
+                    ui.allocate_space(egui::vec2(16.0, 16.0));
                 }
-            } else {
-                let value = single_line_variable_value(&variable.value);
-                ui.add_sized(
-                    [ui.available_width().max(1.0), 20.0],
-                    egui::Label::new(RichText::new(value).monospace()).truncate(),
-                );
-            }
+                ui.monospace(&variable.name);
+                ui.label(RichText::new(&variable.type_name).color(ui.visuals().weak_text_color()));
+                if variable.writable {
+                    let edit = state
+                        .variable_edits
+                        .entry(variable.reference)
+                        .or_insert_with(|| {
+                            variable
+                                .editable_value
+                                .clone()
+                                .unwrap_or_else(|| editable_variable_value(&variable.value))
+                        });
+                    let edit_width = (ui.available_width() - 38.0).max(1.0);
+                    let response = ui.add(
+                        egui::TextEdit::singleline(edit)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(edit_width),
+                    );
+                    let enter = response.has_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let submit = ui
+                        .add_enabled(
+                            !command_pending,
+                            egui::Button::new(tr!("写", "Write")).min_size(egui::vec2(28.0, 20.0)),
+                        )
+                        .on_hover_text(tr!(
+                            "写入局部变量；也可按 Enter",
+                            "Write the local variable; you can also press Enter"
+                        ))
+                        .clicked();
+                    if (enter || submit) && !command_pending {
+                        commit_value = Some(edit.clone());
+                    }
+                } else {
+                    let value = single_line_variable_value(&variable.value);
+                    ui.add_sized(
+                        [ui.available_width().max(1.0), 20.0],
+                        egui::Label::new(RichText::new(value).monospace()).truncate(),
+                    );
+                }
+            });
         });
         if let Some(value) = commit_value {
-            state.pending.push(DebugCommand::WriteVariable {
+            state.variable_edits.remove(&variable.reference);
+            state.enqueue_command(DebugCommand::WriteVariable {
                 stop_id: state.snapshot.stop_id,
-                frame_index: state.snapshot.selected_frame,
+                frame_index,
                 variable_ref: variable.reference,
                 value,
             });
         }
-        if state.expanded_variables.contains(&variable.reference) {
-            render_variable_children(ui, state, variable.reference, depth + 1);
+        if state.expanded_variables.contains(&expand_key) {
+            render_variable_children(ui, state, variable.reference, depth + 1, visited);
         }
     }
+    visited.remove(&parent_reference);
 }
 
 pub(super) fn editable_variable_value(value: &str) -> String {

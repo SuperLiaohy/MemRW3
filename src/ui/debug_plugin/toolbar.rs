@@ -56,7 +56,7 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 [92.0, 20.0],
                 egui::Label::new(RichText::new(status).strong()).truncate(),
             );
-            if state.command_pending {
+            if state.is_command_pending() {
                 ui.add_sized([18.0, 18.0], egui::Spinner::new().size(14.0));
             } else {
                 ui.allocate_space(egui::vec2(18.0, 18.0));
@@ -129,6 +129,7 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
         },
     );
 
+    let command_pending = state.is_command_pending();
     ui.allocate_ui_with_layout(
         egui::vec2(row_width, 28.0),
         egui::Layout::left_to_right(egui::Align::Center),
@@ -136,7 +137,7 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
             if debug_icon_button(
                 ui,
                 DebugIcon::Attach,
-                !active && !state.command_pending,
+                !active && !command_pending,
                 state.start_mode == DebugStartMode::Attach,
                 tr!(
                     "启动模式：Attach（保持目标当前状态）",
@@ -150,7 +151,7 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
             if debug_icon_button(
                 ui,
                 DebugIcon::Reset,
-                !active && !state.command_pending,
+                !active && !command_pending,
                 state.start_mode == DebugStartMode::Reset,
                 tr!(
                     "启动模式：Reset（复位并暂停目标）",
@@ -165,18 +166,18 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
             if debug_icon_button(
                 ui,
                 DebugIcon::Start,
-                state.connected && state.acquisition_requested && !active && !state.command_pending,
+                state.connected && state.acquisition_requested && !active && !command_pending,
                 false,
                 tr!("启动 DebugPlugin", "Start DebugPlugin"),
             )
             .clicked()
             {
-                state.pending.push(DebugCommand::Start(state.start_mode));
+                state.enqueue_command(DebugCommand::Start(state.start_mode));
             }
             if debug_icon_button(
                 ui,
                 DebugIcon::Stop,
-                active && !state.command_pending,
+                active,
                 false,
                 tr!(
                     "停止调试并卸载硬件断点",
@@ -185,44 +186,42 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
             )
             .clicked()
             {
-                state.pending.push(DebugCommand::Stop);
+                state.enqueue_command(DebugCommand::Stop);
             }
             if debug_icon_button(
                 ui,
                 DebugIcon::Pause,
-                active && state.connected && !halted && !state.command_pending,
+                active && state.connected && !halted && !command_pending,
                 false,
                 tr!("暂停目标 (F6)", "Pause target (F6)"),
             )
             .clicked()
             {
-                state.pending.push(DebugCommand::Halt);
+                state.enqueue_command(DebugCommand::Halt);
             }
             if debug_icon_button(
                 ui,
                 DebugIcon::Continue,
-                halted && !state.command_pending,
+                halted && !command_pending,
                 false,
                 tr!("继续运行 (F5)", "Continue (F5)"),
             )
             .clicked()
             {
-                state.pending.push(DebugCommand::Continue);
+                state.enqueue_command(DebugCommand::Continue);
             }
             let cursor = current_cursor_spec(state);
             if debug_icon_button(
                 ui,
                 DebugIcon::RunToCursor,
-                halted && !state.command_pending && cursor.is_some(),
+                halted && !command_pending && cursor.is_some(),
                 false,
                 tr!("运行到光标", "Run to cursor"),
             )
             .clicked()
                 && let Some(cursor) = cursor
             {
-                state
-                    .pending
-                    .push(DebugCommand::RunTo(CodeLocation::from(cursor)));
+                state.enqueue_command(DebugCommand::RunTo(CodeLocation::from(cursor)));
             }
             ui.separator();
             let top_frame_selected = state.snapshot.selected_frame == 0;
@@ -257,7 +256,7 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                 let response = debug_icon_button(
                     ui,
                     icon,
-                    active && halted && !state.command_pending && top_frame_selected,
+                    active && halted && !command_pending && top_frame_selected,
                     false,
                     tooltip,
                 );
@@ -270,30 +269,30 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
                     ))
                 };
                 if response.clicked() {
-                    state.pending.push(DebugCommand::Step(kind));
+                    state.enqueue_command(DebugCommand::Step(kind));
                 }
             }
             if debug_icon_button(
                 ui,
                 DebugIcon::Interrupt,
-                active && state.command_pending,
+                active && command_pending,
                 false,
                 tr!("手动打断当前步进", "Interrupt the current step"),
             )
             .clicked()
             {
-                state.pending.push(DebugCommand::Interrupt);
+                state.enqueue_command(DebugCommand::Interrupt);
             }
             if debug_icon_button(
                 ui,
                 DebugIcon::Refresh,
-                halted && !state.command_pending,
+                halted && !command_pending,
                 false,
                 tr!("重新读取暂停快照", "Reload the paused snapshot"),
             )
             .clicked()
             {
-                state.pending.push(DebugCommand::Refresh);
+                state.enqueue_command(DebugCommand::Refresh);
             }
         },
     );

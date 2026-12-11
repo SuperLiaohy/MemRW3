@@ -36,9 +36,10 @@ use probe_rs_debug::{
 use crate::model::{
     BreakpointRelocation, BreakpointSpec, BreakpointStatus, BreakpointView, CodeLocation,
     DebugCommand, DebugSettings, DebugSnapshot, DebugStartMode, HaltReason as ModelHaltReason,
-    InstructionView, ProbeDescriptor, ProbeSelector, RegisterReadRequest, RegisterView, RingBuffer,
-    SourceLocationView, StackFrameView, StackMemoryWord, StepExecutionMethod, StepKind, TargetIsa,
-    TargetState, VariableView, WireProtocol, canonical_source_path,
+    InlineDisassemblyResponse, InstructionView, ProbeDescriptor, ProbeSelector,
+    RegisterReadRequest, RegisterView, RingBuffer, SourceLocationView, StackFrameView,
+    StackMemoryWord, StepExecutionMethod, StepKind, TargetIsa, TargetState, VariableView,
+    WireProtocol, canonical_source_path,
 };
 
 use super::{AcqPlan, AcqSlot, FirmwareImageKind, ProbeSession, VarSlotMapping};
@@ -350,6 +351,7 @@ struct ProbeWorker {
     last_step_method: Option<StepExecutionMethod>,
     latest_registers: Vec<RegisterView>,
     latest_instructions: Vec<InstructionView>,
+    latest_inline_disassembly: Option<InlineDisassemblyResponse>,
     latest_stack_memory: Vec<StackMemoryWord>,
     latest_debug_warnings: Vec<String>,
     breakpoint_capacity: Option<u32>,
@@ -409,6 +411,7 @@ impl ProbeWorker {
             last_step_method: None,
             latest_registers: Vec::new(),
             latest_instructions: Vec::new(),
+            latest_inline_disassembly: None,
             latest_stack_memory: Vec::new(),
             latest_debug_warnings: Vec::new(),
             breakpoint_capacity: None,

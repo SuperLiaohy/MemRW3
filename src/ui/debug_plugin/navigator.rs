@@ -65,7 +65,7 @@ pub(super) fn render_breakpoints(ui: &mut Ui, state: &mut DebugPluginState) {
                 ui.horizontal(|ui| {
                     let mut enabled = breakpoint.enabled;
                     if ui.checkbox(&mut enabled, "").changed() {
-                        state.pending.push(DebugCommand::SetBreakpointEnabled {
+                        state.enqueue_command(DebugCommand::SetBreakpointEnabled {
                             id: breakpoint.id,
                             enabled,
                         });
@@ -89,9 +89,7 @@ pub(super) fn render_breakpoints(ui: &mut Ui, state: &mut DebugPluginState) {
                     ))
                     .clicked();
                     if ui.small_button("×").clicked() {
-                        state
-                            .pending
-                            .push(DebugCommand::RemoveBreakpoint(breakpoint.id));
+                        state.enqueue_command(DebugCommand::RemoveBreakpoint(breakpoint.id));
                     }
                 });
                 if navigate {
@@ -151,7 +149,7 @@ pub(super) fn render_call_stack(ui: &mut Ui, state: &mut DebugPluginState) {
                 )
                 .clicked()
                 {
-                    state.pending.push(DebugCommand::SelectFrame {
+                    state.enqueue_command(DebugCommand::SelectFrame {
                         stop_id: state.snapshot.stop_id,
                         frame_index: frame.index,
                     });
@@ -167,19 +165,35 @@ pub(super) fn render_project(ui: &mut Ui, state: &mut DebugPluginState) {
             .clicked()
             && let Some(path) = crate::ui::file_dialog().pick_folder()
         {
-            state.source_root_override = Some(path.display().to_string());
-            state.source_cache.clear();
+            let prefix = state.debug_source_root.clone();
+            if !prefix.is_empty() {
+                state
+                    .path_mapping_rules
+                    .retain(|rule| rule.dwarf_prefix != prefix);
+                state.path_mapping_rules.insert(
+                    0,
+                    SourcePathMappingRule {
+                        dwarf_prefix: prefix,
+                        local_dir: path.display().to_string(),
+                    },
+                );
+                state.invalidate_source_caches();
+            }
         }
     });
     if let Some(program) = &state.snapshot.program_path {
         ui.small(format!("ELF: {}", short_path(program)));
     }
-    if let Some(root) = state.source_root_override.clone() {
+    if !state.path_mapping_rules.is_empty() {
         ui.horizontal(|ui| {
-            ui.small(format!("Local root: {root}"));
+            ui.small(tr!(
+                "路径映射: {} 条",
+                "Path rules: {}",
+                state.path_mapping_rules.len()
+            ));
             if ui.small_button(tr!("清除", "Clear")).clicked() {
-                state.source_root_override = None;
-                state.source_cache.clear();
+                state.path_mapping_rules.clear();
+                state.invalidate_source_caches();
             }
         });
     }

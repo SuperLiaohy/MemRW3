@@ -44,6 +44,7 @@ impl ProbeWorker {
             });
             return;
         }
+        self.latest_inline_disassembly = None;
         let result = match command {
             DebugCommand::Start(mode) => match core.as_deref_mut() {
                 Some(active_core) => self.debug_start(active_core, mode),
@@ -67,6 +68,10 @@ impl ProbeWorker {
                 None => Err("请先连接目标设备".to_owned()),
             },
             DebugCommand::Disassemble(location) => self.debug_disassemble(core, &location),
+            DebugCommand::DisassembleInline { path, line } => {
+                self.debug_disassemble_inline(core, &path, line);
+                Ok(())
+            }
             DebugCommand::Step(kind) => match core.as_deref_mut() {
                 Some(active_core) => self.debug_step(active_core, kind),
                 None => Err("请先连接目标设备".to_owned()),
@@ -368,9 +373,53 @@ impl ProbeWorker {
 
     pub(super) fn debug_disassemble(
         &mut self,
-        mut core: Option<&mut probe_rs::Core<'_>>,
+        core: Option<&mut probe_rs::Core<'_>>,
         location: &CodeLocation,
     ) -> Result<(), String> {
+        self.latest_instructions = self.disassemble_location(core, location)?;
+        Ok(())
+    }
+
+    pub(super) fn debug_disassemble_inline(
+        &mut self,
+        core: Option<&mut probe_rs::Core<'_>>,
+        path: &str,
+        line: u64,
+    ) {
+        let canonical_path = self.source_index.canonicalize_runtime_path(path);
+        let location = CodeLocation::Source {
+            path: canonical_path.clone(),
+            line,
+            column: None,
+        };
+        let result = self.disassemble_location(core, &location).map(|insns| {
+            insns
+                .into_iter()
+                .map(|mut insn| {
+                    if let Some(src) = insn.source.take() {
+                        insn.source = Some(self.source_index.canonicalize_location(src));
+                    }
+                    insn
+                })
+                .filter(|insn| {
+                    insn.source
+                        .as_ref()
+                        .is_some_and(|src| src.path == canonical_path && src.line == Some(line))
+                })
+                .collect::<Vec<_>>()
+        });
+        self.latest_inline_disassembly = Some(InlineDisassemblyResponse {
+            path: canonical_path,
+            line,
+            result,
+        });
+    }
+
+    fn disassemble_location(
+        &self,
+        mut core: Option<&mut probe_rs::Core<'_>>,
+        location: &CodeLocation,
+    ) -> Result<Vec<InstructionView>, String> {
         let address = self.resolve_code_location(location, false)?.address;
         let debug_info = self.debug_info.as_ref();
         let runtime_isa = core
@@ -398,10 +447,9 @@ impl ProbeWorker {
                 disassemble_around_pc(active_core, debug_info, address, little_endian).ok()
             })
         };
-        self.latest_instructions = from_elf
+        from_elf
             .or_else(live)
-            .ok_or_else(|| format!("无法读取或反汇编 0x{address:08X} 附近的代码"))?;
-        Ok(())
+            .ok_or_else(|| format!("无法读取或反汇编 0x{address:08X} 附近的代码"))
     }
 
     pub(super) fn debug_step(

@@ -1,7 +1,7 @@
 use super::*;
 
-use super::code::{current_cursor_spec, normalize_code_address};
-use super::source_paths::indexed_source_path;
+use super::code::{current_cursor_spec, find_breakpoint_for_spec, normalize_code_address_for_isa};
+use super::source_paths::canonical_source_path;
 
 impl DebugPluginState {
     pub(super) fn open_source(&mut self, path: String) {
@@ -9,7 +9,7 @@ impl DebugPluginState {
     }
 
     pub(super) fn navigate_to_source(&mut self, path: String, line: Option<u64>, record: bool) {
-        let path = indexed_source_path(&path, &self.snapshot.source_files);
+        let path = canonical_source_path(&path);
         let changed = self.selected_source_path.as_deref() != Some(path.as_str());
         if !self.source_tabs.iter().any(|open| open == &path) {
             self.source_tabs.push(path.clone());
@@ -84,35 +84,37 @@ impl DebugPluginState {
         let Some((path, line)) = self.source_cursor.clone() else {
             return;
         };
+        let isa = self.snapshot.instruction_set;
         self.pending_assembly_source = Some((path.clone(), line));
         if let Some(address) = self
             .snapshot
             .executable_lines
             .iter()
             .find(|record| record.path == path && record.line == line)
-            .map(|record| record.address)
+            .map(|record| normalize_code_address_for_isa(record.address, isa))
         {
             self.assembly_cursor = Some(address);
             self.assembly_scroll_target = Some(address);
         }
-        self.pending
-            .push(DebugCommand::Disassemble(CodeLocation::Source {
-                path,
-                line,
-                column: None,
-            }));
+        self.enqueue_command(DebugCommand::Disassemble(CodeLocation::Source {
+            path,
+            line,
+            column: None,
+        }));
         if self.code_view != CodeView::Split {
             self.code_view = CodeView::Assembly;
         }
     }
 
     pub(super) fn selected_assembly_source(&self) -> Option<SourceLocationView> {
+        let isa = self.snapshot.instruction_set;
         let address = self.assembly_cursor.or(self.snapshot.pc)?;
+        let normalized = normalize_code_address_for_isa(address, isa);
         self.snapshot
             .instructions
             .iter()
             .find(|instruction| {
-                normalize_code_address(instruction.address) == normalize_code_address(address)
+                normalize_code_address_for_isa(instruction.address, isa) == normalized
             })
             .and_then(|instruction| instruction.source.clone())
     }
@@ -128,6 +130,7 @@ impl DebugPluginState {
         let Some((path, line)) = self.pending_assembly_source.clone() else {
             return;
         };
+        let isa = self.snapshot.instruction_set;
         let address = self
             .snapshot
             .instructions
@@ -138,23 +141,64 @@ impl DebugPluginState {
                     .as_ref()
                     .is_some_and(|source| source.path == path && source.line == Some(line))
             })
-            .map(|instruction| instruction.address);
+            .map(|instruction| normalize_code_address_for_isa(instruction.address, isa));
         if let Some(address) = address {
             self.assembly_cursor = Some(address);
             self.assembly_scroll_target = Some(address);
             self.pending_assembly_source = None;
+        } else if !self.is_command_pending() {
+            // Command completed without returning matching instructions; clear pending target.
+            self.pending_assembly_source = None;
         }
+    }
+
+    pub(super) fn request_inline_assembly(&mut self, key: (String, u64)) {
+        // Try fast path from already-loaded main instructions first.
+        let matching = self.matching_main_instructions(&key);
+        if !matching.is_empty() {
+            self.inline_assembly_cache
+                .insert(key, InlineAsmEntry::Loaded(matching));
+            return;
+        }
+        self.inline_assembly_cache
+            .insert(key.clone(), InlineAsmEntry::Pending);
+        self.enqueue_command(DebugCommand::DisassembleInline {
+            path: key.0,
+            line: key.1,
+        });
     }
 
     pub(super) fn capture_inline_assembly(&mut self) {
+        if let Some(response) = self.snapshot.inline_disassembly.clone() {
+            let key = (response.path, response.line);
+            if self.expanded_source_assembly.contains(&key) {
+                let entry = match response.result {
+                    Ok(insns) if insns.is_empty() => InlineAsmEntry::Empty,
+                    Ok(insns) => InlineAsmEntry::Loaded(insns),
+                    Err(error) => InlineAsmEntry::Failed(error),
+                };
+                self.inline_assembly_cache.insert(key, entry);
+            }
+        }
+
+        // Also opportunistic backfill from main instructions for any still-pending expanded line.
         for key in self.expanded_source_assembly.clone() {
-            self.cache_inline_assembly(&key);
+            if !matches!(
+                self.inline_assembly_cache.get(&key),
+                None | Some(InlineAsmEntry::Pending)
+            ) {
+                continue;
+            }
+            let matching = self.matching_main_instructions(&key);
+            if !matching.is_empty() {
+                self.inline_assembly_cache
+                    .insert(key, InlineAsmEntry::Loaded(matching));
+            }
         }
     }
 
-    pub(super) fn cache_inline_assembly(&mut self, key: &(String, u64)) {
-        let instructions = self
-            .snapshot
+    fn matching_main_instructions(&self, key: &(String, u64)) -> Vec<InstructionView> {
+        self.snapshot
             .instructions
             .iter()
             .filter(|instruction| {
@@ -164,10 +208,7 @@ impl DebugPluginState {
                     .is_some_and(|source| source.path == key.0 && source.line == Some(key.1))
             })
             .cloned()
-            .collect::<Vec<_>>();
-        if !instructions.is_empty() {
-            self.inline_assembly_cache.insert(key.clone(), instructions);
-        }
+            .collect()
     }
 
     pub(super) fn close_source(&mut self, index: usize) {
@@ -191,44 +232,81 @@ impl DebugPluginState {
         }
     }
 
-    pub(super) fn add_breakpoint(&mut self, spec: BreakpointSpec) {
+    pub(super) fn add_breakpoint(&mut self, mut spec: BreakpointSpec) {
+        if let BreakpointSpec::Source { path, .. } = &mut spec {
+            *path = canonical_source_path(path);
+        }
         let id = self.next_breakpoint_id;
         self.next_breakpoint_id = self.next_breakpoint_id.saturating_add(1);
-        self.pending
-            .push(DebugCommand::SetBreakpoint(LogicalBreakpoint {
-                id,
-                spec,
-                enabled: true,
-            }));
+        self.enqueue_command(DebugCommand::SetBreakpoint(LogicalBreakpoint {
+            id,
+            spec,
+            enabled: true,
+        }));
     }
 
-    pub(super) fn focus_breakpoint(&mut self, breakpoint: &crate::model::BreakpointView) {
-        self.assembly_cursor = breakpoint.address;
+    pub(super) fn focus_breakpoint(&mut self, breakpoint: &BreakpointView) {
+        let isa = self.snapshot.instruction_set;
+        self.assembly_cursor = breakpoint
+            .address
+            .map(|addr| normalize_code_address_for_isa(addr, isa));
         if let Some(source) = breakpoint.resolved_source.as_ref()
             && let Some(line) = source.line
         {
             self.navigate_to_source(source.path.clone(), Some(line), true);
+        } else if let BreakpointSpec::Source { path, line, .. } = &breakpoint.spec {
+            self.navigate_to_source(path.clone(), Some(*line), true);
         } else if let Some(address) = breakpoint.address.or(match breakpoint.spec {
             BreakpointSpec::Instruction { address } => Some(address),
             BreakpointSpec::Source { .. } => None,
         }) {
+            let normalized = normalize_code_address_for_isa(address, isa);
+            self.assembly_cursor = Some(normalized);
+            self.assembly_scroll_target = Some(normalized);
             self.code_view = CodeView::Assembly;
-            self.pending
-                .push(DebugCommand::Disassemble(CodeLocation::Instruction {
-                    address,
-                }));
+            self.enqueue_command(DebugCommand::Disassemble(CodeLocation::Instruction {
+                address: normalized,
+            }));
         }
     }
 }
 
 pub(super) fn handle_debug_shortcuts(ui: &Ui, state: &mut DebugPluginState) {
-    if ui.ctx().egui_wants_keyboard_input() || state.command_pending || !state.snapshot.active {
+    // Respect outer disabled state (flashing, paused plugin, modal overlay).
+    if !ui.is_enabled() || ui.ctx().egui_wants_keyboard_input() || state.show_settings_modal {
         return;
     }
 
-    let halted = state.snapshot.target_state.is_halted();
+    let pending = state.is_command_pending();
+    let active = state.snapshot.active;
+    let halted = active && state.snapshot.target_state.is_halted();
     let top_frame_selected = state.snapshot.selected_frame == 0;
+
     let command = ui.ctx().input_mut(|input| {
+        // F9 toggles breakpoints even offline (before DebugPlugin is started).
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::F9) {
+            return (!pending)
+                .then(|| current_cursor_spec(state))
+                .flatten()
+                .map(|spec| {
+                    if let Some(existing) = find_breakpoint_for_spec(state, &spec) {
+                        DebugCommand::RemoveBreakpoint(existing.id)
+                    } else {
+                        let id = state.next_breakpoint_id;
+                        state.next_breakpoint_id = state.next_breakpoint_id.saturating_add(1);
+                        DebugCommand::SetBreakpoint(LogicalBreakpoint {
+                            id,
+                            spec,
+                            enabled: true,
+                        })
+                    }
+                });
+        }
+
+        if !active || pending {
+            return None;
+        }
+
         if input.consume_key(egui::Modifiers::NONE, egui::Key::F5) {
             halted.then_some(DebugCommand::Continue)
         } else if input.consume_key(egui::Modifiers::NONE, egui::Key::F6) {
@@ -239,38 +317,11 @@ pub(super) fn handle_debug_shortcuts(ui: &Ui, state: &mut DebugPluginState) {
             (halted && top_frame_selected).then_some(DebugCommand::Step(StepKind::Out))
         } else if input.consume_key(egui::Modifiers::NONE, egui::Key::F11) {
             (halted && top_frame_selected).then_some(DebugCommand::Step(StepKind::Into))
-        } else if input.consume_key(egui::Modifiers::NONE, egui::Key::F9) {
-            current_cursor_spec(state).map(|spec| {
-                if let Some(id) = breakpoint_id_for_spec(state, &spec) {
-                    DebugCommand::RemoveBreakpoint(id)
-                } else {
-                    let id = state.next_breakpoint_id;
-                    state.next_breakpoint_id = state.next_breakpoint_id.saturating_add(1);
-                    DebugCommand::SetBreakpoint(LogicalBreakpoint {
-                        id,
-                        spec,
-                        enabled: true,
-                    })
-                }
-            })
         } else {
             None
         }
     });
     if let Some(command) = command {
-        state.pending.push(command);
+        state.enqueue_command(command);
     }
-}
-
-pub(super) fn breakpoint_id_for_spec(
-    state: &DebugPluginState,
-    spec: &BreakpointSpec,
-) -> Option<u64> {
-    state.snapshot.breakpoints.iter().find_map(|breakpoint| {
-        if &breakpoint.spec == spec {
-            Some(breakpoint.id)
-        } else {
-            None
-        }
-    })
 }
