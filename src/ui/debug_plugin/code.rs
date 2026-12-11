@@ -2,9 +2,11 @@ use super::*;
 
 use super::source_paths::short_path;
 use super::toolbar::{
-    compact_expander, stable_selectable_job, stable_selectable_label,
+    DebugIcon, compact_expander, debug_icon_button, stable_selectable_label,
     stable_selectable_label_sized, stable_selectable_value,
 };
+use crate::ui::theme;
+use crate::ui::widgets::{left_truncated_label, relative_drag_value, toolbar_divider};
 
 pub(super) fn normalize_code_address_for_isa(address: u64, isa: Option<TargetIsa>) -> u64 {
     match isa {
@@ -76,32 +78,128 @@ pub(super) fn find_breakpoint_for_spec<'a>(
 pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
     let mut activate_source = None;
     let mut close_source = None;
-    ui.horizontal(|ui| {
-        let assembly_clicked = stable_selectable_value(
-            ui,
+    let mut assembly_clicked = false;
+    let tab_bar_width = ui.available_width().max(1.0);
+    let (tab_bar_rect, _) =
+        ui.allocate_exact_size(egui::vec2(tab_bar_width, 24.0), egui::Sense::hover());
+
+    let mut bar_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(tab_bar_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    bar_ui.set_clip_rect(tab_bar_rect);
+    bar_ui.spacing_mut().item_spacing.x = 3.0;
+
+    // Right side of code tab bar: view switching & back/forward navigation
+    if debug_icon_button(
+        &mut bar_ui,
+        DebugIcon::Split,
+        state.selected_source_path.is_some(),
+        state.code_view == CodeView::Split,
+        tr!(
+            "源码与汇编并排显示",
+            "Show source and disassembly side by side"
+        ),
+    )
+    .clicked()
+    {
+        if state.code_view == CodeView::Split {
+            state.code_view = CodeView::Source;
+        } else {
+            state.code_view = CodeView::Split;
+            state.jump_selected_line_to_assembly();
+        }
+    }
+    if debug_icon_button(
+        &mut bar_ui,
+        DebugIcon::Assembly,
+        state.source_cursor.is_some(),
+        state.code_view == CodeView::Assembly,
+        tr!(
+            "将选中源码行跳转到汇编视图",
+            "Jump the selected line to disassembly"
+        ),
+    )
+    .clicked()
+    {
+        state.jump_selected_line_to_assembly();
+    }
+    if debug_icon_button(
+        &mut bar_ui,
+        DebugIcon::Source,
+        state.selected_assembly_source().is_some(),
+        false,
+        tr!(
+            "将选中汇编指令跳转到对应源码",
+            "Jump the selected instruction to source"
+        ),
+    )
+    .clicked()
+    {
+        state.jump_selected_instruction_to_source();
+    }
+    toolbar_divider(&mut bar_ui);
+    if debug_icon_button(
+        &mut bar_ui,
+        DebugIcon::Forward,
+        state.can_navigate_forward(),
+        false,
+        tr!("前进", "Forward"),
+    )
+    .clicked()
+    {
+        state.navigate_forward();
+    }
+    if debug_icon_button(
+        &mut bar_ui,
+        DebugIcon::Back,
+        state.can_navigate_back(),
+        false,
+        tr!("后退", "Back"),
+    )
+    .clicked()
+    {
+        state.navigate_back();
+    }
+    toolbar_divider(&mut bar_ui);
+
+    // Left side of code tab bar: Disassembly tab + open source tabs
+    let tabs_rect = bar_ui.available_rect_before_wrap();
+    if tabs_rect.width() > 24.0 {
+        let mut tabs_ui = bar_ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(tabs_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        tabs_ui.set_clip_rect(tabs_rect);
+        tabs_ui.spacing_mut().item_spacing.x = 3.0;
+        assembly_clicked = stable_selectable_value(
+            &mut tabs_ui,
             &mut state.code_view,
             CodeView::Assembly,
-            tr!("汇编", "Disassembly"),
-            96.0,
+            tr!("汇编", "Disasm"),
+            64.0,
         )
         .clicked();
-        ui.separator();
+        toolbar_divider(&mut tabs_ui);
         egui::ScrollArea::horizontal()
             .id_salt("debug_source_tabs")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
+            .show(&mut tabs_ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     for (index, path) in state.source_tabs.iter().enumerate() {
                         let selected =
                             matches!(state.code_view, CodeView::Source | CodeView::Split)
                                 && state.selected_source_path.as_deref() == Some(path.as_str());
-                        let label_width = (short_path(path).chars().count() as f32 * 8.0 + 18.0)
-                            .clamp(76.0, 180.0);
+                        let label_width = (short_path(path).chars().count() as f32 * 7.5 + 16.0)
+                            .clamp(68.0, 168.0);
                         if stable_selectable_label_sized(
                             ui,
                             selected,
-                            RichText::new(short_path(path)),
-                            egui::vec2(label_width, 24.0),
+                            RichText::new(short_path(path)).size(12.0),
+                            egui::vec2(label_width, 22.0),
                         )
                         .on_hover_text(path)
                         .clicked()
@@ -109,8 +207,11 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
                             activate_source = Some(path.clone());
                         }
                         if ui
-                            .add_sized([22.0, 22.0], egui::Button::new("×"))
-                            .on_hover_text(tr!("关闭源码缓冲区", "Close source buffer"))
+                            .add_sized(
+                                [18.0, 20.0],
+                                egui::Button::new(RichText::new("×").size(11.0)).frame(false),
+                            )
+                            .on_hover_text(tr!("关闭源码标签", "Close source tab"))
                             .clicked()
                         {
                             close_source = Some(index);
@@ -118,44 +219,54 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
                     }
                 });
             });
-        if assembly_clicked
-            && let Some(location) =
-                state
-                    .source_cursor
-                    .as_ref()
-                    .map(|(path, line)| CodeLocation::Source {
-                        path: path.clone(),
-                        line: *line,
-                        column: None,
-                    })
-        {
-            state.enqueue_command(DebugCommand::Disassemble(location));
-        }
-    });
+    }
+
+    if assembly_clicked
+        && let Some(location) =
+            state
+                .source_cursor
+                .as_ref()
+                .map(|(path, line)| CodeLocation::Source {
+                    path: path.clone(),
+                    line: *line,
+                    column: None,
+                })
+    {
+        state.enqueue_command(DebugCommand::Disassemble(location));
+    }
     if let Some(path) = activate_source {
         state.open_source(path);
     }
     if let Some(index) = close_source {
         state.close_source(index);
     }
+    ui.separator();
     if state.code_view == CodeView::Assembly {
-        ui.small(tr!(
-            "{} 条指令",
-            "{} instructions",
-            state.snapshot.instructions.len()
-        ));
+        ui.label(
+            RichText::new(tr!(
+                "{} 条指令（双击行切换指令断点）",
+                "{} instructions (double-click to toggle breakpoint)",
+                state.snapshot.instructions.len()
+            ))
+            .size(11.0)
+            .color(theme::muted_text(ui)),
+        );
     } else if state.source_tabs.is_empty() {
-        ui.small(tr!(
-            "从工程树、调用栈或汇编视图打开源码文件",
-            "Open a source file from the project tree, call stack, or disassembly view."
-        ));
+        ui.label(
+            RichText::new(tr!(
+                "从工程树、调用栈或汇编视图打开源码文件",
+                "Open a source file from the project tree, call stack, or disassembly view."
+            ))
+            .size(11.0)
+            .color(theme::muted_text(ui)),
+        );
     }
     match state.code_view {
         CodeView::Assembly => render_disassembly(ui, state, "debug_disassembly"),
         CodeView::Source => render_source_code(ui, state),
         CodeView::Split => {
             let available = ui.available_rect_before_wrap();
-            let (source_rect, splitter_rect, assembly_rect, _effective_ratio) =
+            let (source_rect, splitter_rect, assembly_rect, effective_ratio) =
                 split_code_rects(available, state.workspace_layout.code_split_ratio);
             let mut source_ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -173,17 +284,33 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
             );
             assembly_ui.set_clip_rect(assembly_rect);
             render_disassembly(&mut assembly_ui, state, "debug_split_disassembly");
+            let splitter_id = ui.id().with("debug_code_splitter");
             let splitter = ui
                 .interact(
                     splitter_rect.expand2(egui::vec2(2.0, 0.0)),
-                    ui.id().with("debug_code_splitter"),
+                    splitter_id,
                     egui::Sense::drag(),
                 )
                 .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-            if splitter.dragged() && available.width() > CODE_SPLITTER_SIZE {
-                state.workspace_layout.code_split_ratio = (state.workspace_layout.code_split_ratio
-                    + splitter.drag_delta().x / (available.width() - CODE_SPLITTER_SIZE))
-                    .clamp(0.1, 0.9);
+            let content_w = available.width() - CODE_SPLITTER_SIZE;
+            if content_w > 1.0 {
+                let min_ratio = if content_w >= CODE_PANE_MIN_WIDTH * 2.0 {
+                    (CODE_PANE_MIN_WIDTH / content_w).max(0.1)
+                } else {
+                    0.5
+                };
+                let max_ratio = (1.0 - min_ratio).max(min_ratio);
+                if let Some(target_ratio) = relative_drag_value(
+                    ui,
+                    splitter_id,
+                    &splitter,
+                    |pos| pos.x,
+                    effective_ratio,
+                    1.0 / content_w,
+                ) {
+                    state.workspace_layout.code_split_ratio =
+                        target_ratio.clamp(min_ratio, max_ratio);
+                }
             }
             let splitter_color = if splitter.hovered() || splitter.dragged() {
                 ui.visuals().selection.stroke.color
@@ -220,76 +347,107 @@ pub(super) fn render_disassembly(ui: &mut Ui, state: &mut DebugPluginState, id: 
     let mut target_found = false;
     let has_instructions = !state.snapshot.instructions.is_empty();
 
-    egui::ScrollArea::both().id_salt(id).show(ui, |ui| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        for instruction in state.snapshot.instructions.clone() {
-            if let Some(source) = &instruction.source
-                && ui
-                    .add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "{}:{}",
-                                short_path(&source.path),
-                                source.line.unwrap_or(0)
-                            ))
-                            .color(ui.visuals().weak_text_color()),
+    let avail = ui.available_size().max(egui::vec2(1.0, 1.0));
+    let mut scroll = egui::ScrollArea::both()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .scroll_source(egui::scroll_area::ScrollSource {
+            scroll_bar: true,
+            drag: false,
+            mouse_wheel: true,
+        })
+        .max_width(avail.x)
+        .max_height(avail.y);
+    if scroll_target.is_some() {
+        scroll = scroll.horizontal_scroll_offset(0.0);
+    }
+    let scroll_output = scroll.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            for instruction in state.snapshot.instructions.clone() {
+                if let Some(source) = &instruction.source
+                    && ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{}:{}",
+                                    short_path(&source.path),
+                                    source.line.unwrap_or(0)
+                                ))
+                                .color(ui.visuals().weak_text_color()),
+                            )
+                            .selectable(false)
+                            .sense(egui::Sense::click()),
                         )
-                        .sense(egui::Sense::click()),
-                    )
-                    .on_hover_text(tr!("打开对应源码", "Open the matching source"))
-                    .clicked()
-            {
-                state.navigate_to_source(source.path.clone(), source.line, true);
-            }
-            let norm_addr = normalize_code_address_for_isa(instruction.address, isa);
-            let current = normalized_pc == Some(norm_addr);
-            let bp = find_instruction_breakpoint(state, instruction.address);
-            let bp_id = bp.map(|b| b.id);
-            let bp_glyph = breakpoint_marker(bp).map(|(glyph, _, _)| glyph);
-            let prefix = match (current, bp_glyph) {
-                (true, Some(glyph)) => format!("▶{glyph}"),
-                (true, None) => "▶ ".to_owned(),
-                (false, Some(glyph)) => format!(" {glyph}"),
-                (false, None) => "  ".to_owned(),
-            };
-            let text = format!(
-                "{prefix} 0x{:08X}  {:<14} {}",
-                instruction.address, instruction.bytes, instruction.instruction
-            );
-            let rich = if current {
-                RichText::new(text).monospace().strong()
-            } else {
-                RichText::new(text).monospace()
-            };
-            let selected = state
-                .assembly_cursor
-                .map(|cursor| normalize_code_address_for_isa(cursor, isa))
-                == Some(norm_addr);
-            let response = stable_selectable_label(ui, selected, rich);
-            if scroll_target == Some(norm_addr) {
-                response.scroll_to_me(Some(egui::Align::Center));
-                target_found = true;
-            }
-            if response.clicked() {
-                state.assembly_cursor = Some(norm_addr);
-            }
-            if response.double_clicked() {
-                if let Some(existing_id) = bp_id {
-                    state.enqueue_command(DebugCommand::RemoveBreakpoint(existing_id));
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tr!("打开对应源码", "Open the matching source"))
+                        .clicked()
+                {
+                    state.navigate_to_source(source.path.clone(), source.line, true);
+                }
+                let norm_addr = normalize_code_address_for_isa(instruction.address, isa);
+                let current = normalized_pc == Some(norm_addr);
+                let bp = find_instruction_breakpoint(state, instruction.address);
+                let bp_id = bp.map(|b| b.id);
+                let bp_glyph = breakpoint_marker(bp).map(|(glyph, _, _)| glyph);
+                let prefix = match (current, bp_glyph) {
+                    (true, Some(glyph)) => format!("▶{glyph}"),
+                    (true, None) => "▶ ".to_owned(),
+                    (false, Some(glyph)) => format!(" {glyph}"),
+                    (false, None) => "  ".to_owned(),
+                };
+                let text = format!(
+                    "{prefix} 0x{:08X}  {:<14} {}",
+                    instruction.address, instruction.bytes, instruction.instruction
+                );
+                let rich = if current {
+                    RichText::new(text).monospace().strong()
                 } else {
-                    state.add_breakpoint(BreakpointSpec::Instruction {
-                        address: norm_addr,
-                    });
+                    RichText::new(text).monospace()
+                };
+                let selected = state
+                    .assembly_cursor
+                    .map(|cursor| normalize_code_address_for_isa(cursor, isa))
+                    == Some(norm_addr);
+                let response = stable_selectable_label(ui, selected, rich);
+                if scroll_target == Some(norm_addr) {
+                    let left_anchor = egui::Rect::from_min_size(
+                        response.rect.min,
+                        egui::vec2(0.0, response.rect.height()),
+                    );
+                    ui.scroll_to_rect(left_anchor, Some(egui::Align::Center));
+                    target_found = true;
+                }
+                if response.clicked() {
+                    state.assembly_cursor = Some(norm_addr);
+                }
+                if response.double_clicked() {
+                    if let Some(existing_id) = bp_id {
+                        state.enqueue_command(DebugCommand::RemoveBreakpoint(existing_id));
+                    } else {
+                        state.add_breakpoint(BreakpointSpec::Instruction {
+                            address: norm_addr,
+                        });
+                    }
                 }
             }
-        }
-        if !has_instructions {
-            ui.label(tr!(
-                "没有可显示的汇编。请加载带代码段的 ELF，或暂停目标后刷新。",
-                "No disassembly to show. Load an ELF with a code section, or pause the target and refresh."
-            ));
-        }
-    });
+            if !has_instructions {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(32.0);
+                    ui.label(
+                        RichText::new(tr!(
+                            "没有可显示的汇编。请加载带代码段的 ELF，或暂停目标后刷新。",
+                            "No disassembly to show. Load an ELF with a code section, or pause the target and refresh."
+                        ))
+                        .color(theme::muted_text(ui)),
+                    );
+                });
+            }
+        });
+    #[cfg(test)]
+    LAST_ASM_SCROLL_OFFSET.with(|offset| offset.set(scroll_output.state.offset));
+    #[cfg(not(test))]
+    let _ = scroll_output;
 
     // Expire the scroll target once rendered against a non-empty instruction list so it
     // never locks user scrolling if the target address is outside the disassembled window.
@@ -536,6 +694,8 @@ pub(super) const SOURCE_ROW_HEIGHT: f32 = 20.0;
 std::thread_local! {
     pub(super) static SOURCE_ROWS_RENDERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SOURCE_ROW_WIDTHS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(super) static LAST_SOURCE_SCROLL_OFFSET: std::cell::Cell<egui::Vec2> = const { std::cell::Cell::new(egui::Vec2::ZERO) };
+    pub(super) static LAST_ASM_SCROLL_OFFSET: std::cell::Cell<egui::Vec2> = const { std::cell::Cell::new(egui::Vec2::ZERO) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -657,6 +817,7 @@ pub(super) fn render_inline_source_row(
     state: &DebugPluginState,
     path: &str,
     row: SourceVisualRow,
+    row_width: f32,
 ) {
     let SourceVisualRow::Inline {
         line_index,
@@ -704,9 +865,12 @@ pub(super) fn render_inline_source_row(
             ui.visuals().weak_text_color(),
         ),
     };
-    let width = ui.available_width();
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(width, SOURCE_ROW_HEIGHT), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(row_width, SOURCE_ROW_HEIGHT),
+        egui::Sense::hover(),
+    );
+    ui.painter()
+        .rect_filled(rect, 0.0, ui.visuals().faint_bg_color);
     ui.painter().text(
         rect.left_center(),
         egui::Align2::LEFT_CENTER,
@@ -728,10 +892,13 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
         .or_else(|| frame_location.as_ref().map(|source| source.path.clone()));
     let Some(debug_path) = debug_path else {
         ui.centered_and_justified(|ui| {
-            ui.label(tr!(
-                "请从工程树选择源码文件",
-                "Select a source file from the project tree."
-            ))
+            ui.label(
+                RichText::new(tr!(
+                    "请从工程树选择源码文件",
+                    "Select a source file from the project tree."
+                ))
+                .color(theme::muted_text(ui)),
+            )
         });
         return;
     };
@@ -742,28 +909,66 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
         .map(|line| line.max(1) as usize);
     let local_path = state.resolve_local_path_cached(&debug_path);
     let mut reload_file = false;
-    ui.horizontal(|ui| {
-        ui.monospace(short_path(&debug_path));
-        ui.small(tr!(
-            "· 可执行行  ● 已装断点  ○ 待装  ◌ 已禁用  ▶ PC",
-            "· Executable  ● Verified  ○ Pending  ◌ Disabled  ▶ PC"
+    let header_w = ui.available_width().max(1.0);
+    let (header_rect, _) = ui.allocate_exact_size(egui::vec2(header_w, 20.0), egui::Sense::hover());
+    let mut hdr_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(header_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    hdr_ui.set_clip_rect(header_rect);
+    hdr_ui.spacing_mut().item_spacing.x = 4.0;
+    hdr_ui
+        .add_sized(
+            [18.0, 18.0],
+            egui::Button::new(RichText::new("?").size(10.5).color(theme::muted_text(&hdr_ui))),
+        )
+        .on_hover_text(tr!(
+            "行号标记说明：\n· 可执行行（可打断点）\n● 已安装硬件断点\n○ 待安装断点\n◌ 已禁用断点\n▶ 当前 PC 位置\n仅可在可执行行单击标记栏或双击代码行切换断点（F9）",
+            "Gutter legend:\n· Executable line (breakpoint allowed)\n● Verified HW breakpoint\n○ Pending breakpoint\n◌ Disabled breakpoint\n▶ Current PC\nClick gutter or double-click an executable line to toggle breakpoint (F9)"
         ));
-        if ui
-            .small_button(tr!("刷新源码", "Reload"))
-            .on_hover_text(tr!(
-                "从磁盘重新加载当前源码文件",
-                "Reload this source file from disk"
-            ))
-            .clicked()
-        {
-            reload_file = true;
-        }
-        if local_path != debug_path {
-            ui.small(format!("→ {local_path}"));
-        }
-    });
+    if hdr_ui
+        .add_sized(
+            [44.0, 18.0],
+            egui::Button::new(RichText::new(tr!("刷新", "Reload")).size(10.5)),
+        )
+        .on_hover_text(tr!(
+            "从磁盘重新加载当前源码文件",
+            "Reload this source file from disk"
+        ))
+        .clicked()
+    {
+        reload_file = true;
+    }
+    let path_rect = hdr_ui.available_rect_before_wrap();
+    if path_rect.width() > 20.0 {
+        let mut path_ui = hdr_ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(path_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        path_ui.set_clip_rect(path_rect);
+        let path_display = if local_path != debug_path {
+            format!("{}  →  {}", short_path(&debug_path), local_path)
+        } else {
+            short_path(&debug_path).to_owned()
+        };
+        let path_w = path_ui.available_width().max(1.0);
+        let path_color = theme::muted_text(&path_ui);
+        left_truncated_label(
+            &mut path_ui,
+            egui::vec2(path_w, 18.0),
+            RichText::new(path_display)
+                .monospace()
+                .size(11.0)
+                .color(path_color),
+        )
+        .on_hover_text(&local_path);
+    }
+
     if reload_file {
         state.source_cache.remove(&local_path);
+        state.source_max_chars_cache.remove(&local_path);
     }
 
     let source = state
@@ -787,6 +992,24 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
     // Keep the immutable file shared while navigation mutates the UI state;
     // cloning the handle avoids copying every source line on every repaint.
     let lines = Arc::clone(lines);
+    let max_chars = *state
+        .source_max_chars_cache
+        .entry(local_path)
+        .or_insert_with(|| {
+            lines
+                .iter()
+                .map(|line| line.chars().count())
+                .max()
+                .unwrap_or(0)
+        });
+    let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
+    let approx_char_w = ui
+        .fonts_mut(|fonts| fonts.glyph_width(&mono_font, '0'))
+        .max(6.5);
+    let viewport_w = ui.available_width().max(1.0);
+    // Uniform row width guarantees smooth horizontal scrolling AND invariant row width across virtualization.
+    let row_width = viewport_w.max(96.0 + max_chars as f32 * approx_char_w + 28.0);
+
     let expanded_rows = source_expanded_rows(state, &debug_path, lines.len());
     let visual_row_count = source_visual_row_count(lines.len(), &expanded_rows);
     let target = state
@@ -797,21 +1020,29 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
         state.source_scroll_target = None;
     }
 
-    let mut scroll = egui::ScrollArea::vertical()
+    let mut scroll = egui::ScrollArea::both()
         .auto_shrink([false, false])
+        .scroll_source(egui::scroll_area::ScrollSource {
+            scroll_bar: true,
+            drag: false,
+            mouse_wheel: true,
+        })
         .id_salt(("debug_source", &debug_path));
     if let Some(line) = target {
         let target_row = source_visual_row_for_line(line - 1, &expanded_rows);
         let row_stride = SOURCE_ROW_HEIGHT + ui.spacing().item_spacing.y;
         let offset = (target_row as f32 * row_stride - ui.available_height() * 0.5).max(0.0);
-        scroll = scroll.vertical_scroll_offset(offset);
+        scroll = scroll
+            .vertical_scroll_offset(offset)
+            .horizontal_scroll_offset(0.0);
     }
     let mut consumed_scroll_target = false;
-    scroll.show_rows(
+    let scroll_output = scroll.show_rows(
         ui,
         SOURCE_ROW_HEIGHT,
         visual_row_count,
         |ui, visible_rows| {
+            ui.set_min_width(row_width);
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             for visual_row in visible_rows {
                 #[cfg(test)]
@@ -821,7 +1052,7 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                     continue;
                 };
                 let SourceVisualRow::Source(index) = row else {
-                    render_inline_source_row(ui, state, &debug_path, row);
+                    render_inline_source_row(ui, state, &debug_path, row, row_width);
                     continue;
                 };
                 let line = &lines[index];
@@ -831,6 +1062,8 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                 let bp_visual = breakpoint_marker(bp);
                 let executable_address =
                     executable_line_address(state, &debug_path, line_number as u64);
+                let can_set_bp = executable_address.is_some();
+                let gutter_interactive = can_set_bp || bp_id.is_some();
                 let current = current_line == Some(line_number);
                 let marker = match (current, bp_visual, executable_address.is_some()) {
                     (true, Some((glyph, _, _)), _) => format!("▶{glyph}"),
@@ -841,7 +1074,7 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                     (false, None, false) => "  ".to_owned(),
                 };
                 let marker_color = match bp_visual {
-                    Some((_, true, true)) => crate::ui::theme::palette(ui).danger,
+                    Some((_, true, true)) => theme::palette(ui).danger,
                     Some((_, true, false)) => ui.visuals().warn_fg_color,
                     Some((_, false, _)) => ui.visuals().weak_text_color(),
                     None => ui.visuals().text_color(),
@@ -851,22 +1084,38 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                 let mut select_line = false;
                 let response = ui
                     .allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), SOURCE_ROW_HEIGHT),
+                        egui::vec2(row_width, SOURCE_ROW_HEIGHT),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            toggle_breakpoint = ui
-                                .add_sized(
-                                    [22.0, 18.0],
-                                    egui::Label::new(
-                                        RichText::new(marker).monospace().color(marker_color),
+                            ui.set_min_size(egui::vec2(row_width, SOURCE_ROW_HEIGHT));
+                            let gutter_sense = if gutter_interactive {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            };
+                            let (gutter_rect, gutter_resp) =
+                                ui.allocate_exact_size(egui::vec2(22.0, 18.0), gutter_sense);
+                            ui.painter().text(
+                                gutter_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                &marker,
+                                egui::TextStyle::Monospace.resolve(ui.style()),
+                                marker_color,
+                            );
+                            if gutter_interactive {
+                                let gutter_tip = if bp_id.is_some() {
+                                    tr!("单击移除断点 (F9)", "Click to remove breakpoint (F9)")
+                                } else {
+                                    tr!(
+                                        "单击设置源码断点 (F9)",
+                                        "Click to set a source breakpoint (F9)"
                                     )
-                                    .sense(egui::Sense::click()),
-                                )
-                                .on_hover_text(tr!(
-                                    "单击设置或移除源码断点 (F9)",
-                                    "Click to set or remove a source breakpoint (F9)"
-                                ))
-                                .clicked();
+                                };
+                                toggle_breakpoint = gutter_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(gutter_tip)
+                                    .clicked();
+                            }
                             if executable_address.is_some() {
                                 let expanded = state
                                     .expanded_source_assembly
@@ -881,23 +1130,40 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                             } else {
                                 ui.allocate_space(egui::vec2(16.0, 16.0));
                             }
-                            let job = source_highlight_job(ui, line_number, line, current);
-                            let code = stable_selectable_job(
-                                ui,
+                            let selected =
                                 state.source_cursor.as_ref().is_some_and(|(path, line)| {
                                     path == &debug_path && *line == line_number as u64
-                                }),
-                                job,
+                                });
+                            let job = source_highlight_job(ui, line_number, line, current);
+                            let fill = if selected {
+                                ui.visuals().selection.bg_fill
+                            } else if current {
+                                theme::palette(ui).warning.gamma_multiply(0.15)
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            let code = ui.add(
+                                egui::Button::new(job)
+                                    .selected(selected)
+                                    .fill(fill)
+                                    .stroke(egui::Stroke::NONE)
+                                    .frame(true),
                             );
                             select_line = code.clicked();
-                            toggle_breakpoint |= code.double_clicked();
+                            if gutter_interactive {
+                                toggle_breakpoint |= code.double_clicked();
+                            }
                         },
                     )
                     .response;
                 #[cfg(test)]
                 SOURCE_ROW_WIDTHS.with(|widths| widths.borrow_mut().push(response.rect.width()));
                 if target == Some(line_number) {
-                    response.scroll_to_me(Some(egui::Align::Center));
+                    let left_anchor = egui::Rect::from_min_size(
+                        response.rect.min,
+                        egui::vec2(0.0, response.rect.height()),
+                    );
+                    ui.scroll_to_rect(left_anchor, Some(egui::Align::Center));
                     consumed_scroll_target = true;
                 }
                 if select_line {
@@ -913,7 +1179,7 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                 if toggle_breakpoint {
                     if let Some(id) = bp_id {
                         state.enqueue_command(DebugCommand::RemoveBreakpoint(id));
-                    } else {
+                    } else if can_set_bp {
                         state.add_breakpoint(BreakpointSpec::Source {
                             path: debug_path.clone(),
                             line: line_number as u64,
@@ -933,6 +1199,10 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
             }
         },
     );
+    #[cfg(test)]
+    LAST_SOURCE_SCROLL_OFFSET.with(|offset| offset.set(scroll_output.state.offset));
+    #[cfg(not(test))]
+    let _ = scroll_output;
     if consumed_scroll_target || target.is_some() {
         state.source_scroll_target = None;
     }
@@ -948,6 +1218,10 @@ pub(super) fn executable_line_address(
         .get(path)
         .and_then(|lines| lines.get(&line))
         .copied()
+}
+
+pub(super) fn can_set_source_breakpoint(state: &DebugPluginState, path: &str, line: u64) -> bool {
+    executable_line_address(state, path, line).is_some()
 }
 
 pub(super) fn current_cursor_spec(state: &DebugPluginState) -> Option<BreakpointSpec> {

@@ -32,7 +32,7 @@ use inspector::{render_inspector, render_locals, render_registers_panel};
 use navigation::handle_debug_shortcuts;
 use navigator::render_navigator;
 use source_paths::{build_source_tree, resolve_local_source_path, short_path};
-use toolbar::{DebugIcon, debug_icon_button, render_toolbar, stabilize_debug_style};
+use toolbar::{render_debug_header, render_toolbar, stabilize_debug_style};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodeView {
@@ -98,6 +98,7 @@ pub struct DebugPluginState {
     queued_after_load: Vec<LogicalBreakpoint>,
     queued_settings_sync: bool,
     source_cache: HashMap<String, Result<Arc<[String]>, SourceLoadError>>,
+    source_max_chars_cache: HashMap<String, usize>,
     resolved_path_cache: HashMap<String, String>,
     executable_line_index: HashMap<String, BTreeMap<u64, u64>>,
     project_tree: SourceTreeNode,
@@ -140,6 +141,7 @@ impl Default for DebugPluginState {
             queued_after_load: Vec::new(),
             queued_settings_sync: false,
             source_cache: HashMap::new(),
+            source_max_chars_cache: HashMap::new(),
             resolved_path_cache: HashMap::new(),
             executable_line_index: HashMap::new(),
             project_tree: SourceTreeNode::root(),
@@ -192,6 +194,7 @@ impl DebugPluginState {
 
     pub(super) fn invalidate_source_caches(&mut self) {
         self.source_cache.clear();
+        self.source_max_chars_cache.clear();
         self.resolved_path_cache.clear();
     }
 
@@ -286,6 +289,10 @@ impl MemRWPlugin for DebugPluginState {
 
     fn icon(&self) -> &'static str {
         "🐞"
+    }
+
+    fn short_label(&self) -> &'static str {
+        tr!("调试", "Debug")
     }
 
     fn native_window_title(&self) -> &'static str {
@@ -410,139 +417,25 @@ impl MemRWPlugin for DebugPluginState {
         self.show_settings_modal
     }
 
+    fn render_header(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
+        let mut actions = Vec::new();
+        render_debug_header(ui, self, ctx.viewport_id, &mut actions);
+        actions
+    }
+
     fn render(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
         let mut actions = Vec::new();
         let original_widgets = ui.visuals().widgets.clone();
         let original_scroll = ui.spacing().scroll;
         stabilize_debug_style(ui.style_mut());
         handle_debug_shortcuts(ui, self);
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::symmetric(10, 6))
+        egui::Frame::NONE
+            .fill(crate::ui::theme::palette(ui).surface_bg)
+            .stroke(crate::ui::theme::panel_stroke(ui))
+            .corner_radius(egui::CornerRadius::same(3))
+            .inner_margin(egui::Margin::symmetric(6, 2))
             .show(ui, |ui| render_toolbar(ui, self));
-        let program_bar_width = ui.available_width();
-        ui.allocate_ui_with_layout(
-            egui::vec2(program_bar_width, 26.0),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                if ui.button(tr!("调试设置", "Debug settings")).clicked() {
-                    self.show_settings_modal = true;
-                }
-                if ui.button(tr!("加载调试 ELF", "Load debug ELF")).clicked()
-                    && let Some(path) = crate::ui::file_dialog()
-                        .add_filter("ELF/AXF", &["elf", "axf", "out"])
-                        .pick_file()
-                {
-                    actions.push(PluginAction::LoadProgram {
-                        path: path.display().to_string(),
-                    });
-                }
-                if ui
-                    .button(tr!("静态变量树", "Static variable tree"))
-                    .clicked()
-                {
-                    actions.push(PluginAction::OpenVariableTree {
-                        plugin_id: self.id().to_owned(),
-                        viewport_id: ctx.viewport_id,
-                    });
-                }
-                ui.separator();
-                if debug_icon_button(
-                    ui,
-                    DebugIcon::Split,
-                    self.selected_source_path.is_some(),
-                    self.code_view == CodeView::Split,
-                    tr!(
-                        "源码与汇编并排显示",
-                        "Show source and disassembly side by side"
-                    ),
-                )
-                .clicked()
-                {
-                    if self.code_view == CodeView::Split {
-                        self.code_view = CodeView::Source;
-                    } else {
-                        self.code_view = CodeView::Split;
-                        self.jump_selected_line_to_assembly();
-                    }
-                }
-                if debug_icon_button(
-                    ui,
-                    DebugIcon::Assembly,
-                    self.source_cursor.is_some(),
-                    self.code_view == CodeView::Assembly,
-                    tr!(
-                        "将选中源码行跳转到汇编视图",
-                        "Jump the selected line to disassembly"
-                    ),
-                )
-                .clicked()
-                {
-                    self.jump_selected_line_to_assembly();
-                }
-                if debug_icon_button(
-                    ui,
-                    DebugIcon::Source,
-                    self.selected_assembly_source().is_some(),
-                    false,
-                    tr!(
-                        "将选中汇编指令跳转到对应源码",
-                        "Jump the selected instruction to source"
-                    ),
-                )
-                .clicked()
-                {
-                    self.jump_selected_instruction_to_source();
-                }
-                if debug_icon_button(
-                    ui,
-                    DebugIcon::Forward,
-                    self.can_navigate_forward(),
-                    false,
-                    tr!("前进", "Forward"),
-                )
-                .clicked()
-                {
-                    self.navigate_forward();
-                }
-                if debug_icon_button(
-                    ui,
-                    DebugIcon::Back,
-                    self.can_navigate_back(),
-                    false,
-                    tr!("后退", "Back"),
-                )
-                .clicked()
-                {
-                    self.navigate_back();
-                }
-                let program = if self.snapshot.program_generation == 0 {
-                    tr!("尚未加载 ELF 调试信息", "No ELF debug information loaded").to_owned()
-                } else {
-                    let name = self
-                        .snapshot
-                        .program_path
-                        .as_deref()
-                        .map(short_path)
-                        .unwrap_or("ELF");
-                    tr!(
-                        "{} · {} 个源码文件",
-                        "{} · {} source files",
-                        name,
-                        self.snapshot.source_files.len()
-                    )
-                };
-                let color = if self.snapshot.program_generation == 0 {
-                    ui.visuals().warn_fg_color
-                } else {
-                    ui.visuals().text_color()
-                };
-                ui.add_sized(
-                    [ui.available_width(), 22.0],
-                    egui::Label::new(RichText::new(program).color(color)).truncate(),
-                );
-            },
-        );
-        ui.separator();
+        ui.add_space(4.0);
 
         let workspace_size = ui.available_size().max(egui::vec2(1.0, 1.0));
         let (workspace_rect, _) = ui.allocate_exact_size(workspace_size, egui::Sense::hover());

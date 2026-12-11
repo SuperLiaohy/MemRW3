@@ -1,6 +1,9 @@
 use super::*;
 
-use super::code::{current_cursor_spec, find_breakpoint_for_spec, normalize_code_address_for_isa};
+use super::code::{
+    can_set_source_breakpoint, current_cursor_spec, find_breakpoint_for_spec,
+    normalize_code_address_for_isa,
+};
 use super::source_paths::canonical_source_path;
 
 impl DebugPluginState {
@@ -283,21 +286,30 @@ pub(super) fn handle_debug_shortcuts(ui: &Ui, state: &mut DebugPluginState) {
     let top_frame_selected = state.snapshot.selected_frame == 0;
 
     let command = ui.ctx().input_mut(|input| {
-        // F9 toggles breakpoints even offline (before DebugPlugin is started).
+        // F9 toggles breakpoints even offline (before DebugPlugin is started),
+        // but only allows creating source breakpoints on executable lines.
         if input.consume_key(egui::Modifiers::NONE, egui::Key::F9) {
             return (!pending)
                 .then(|| current_cursor_spec(state))
                 .flatten()
-                .map(|spec| {
+                .and_then(|spec| {
                     if let Some(existing) = find_breakpoint_for_spec(state, &spec) {
-                        DebugCommand::RemoveBreakpoint(existing.id)
+                        Some(DebugCommand::RemoveBreakpoint(existing.id))
                     } else {
-                        let id = state.next_breakpoint_id;
-                        state.next_breakpoint_id = state.next_breakpoint_id.saturating_add(1);
-                        DebugCommand::SetBreakpoint(LogicalBreakpoint {
-                            id,
-                            spec,
-                            enabled: true,
+                        let allowed = match &spec {
+                            BreakpointSpec::Source { path, line, .. } => {
+                                can_set_source_breakpoint(state, path, *line)
+                            }
+                            BreakpointSpec::Instruction { .. } => true,
+                        };
+                        allowed.then(|| {
+                            let id = state.next_breakpoint_id;
+                            state.next_breakpoint_id = state.next_breakpoint_id.saturating_add(1);
+                            DebugCommand::SetBreakpoint(LogicalBreakpoint {
+                                id,
+                                spec,
+                                enabled: true,
+                            })
                         })
                     }
                 });

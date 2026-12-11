@@ -1,11 +1,12 @@
 use super::code::{
-    CODE_PANE_MIN_WIDTH, CODE_SPLITTER_SIZE, SOURCE_ROW_WIDTHS, SOURCE_ROWS_RENDERED,
-    SourceVisualRow, current_cursor_spec, find_breakpoint_for_spec, find_instruction_breakpoint,
-    find_source_breakpoint, render_source_code, source_highlight_job, source_visual_row_at,
-    source_visual_row_count, source_visual_row_for_line, split_code_rects,
+    CODE_PANE_MIN_WIDTH, CODE_SPLITTER_SIZE, LAST_ASM_SCROLL_OFFSET, LAST_SOURCE_SCROLL_OFFSET,
+    SOURCE_ROW_WIDTHS, SOURCE_ROWS_RENDERED, SourceVisualRow, can_set_source_breakpoint,
+    current_cursor_spec, find_breakpoint_for_spec, find_instruction_breakpoint,
+    find_source_breakpoint, render_disassembly, render_source_code, source_highlight_job,
+    source_visual_row_at, source_visual_row_count, source_visual_row_for_line, split_code_rects,
 };
 use super::inspector::{editable_variable_value, single_line_variable_value};
-use super::navigator::{compressed_directory, source_node_matches};
+use super::navigator::{compressed_directory, render_breakpoint_card, source_node_matches};
 use super::source_paths::{
     breakpoint_label, build_source_tree, canonical_source_path, resolve_local_source_path,
 };
@@ -451,6 +452,7 @@ fn empty_debug_plugin_renders_without_hardware() {
             PluginRenderContext {
                 pool: &pool,
                 running: false,
+                timer_started: false,
                 viewport_id: ui.ctx().viewport_id(),
             },
         );
@@ -773,5 +775,363 @@ fn focusing_a_breakpoint_opens_its_resolved_source() {
             .pending
             .iter()
             .any(|(_, command)| matches!(command, DebugCommand::Disassemble(_)))
+    );
+}
+
+#[test]
+fn long_source_line_expands_uniform_row_width_for_horizontal_scrolling() {
+    eframe::egui::__run_test_ui(|ui| {
+        ui.set_width(400.0);
+        ui.set_height(300.0);
+        let mut plugin = super::DebugPluginState {
+            selected_source_path: Some("/virtual/wide.c".to_owned()),
+            ..Default::default()
+        };
+        let long_line = format!("int {} = 42;", "very_long_identifier_".repeat(12));
+        let lines = vec!["int a = 1;".to_owned(), long_line].into();
+        plugin
+            .source_cache
+            .insert("/virtual/wide.c".to_owned(), Ok(lines));
+
+        SOURCE_ROW_WIDTHS.with(|widths| widths.borrow_mut().clear());
+        render_source_code(ui, &mut plugin);
+        let widths = SOURCE_ROW_WIDTHS.with(|widths| widths.borrow().clone());
+        assert_eq!(widths.len(), 2);
+        assert!(
+            widths[0] > 400.0,
+            "expected row width to exceed viewport for horizontal scroll, got {}",
+            widths[0]
+        );
+        assert!((widths[0] - widths[1]).abs() <= f32::EPSILON);
+    });
+}
+
+#[test]
+fn breakpoint_card_fills_full_width_and_keeps_constant_height_across_states() {
+    let ctx = eframe::egui::Context::default();
+    let screen = eframe::egui::Rect::from_min_size(
+        eframe::egui::Pos2::ZERO,
+        eframe::egui::vec2(260.0, 400.0),
+    );
+    let mut plugin = super::DebugPluginState::default();
+    let make_bp =
+        |id: u64, enabled: bool, verified: bool, status: BreakpointStatus, address: Option<u64>| {
+            BreakpointView {
+                id,
+                spec: BreakpointSpec::Source {
+                    path: "/src/main.c".to_owned(),
+                    line: 110,
+                    column: None,
+                },
+                address,
+                enabled,
+                verified,
+                status,
+                relocation: None,
+                resolved_source: address.map(|_| SourceLocationView {
+                    path: "/src/main.c".to_owned(),
+                    line: Some(110),
+                    column: None,
+                }),
+            }
+        };
+    let bps = [
+        make_bp(
+            1,
+            true,
+            false,
+            BreakpointStatus::PendingDebugStart,
+            Some(0x0800_0F88),
+        ),
+        make_bp(
+            2,
+            false,
+            false,
+            BreakpointStatus::Disabled,
+            Some(0x0800_0F88),
+        ),
+        make_bp(
+            3,
+            true,
+            true,
+            BreakpointStatus::Installed,
+            Some(0x0800_0F88),
+        ),
+        make_bp(4, true, false, BreakpointStatus::Pending, None),
+    ];
+    let mut rects = Vec::new();
+    let _ = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            eframe::egui::CentralPanel::default()
+                .frame(eframe::egui::Frame::NONE)
+                .show_inside(ui, |ui| {
+                    for bp in &bps {
+                        rects.push(render_breakpoint_card(ui, &mut plugin, bp));
+                    }
+                });
+        },
+    );
+    assert_eq!(rects.len(), 4);
+    for rect in &rects {
+        assert!(
+            (rect.width() - 260.0).abs() <= 2.0,
+            "breakpoint card did not span full width: got {}",
+            rect.width()
+        );
+        assert!(
+            (rect.height() - rects[0].height()).abs() <= 0.1,
+            "breakpoint card height changed across states: {rects:?}"
+        );
+    }
+}
+
+#[test]
+fn locating_source_and_disassembly_targets_resets_horizontal_scroll_to_left_edge() {
+    let ctx = eframe::egui::Context::default();
+    let screen = eframe::egui::Rect::from_min_size(
+        eframe::egui::Pos2::ZERO,
+        eframe::egui::vec2(360.0, 260.0),
+    );
+    let path = "/virtual/wide_locate.c".to_owned();
+    let mut lines: Vec<String> = (1..=60)
+        .map(|line| format!("    s_abc.a = s_abc.a + {line};"))
+        .collect();
+    // Make row_width significantly wider than the 360px viewport.
+    lines[0] = format!("int {} = 0;", "very_wide_identifier_".repeat(14));
+
+    let mut plugin = super::DebugPluginState {
+        selected_source_path: Some(path.clone()),
+        source_scroll_target: Some(35),
+        ..Default::default()
+    };
+    plugin.source_cache.insert(path.clone(), Ok(lines.into()));
+
+    LAST_SOURCE_SCROLL_OFFSET.with(|offset| offset.set(eframe::egui::Vec2::ZERO));
+    for _ in 0..2 {
+        let _ = ctx.run_ui(
+            eframe::egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                eframe::egui::CentralPanel::default().show_inside(ui, |ui| {
+                    render_source_code(ui, &mut plugin);
+                });
+            },
+        );
+    }
+    let source_offset = LAST_SOURCE_SCROLL_OFFSET.with(std::cell::Cell::get);
+    assert_eq!(
+        source_offset.x, 0.0,
+        "locating a source line should keep horizontal scroll at the left edge, got {}",
+        source_offset.x
+    );
+    assert!(
+        source_offset.y > 0.0,
+        "locating line 35 should scroll vertically, got {}",
+        source_offset.y
+    );
+
+    // Verify disassembly locate also keeps horizontal scroll at 0.0 even with wide instructions.
+    let mut asm_plugin = super::DebugPluginState::default();
+    asm_plugin.snapshot.instructions = (0..40)
+        .map(|i| InstructionView {
+            address: 0x0800_0000 + i * 4,
+            bytes: "00 00 00 00".to_owned(),
+            instruction: if i == 0 {
+                format!("ldr r0, ={}", "super_long_symbol_name_".repeat(12))
+            } else {
+                format!("adds r0, r0, #{i}")
+            },
+            source: None,
+        })
+        .collect();
+    asm_plugin.assembly_scroll_target = Some(0x0800_0000 + 25 * 4);
+    LAST_ASM_SCROLL_OFFSET.with(|offset| offset.set(eframe::egui::Vec2::ZERO));
+    for _ in 0..2 {
+        let _ = ctx.run_ui(
+            eframe::egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                eframe::egui::CentralPanel::default().show_inside(ui, |ui| {
+                    render_disassembly(ui, &mut asm_plugin, "debug_disassembly");
+                });
+            },
+        );
+    }
+    let asm_offset = LAST_ASM_SCROLL_OFFSET.with(std::cell::Cell::get);
+    assert_eq!(
+        asm_offset.x, 0.0,
+        "locating a disassembly instruction should keep horizontal scroll at the left edge, got {}",
+        asm_offset.x
+    );
+    assert!(
+        asm_offset.y > 0.0,
+        "locating instruction #25 should scroll vertically, got {}",
+        asm_offset.y
+    );
+}
+
+#[test]
+fn non_executable_source_lines_cannot_set_breakpoints_via_guard_or_f9() {
+    let path = "/src/main.c".to_owned();
+    let mut plugin = super::DebugPluginState {
+        code_view: CodeView::Source,
+        selected_source_path: Some(path.clone()),
+        source_cursor: Some((path.clone(), 106)),
+        ..Default::default()
+    };
+    plugin
+        .executable_line_index
+        .entry(path.clone())
+        .or_default()
+        .insert(110, 0x0800_0FC8);
+
+    assert!(!can_set_source_breakpoint(&plugin, &path, 106));
+    assert!(can_set_source_breakpoint(&plugin, &path, 110));
+
+    let press_f9 = |plugin: &mut super::DebugPluginState| {
+        let ctx = eframe::egui::Context::default();
+        let _ = ctx.run_ui(
+            eframe::egui::RawInput {
+                events: vec![eframe::egui::Event::Key {
+                    key: eframe::egui::Key::F9,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: eframe::egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                super::navigation::handle_debug_shortcuts(ui, plugin);
+            },
+        );
+    };
+
+    // F9 on non-executable line 106 must NOT enqueue SetBreakpoint.
+    press_f9(&mut plugin);
+    assert!(
+        plugin.pending.is_empty(),
+        "expected no breakpoint command on non-executable line, got {:?}",
+        plugin.pending
+    );
+
+    // F9 on executable line 110 DOES enqueue SetBreakpoint for line 110.
+    plugin.source_cursor = Some((path.clone(), 110));
+    press_f9(&mut plugin);
+    assert!(matches!(
+        plugin.pending.as_slice(),
+        [(
+            _,
+            DebugCommand::SetBreakpoint(crate::model::LogicalBreakpoint {
+                spec: BreakpointSpec::Source { line: 110, .. },
+                ..
+            })
+        )]
+    ));
+
+    // Existing breakpoint on a non-executable line can still be removed via F9.
+    plugin.pending.clear();
+    plugin.pending_request_id = None;
+    plugin.source_cursor = Some((path.clone(), 106));
+    plugin.snapshot.breakpoints.push(BreakpointView {
+        id: 99,
+        spec: BreakpointSpec::Source {
+            path: path.clone(),
+            line: 106,
+            column: None,
+        },
+        address: Some(0x0800_0FC8),
+        enabled: true,
+        verified: true,
+        status: BreakpointStatus::Installed,
+        relocation: None,
+        resolved_source: None,
+    });
+    press_f9(&mut plugin);
+    assert!(matches!(
+        plugin.pending.as_slice(),
+        [(_, DebugCommand::RemoveBreakpoint(99))]
+    ));
+}
+
+#[test]
+fn hovering_source_gutter_never_switches_to_text_or_hidden_cursor() {
+    let ctx = eframe::egui::Context::default();
+    let screen = eframe::egui::Rect::from_min_size(
+        eframe::egui::Pos2::ZERO,
+        eframe::egui::vec2(400.0, 200.0),
+    );
+    let path = "/virtual/gutter_cursor.c".to_owned();
+    let mut plugin = super::DebugPluginState {
+        selected_source_path: Some(path.clone()),
+        ..Default::default()
+    };
+    plugin.source_cache.insert(
+        path.clone(),
+        Ok(vec!["/* comment */".to_owned(), "int x = 1;".to_owned()].into()),
+    );
+    plugin
+        .executable_line_index
+        .entry(path)
+        .or_default()
+        .insert(2, 0x0800_0100);
+
+    // Frame 1: render to warm layout.
+    let _ = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            eframe::egui::CentralPanel::default().show_inside(ui, |ui| {
+                render_source_code(ui, &mut plugin);
+            });
+        },
+    );
+
+    // Frame 2: hover over non-executable line 1 gutter (header ~20px + panel margin ~8px => y ~38).
+    let non_exec_pos = eframe::egui::pos2(18.0, 38.0);
+    let out1 = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![eframe::egui::Event::PointerMoved(non_exec_pos)],
+            ..Default::default()
+        },
+        |ui| {
+            eframe::egui::CentralPanel::default().show_inside(ui, |ui| {
+                render_source_code(ui, &mut plugin);
+            });
+        },
+    );
+    assert_eq!(
+        out1.platform_output.cursor_icon,
+        eframe::egui::CursorIcon::Default
+    );
+
+    // Frame 3: hover over executable line 2 gutter (one row lower => y ~62).
+    let exec_pos = eframe::egui::pos2(18.0, 62.0);
+    let out2 = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![eframe::egui::Event::PointerMoved(exec_pos)],
+            ..Default::default()
+        },
+        |ui| {
+            eframe::egui::CentralPanel::default().show_inside(ui, |ui| {
+                render_source_code(ui, &mut plugin);
+            });
+        },
+    );
+    assert_eq!(
+        out2.platform_output.cursor_icon,
+        eframe::egui::CursorIcon::PointingHand
     );
 }

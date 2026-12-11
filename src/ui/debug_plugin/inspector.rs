@@ -2,24 +2,27 @@ use super::*;
 
 use super::navigator::render_call_stack;
 use super::toolbar::{compact_expander, stable_selectable_value};
+use crate::ui::theme;
 
 const MAX_LOCAL_VARIABLE_DEPTH: usize = 32;
 
 pub(super) fn render_inspector(ui: &mut Ui, state: &mut DebugPluginState) {
+    let tab_w = ((ui.available_width() - 4.0) * 0.5).max(64.0);
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         stable_selectable_value(
             ui,
             &mut state.inspector_tab,
             InspectorTab::CallStack,
             tr!("调用栈", "Call stack"),
-            88.0,
+            tab_w,
         );
         stable_selectable_value(
             ui,
             &mut state.inspector_tab,
             InspectorTab::StackMemory,
             tr!("栈内存", "Stack memory"),
-            104.0,
+            tab_w,
         );
     });
     ui.separator();
@@ -32,25 +35,43 @@ pub(super) fn render_inspector(ui: &mut Ui, state: &mut DebugPluginState) {
 pub(super) fn render_registers_panel(ui: &mut Ui, state: &DebugPluginState) {
     ui.horizontal(|ui| {
         ui.strong(tr!("寄存器", "Registers"));
-        ui.small(tr!(
-            "{} 个寄存器",
-            "{} registers",
-            state.snapshot.registers.len()
-        ));
+        ui.label(
+            RichText::new(tr!("{} 个", "{}", state.snapshot.registers.len()))
+                .size(11.0)
+                .color(theme::muted_text(ui)),
+        );
     });
     ui.separator();
     render_registers(ui, state);
 }
 
 pub(super) fn render_registers(ui: &mut Ui, state: &DebugPluginState) {
+    let avail = ui.available_size().max(egui::vec2(1.0, 1.0));
     egui::ScrollArea::vertical()
         .id_salt("debug_registers")
+        .auto_shrink([false, false])
+        .max_width(avail.x)
+        .max_height(avail.y)
         .show(ui, |ui| {
             let width = ui.available_width().max(1.0);
+            if state.snapshot.registers.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new(tr!(
+                            "目标暂停后显示 CPU 核心寄存器",
+                            "CPU registers appear once the target pauses."
+                        ))
+                        .size(11.5)
+                        .color(theme::muted_text(ui)),
+                    );
+                });
+                return;
+            }
             let name_width = (width * 0.34).clamp(72.0, 116.0).min(width);
             for (index, register) in state.snapshot.registers.iter().enumerate() {
                 let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(width, 21.0), egui::Sense::hover());
                 if index % 2 == 0 {
                     ui.painter()
                         .rect_filled(rect, 0.0, ui.visuals().faint_bg_color);
@@ -86,17 +107,29 @@ pub(super) fn render_registers(ui: &mut Ui, state: &DebugPluginState) {
 }
 
 pub(super) fn render_stack_memory(ui: &mut Ui, state: &DebugPluginState) {
+    let avail = ui.available_size().max(egui::vec2(1.0, 1.0));
     egui::ScrollArea::both()
         .id_salt("debug_stack_memory")
+        .auto_shrink([false, false])
+        .max_width(avail.x)
+        .max_height(avail.y)
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             for word in &state.snapshot.stack_memory {
                 ui.monospace(format!("0x{:08X}  0x{:08X}", word.address, word.value));
             }
             if state.snapshot.stack_memory.is_empty() {
-                ui.label(tr!(
-                    "目标暂停后显示 SP 附近的原始栈内存",
-                    "Raw stack memory around SP appears once the target pauses."
-                ));
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(
+                        RichText::new(tr!(
+                            "目标暂停后显示 SP 附近的原始栈内存",
+                            "Raw stack memory around SP appears once the target pauses."
+                        ))
+                        .size(11.5)
+                        .color(theme::muted_text(ui)),
+                    );
+                });
             }
         });
 }
@@ -104,20 +137,36 @@ pub(super) fn render_stack_memory(ui: &mut Ui, state: &DebugPluginState) {
 pub(super) fn render_locals(ui: &mut Ui, state: &mut DebugPluginState) {
     ui.horizontal(|ui| {
         ui.strong(tr!("局部变量", "Local variables"));
-        ui.small(tr!("栈帧 #{}", "frame #{}", state.snapshot.selected_frame));
+        ui.label(
+            RichText::new(tr!("栈帧 #{}", "frame #{}", state.snapshot.selected_frame))
+                .size(11.0)
+                .color(theme::muted_text(ui)),
+        );
     });
     ui.separator();
+    let avail = ui.available_size().max(egui::vec2(1.0, 1.0));
     egui::ScrollArea::both()
         .id_salt("debug_bottom_locals")
+        .auto_shrink([false, false])
+        .max_width(avail.x)
+        .max_height(avail.y)
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             let mut visited = HashSet::new();
             render_variable_children(ui, state, 0, 0, &mut visited);
             if state.snapshot.variables.is_empty() {
-                ui.label(tr!(
-                    "当前栈帧没有可用的局部变量",
-                    "No local variables available in the current stack frame."
-                ));
+                ui.vertical_centered(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new(tr!(
+                            "当前栈帧没有可用的局部变量",
+                            "No local variables available in the current stack frame."
+                        ))
+                        .size(11.5)
+                        .color(theme::muted_text(ui)),
+                    );
+                });
             }
         });
 }
@@ -173,7 +222,11 @@ pub(super) fn render_variable_children(
                     ui.allocate_space(egui::vec2(16.0, 16.0));
                 }
                 ui.monospace(&variable.name);
-                ui.label(RichText::new(&variable.type_name).color(ui.visuals().weak_text_color()));
+                ui.label(
+                    RichText::new(&variable.type_name)
+                        .size(11.5)
+                        .color(ui.visuals().weak_text_color()),
+                );
                 if variable.writable {
                     let edit = state
                         .variable_edits
@@ -184,7 +237,7 @@ pub(super) fn render_variable_children(
                                 .clone()
                                 .unwrap_or_else(|| editable_variable_value(&variable.value))
                         });
-                    let edit_width = (ui.available_width() - 38.0).max(1.0);
+                    let edit_width = (ui.available_width() - 42.0).clamp(92.0, 220.0);
                     let response = ui.add(
                         egui::TextEdit::singleline(edit)
                             .font(egui::TextStyle::Monospace)
@@ -195,7 +248,7 @@ pub(super) fn render_variable_children(
                     let submit = ui
                         .add_enabled(
                             !command_pending,
-                            egui::Button::new(tr!("写", "Write")).min_size(egui::vec2(28.0, 20.0)),
+                            egui::Button::new(tr!("写", "Write")).min_size(egui::vec2(30.0, 20.0)),
                         )
                         .on_hover_text(tr!(
                             "写入局部变量；也可按 Enter",
@@ -207,10 +260,7 @@ pub(super) fn render_variable_children(
                     }
                 } else {
                     let value = single_line_variable_value(&variable.value);
-                    ui.add_sized(
-                        [ui.available_width().max(1.0), 20.0],
-                        egui::Label::new(RichText::new(value).monospace()).truncate(),
-                    );
+                    ui.monospace(value);
                 }
             });
         });
