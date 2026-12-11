@@ -1,8 +1,7 @@
 use super::fft::{FftResult, FftWindowType};
 use super::legend::ChartLegend;
 use crate::dwarf::types::ExtendType;
-use crate::model::VariablePool;
-use crate::model::VariableReadClass;
+use crate::model::{BindingId, VariablePool, VariableReadClass};
 use crate::tr;
 use crate::ui::plugin::{
     MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, ToastLevel,
@@ -73,7 +72,7 @@ pub struct ChartPluginState {
     pub x_mode: XAxisMode,
     pub y_mode: YAxisMode,
     pub acq_hz: f64,
-    pub removed_var_ids: Vec<usize>,
+    pub removed_binding_ids: Vec<BindingId>,
     pub reset_timer: bool,
     pub edit_curve_name: String,
     pub edit_color: Color32,
@@ -110,7 +109,7 @@ impl Default for ChartPluginState {
             x_mode: XAxisMode::Auto,
             y_mode: YAxisMode::Auto,
             acq_hz: 0.0,
-            removed_var_ids: Vec::new(),
+            removed_binding_ids: Vec::new(),
             reset_timer: false,
             edit_curve_name: String::new(),
             edit_color: Color32::WHITE,
@@ -143,12 +142,18 @@ impl ChartPluginState {
     pub fn add_legend(
         &mut self,
         variable_id: usize,
+        binding_id: Option<BindingId>,
         pool: &VariablePool,
         curve_name: String,
         color: Color32,
     ) {
         if let Some(var) = pool.get(variable_id) {
-            let mut legend = ChartLegend::new(variable_id, var.name.clone());
+            let mut legend = match binding_id {
+                Some(binding_id) => {
+                    ChartLegend::with_binding(variable_id, binding_id, var.name.clone())
+                }
+                None => ChartLegend::new(variable_id, var.name.clone()),
+            };
             legend.curve_name = if curve_name.is_empty() {
                 var.name.clone()
             } else {
@@ -160,8 +165,9 @@ impl ChartPluginState {
     }
     pub fn remove_legend(&mut self, index: usize) {
         if index < self.legends.len() {
-            let var_id = self.legends[index].variable_id;
-            self.removed_var_ids.push(var_id);
+            if let Some(binding_id) = self.legends[index].binding_id {
+                self.removed_binding_ids.push(binding_id);
+            }
             self.legends.remove(index);
             if self.editing_legend == Some(index) {
                 self.editing_legend = None;
@@ -259,12 +265,8 @@ impl MemRWPlugin for ChartPluginState {
             });
         }
 
-        for var_id in self.removed_var_ids.drain(..) {
-            actions.push(PluginAction::RemoveVariable {
-                var_id,
-                was_enabled: true,
-                read_class: VariableReadClass::Stream,
-            });
+        for binding_id in self.removed_binding_ids.drain(..) {
+            actions.push(PluginAction::RemoveVariable { binding_id });
         }
         if self.reset_timer {
             self.reset_timer = false;
@@ -313,18 +315,9 @@ impl MemRWPlugin for ChartPluginState {
 
         if added {
             let candidate = candidate()?;
-            let variable_id = if let Some(variable) = pool.find_compatible(
-                &candidate.name,
-                candidate.address,
-                &candidate.ext_type,
-                candidate.size,
-            ) {
-                variable.id
-            } else {
-                pool.add(&candidate.to_config())
-            };
-            self.add_legend(variable_id, pool, curve_name, chart_color);
-            pool.bind(variable_id, true, VariableReadClass::Stream);
+            let (variable_id, binding_id) =
+                pool.intern_and_bind(&candidate.to_spec(), true, VariableReadClass::Stream);
+            self.add_legend(variable_id, Some(binding_id), pool, curve_name, chart_color);
         }
         Ok(added)
     }
@@ -410,7 +403,16 @@ impl MemRWPlugin for ChartPluginState {
                     )
                 })?;
 
-            let mut legend = ChartLegend::new(var_id, saved.curve_name);
+            let binding_id = pool
+                .bind(var_id, true, VariableReadClass::Stream)
+                .ok_or_else(|| {
+                    tr!(
+                        "图表变量 \"{}\" 匹配失败",
+                        "Chart variable \"{}\" could not be matched.",
+                        saved.variable_name
+                    )
+                })?;
+            let mut legend = ChartLegend::with_binding(var_id, binding_id, saved.curve_name);
             legend.color = Color32::from_rgba_premultiplied(
                 saved.color[0],
                 saved.color[1],
@@ -420,7 +422,6 @@ impl MemRWPlugin for ChartPluginState {
             legend.visible = saved.visible;
             legend.buffer_size = saved.buffer_size;
             self.legends.push(legend);
-            pool.bind(var_id, true, VariableReadClass::Stream);
         }
         Ok(())
     }

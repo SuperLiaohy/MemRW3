@@ -29,6 +29,21 @@ pub(super) fn flatten_variables(
                     "<当前值不可用>".to_owned()
                 };
             }
+            let writable = !has_children
+                && matches!(variable.memory_location, VariableLocation::Address(_))
+                && matches!(
+                    variable.type_name.inner(),
+                    VariableType::Base(_) | VariableType::Bitfield(_, _)
+                );
+            let editable_value = writable.then(|| {
+                let single = value.split_whitespace().collect::<Vec<_>>().join(" ");
+                single
+                    .split_once(" (")
+                    .map(|(plain, _)| plain)
+                    .unwrap_or(&single)
+                    .trim()
+                    .to_owned()
+            });
             out.push(VariableView {
                 reference,
                 parent_reference: display_parent,
@@ -39,13 +54,9 @@ pub(super) fn flatten_variables(
                     variable.type_name()
                 },
                 value,
+                editable_value,
                 has_children,
-                writable: !has_children
-                    && matches!(variable.memory_location, VariableLocation::Address(_))
-                    && matches!(
-                        variable.type_name.inner(),
-                        VariableType::Base(_) | VariableType::Bitfield(_, _)
-                    ),
+                writable,
             });
             visit(
                 cache,
@@ -82,13 +93,15 @@ pub(super) fn all_cached_variables(cache: &VariableCache) -> Vec<Variable> {
     variables
 }
 
-pub(super) fn is_cpp_language(language: gimli_debug::DwLang) -> bool {
+pub(super) fn is_cpp_language(language: gimli::DwLang) -> bool {
     matches!(
         language,
-        gimli_debug::DW_LANG_C_plus_plus
-            | gimli_debug::DW_LANG_C_plus_plus_03
-            | gimli_debug::DW_LANG_C_plus_plus_11
-            | gimli_debug::DW_LANG_C_plus_plus_14
+        gimli::DW_LANG_C_plus_plus
+            | gimli::DW_LANG_C_plus_plus_03
+            | gimli::DW_LANG_C_plus_plus_11
+            | gimli::DW_LANG_C_plus_plus_14
+            | gimli::DW_LANG_C_plus_plus_17
+            | gimli::DW_LANG_C_plus_plus_20
     )
 }
 
@@ -121,7 +134,7 @@ pub(super) fn cpp_type_name(variable_type: &VariableType) -> String {
 pub(super) fn read_cpp_variable_value(
     core: &mut probe_rs::Core<'_>,
     variable: &Variable,
-    endian: gimli_debug::RunTimeEndian,
+    endian: gimli::RunTimeEndian,
 ) -> Option<String> {
     let size = usize::try_from(variable.byte_size?).ok()?;
     if size == 0 || size > 16 {
@@ -145,7 +158,7 @@ pub(super) fn read_cpp_variable_value(
         }
         _ => return None,
     };
-    if !from_register && endian == gimli_debug::RunTimeEndian::Big {
+    if !from_register && endian == gimli::RunTimeEndian::Big {
         bytes.reverse();
     }
     let raw = bytes

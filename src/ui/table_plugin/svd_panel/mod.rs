@@ -177,7 +177,7 @@ impl SvdPanelState {
                     .last_request
                     .and_then(|last| interval.checked_sub(now.saturating_duration_since(last)));
                 if remaining.is_none() {
-                    let Ok(size_bytes) = register_size_bytes(register.size_bits) else {
+                    let Ok(width) = register_width(register.size_bits) else {
                         runtime.value = Some(Err(tr!(
                             "仅支持 1–64 bit 寄存器",
                             "Only 1–64 bit registers are supported."
@@ -188,7 +188,7 @@ impl SvdPanelState {
                     requests.push(RegisterReadRequest {
                         id: runtime.read_id,
                         address: register.address,
-                        size_bytes,
+                        width,
                     });
                     runtime.last_request = Some(now);
                     next_repaint = min_duration(next_repaint, interval);

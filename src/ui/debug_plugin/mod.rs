@@ -4,7 +4,7 @@ use eframe::egui::{self, RichText, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    BreakpointSpec, DebugCommand, DebugSnapshot, DebugStartMode, LogicalBreakpoint,
+    BreakpointSpec, CodeLocation, DebugCommand, DebugSnapshot, DebugStartMode, LogicalBreakpoint,
     SourceLocationView, StepExecutionMethod, StepKind, TargetState, VariablePool, VariableView,
 };
 use crate::tr;

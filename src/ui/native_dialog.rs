@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::marker::PhantomData;
 
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
@@ -13,16 +14,18 @@ struct DialogParent {
 
 impl HasWindowHandle for DialogParent {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        // SAFETY: The raw handle comes from the live eframe main window and this
-        // private wrapper is used only while processing that window's UI frame.
+        // SAFETY: `DialogParent` is installed only by `bind_native_dialog_parent`,
+        // which ties `DialogParentGuard<'a>` to the borrowed `&'a eframe::Frame`
+        // and restores the previous thread-local value on `Drop`. Because
+        // `DIALOG_PARENT` is thread-local and `DialogParentGuard` is `!Send`,
+        // the raw handle can only be borrowed while that frame is live on this thread.
         Ok(unsafe { WindowHandle::borrow_raw(self.window) })
     }
 }
 
 impl HasDisplayHandle for DialogParent {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        // SAFETY: The display handle has the same lifetime and usage boundary as
-        // the associated live eframe main window handle above.
+        // SAFETY: Same scoped lifetime invariant as `window_handle()` above.
         Ok(unsafe { DisplayHandle::borrow_raw(self.display) })
     }
 }
@@ -31,8 +34,23 @@ thread_local! {
     static DIALOG_PARENT: Cell<Option<DialogParent>> = const { Cell::new(None) };
 }
 
-/// Register the main application window as the modal parent for native dialogs.
-pub fn set_native_dialog_parent(frame: &eframe::Frame) {
+/// RAII scope guard that keeps the thread-local native dialog parent bound
+/// strictly for the lifetime of a borrowed `eframe::Frame`.
+pub struct DialogParentGuard<'a> {
+    previous: Option<DialogParent>,
+    /// Prevent sending across threads and tie the guard to `&'a eframe::Frame`.
+    _marker: PhantomData<(&'a eframe::Frame, *mut ())>,
+}
+
+impl Drop for DialogParentGuard<'_> {
+    fn drop(&mut self) {
+        DIALOG_PARENT.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// Bind the live application window as the modal parent for native dialogs
+/// during the returned guard's lifetime.
+pub fn bind_native_dialog_parent(frame: &eframe::Frame) -> DialogParentGuard<'_> {
     let parent = frame
         .window_handle()
         .ok()
@@ -41,7 +59,11 @@ pub fn set_native_dialog_parent(frame: &eframe::Frame) {
             window: window.as_raw(),
             display: display.as_raw(),
         });
-    DIALOG_PARENT.set(parent);
+    let previous = DIALOG_PARENT.with(|cell| cell.replace(parent));
+    DialogParentGuard {
+        previous,
+        _marker: PhantomData,
+    }
 }
 
 pub fn file_dialog() -> rfd::FileDialog {
@@ -62,4 +84,16 @@ pub fn message_dialog() -> rfd::MessageDialog {
             None => dialog,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DIALOG_PARENT;
+
+    #[test]
+    fn dialog_parent_starts_cleared_outside_ui_frame() {
+        DIALOG_PARENT.with(|cell| {
+            assert!(cell.get().is_none());
+        });
+    }
 }

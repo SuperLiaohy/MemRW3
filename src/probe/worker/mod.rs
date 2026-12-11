@@ -32,9 +32,11 @@ use probe_rs_debug::{
 
 use crate::dwarf::extract::SourceLineRecord;
 use crate::model::{
-    BreakpointSpec, BreakpointView, DebugCommand, DebugSnapshot, DebugStartMode, InstructionView,
-    RegisterReadRequest, RegisterView, RingBuffer, SourceLocationView, StackFrameView,
-    StackMemoryWord, StepExecutionMethod, StepKind, TargetState, VariableView,
+    BreakpointRelocation, BreakpointSpec, BreakpointStatus, BreakpointView, CodeLocation,
+    DebugCommand, DebugSettings, DebugSnapshot, DebugStartMode, HaltReason as ModelHaltReason,
+    InstructionView, ProbeSelector, RegisterReadRequest, RegisterView, RingBuffer,
+    SourceLocationView, StackFrameView, StackMemoryWord, StepExecutionMethod, StepKind, TargetIsa,
+    TargetState, VariableView, WireProtocol,
 };
 
 use super::{AcqSlot, ProbeSession, VarSlotMapping};
@@ -51,9 +53,9 @@ const SOURCE_STEP_TIME_LIMIT: Duration = Duration::from_secs(10);
 pub enum ProbeCommand {
     Connect {
         chip_name: String,
-        protocol: String,
+        protocol: WireProtocol,
         speed_khz: u32,
-        selected_probe_id: Option<String>,
+        selected_probe: Option<ProbeSelector>,
     },
     Disconnect,
     Reset,
@@ -98,8 +100,8 @@ pub enum ProbeEvent {
         connected: bool,
         chip_name: String,
         speed_khz: u32,
-        protocol: String,
-        selected_probe_id: Option<String>,
+        protocol: WireProtocol,
+        selected_probe: Option<ProbeSelector>,
         error: Option<String>,
     },
     Disconnected,
@@ -236,7 +238,10 @@ struct ProbeWorker {
     source_lines: Arc<[SourceLineRecord]>,
     target_state: TargetState,
     debug_active: bool,
+    debug_settings: DebugSettings,
+    instruction_set: Option<TargetIsa>,
     debug_revision: u64,
+    last_handled_request_id: Option<u64>,
     stop_id: u64,
     last_status_poll: Instant,
     breakpoints: BTreeMap<u64, BreakpointView>,
@@ -292,7 +297,10 @@ impl ProbeWorker {
             source_lines: Arc::from([]),
             target_state: TargetState::Disconnected,
             debug_active: false,
+            debug_settings: DebugSettings::default(),
+            instruction_set: None,
             debug_revision: 0,
+            last_handled_request_id: None,
             stop_id: 0,
             last_status_poll: Instant::now(),
             breakpoints: BTreeMap::new(),
@@ -420,18 +428,19 @@ impl ProbeWorker {
                 chip_name,
                 protocol,
                 speed_khz,
-                selected_probe_id,
+                selected_probe,
             } => {
                 self.step_interrupt
                     .store(STEP_INTERRUPT_NONE, Ordering::Release);
                 self.last_step_method = None;
                 self.debug_active = false;
+                self.instruction_set = None;
                 self.breakpoint_capacity = None;
                 self.invalidate_halted_data();
                 self.probe.chip_name = chip_name;
                 self.probe.protocol = protocol;
                 self.probe.speed_khz = speed_khz;
-                self.probe.selected_probe_id = selected_probe_id;
+                self.probe.selected_probe = selected_probe;
                 let connected = self.probe.connect();
                 self.link_failures = 0;
                 self.last_link_check = Instant::now();
@@ -441,6 +450,12 @@ impl ProbeWorker {
                     TargetState::Disconnected
                 };
                 if connected {
+                    self.instruction_set = self
+                        .probe
+                        .core_mut()
+                        .ok()
+                        .and_then(|core| core.instruction_set().ok())
+                        .map(TargetIsa::from_probe_rs);
                     self.reconcile_breakpoints();
                 }
                 self.publish_debug(None);
@@ -448,8 +463,8 @@ impl ProbeWorker {
                     connected,
                     chip_name: self.probe.chip_name.clone(),
                     speed_khz: self.probe.speed_khz,
-                    protocol: self.probe.protocol.clone(),
-                    selected_probe_id: self.probe.selected_probe_id.clone(),
+                    protocol: self.probe.protocol,
+                    selected_probe: self.probe.selected_probe.clone(),
                     error: self.probe.last_error.clone(),
                 });
             }

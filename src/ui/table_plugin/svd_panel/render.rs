@@ -249,8 +249,8 @@ fn render_register_write(
         if !submit {
             return;
         }
-        let size_bytes = match register_size_bytes(register.size_bits) {
-            Ok(size) => size,
+        let width = match register_width(register.size_bits) {
+            Ok(width) => width,
             Err(error) => {
                 actions.push(PluginAction::Toast {
                     level: ToastLevel::Error,
@@ -259,11 +259,11 @@ fn render_register_write(
                 return;
             }
         };
-        match parse_register_value(&runtime.write_text, size_bytes) {
+        match parse_register_value(&runtime.write_text, width) {
             Ok(value) => actions.push(PluginAction::WriteRegister {
                 request: RegisterWriteRequest {
                     address: register.address,
-                    size_bytes,
+                    width,
                     value,
                 },
             }),

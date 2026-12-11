@@ -97,7 +97,7 @@ pub(super) fn render_breakpoints(ui: &mut Ui, state: &mut DebugPluginState) {
                 if navigate {
                     state.focus_breakpoint(&breakpoint);
                 }
-                if let Some(message) = breakpoint.message {
+                if let Some(message) = breakpoint.display_message() {
                     let color = if breakpoint.verified {
                         ui.visuals().weak_text_color()
                     } else {
@@ -151,7 +151,10 @@ pub(super) fn render_call_stack(ui: &mut Ui, state: &mut DebugPluginState) {
                 )
                 .clicked()
                 {
-                    state.pending.push(DebugCommand::SelectFrame(frame.index));
+                    state.pending.push(DebugCommand::SelectFrame {
+                        stop_id: state.snapshot.stop_id,
+                        frame_index: frame.index,
+                    });
                 }
             }
         });

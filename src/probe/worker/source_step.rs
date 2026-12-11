@@ -90,7 +90,7 @@ pub(super) fn target_state(status: CoreStatus) -> TargetState {
         CoreStatus::Running => TargetState::Running,
         CoreStatus::Sleeping => TargetState::Sleeping,
         CoreStatus::Halted(reason) => TargetState::Halted {
-            reason: format!("{reason:?}"),
+            reason: ModelHaltReason::from_probe_rs(reason),
         },
         CoreStatus::LockedUp => TargetState::LockedUp,
         CoreStatus::Unknown => TargetState::Unknown,

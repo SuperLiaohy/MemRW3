@@ -18,7 +18,10 @@ use super::{
     STEP_INTERRUPT_NONE, STEP_INTERRUPT_RESET, STEP_INTERRUPT_SHUTDOWN, STEP_INTERRUPT_STOP,
 };
 use crate::dwarf::extract::SourceLineRecord;
-use crate::model::{LogicalBreakpoint, SourceLocationView, TargetState};
+use crate::model::{
+    BreakpointStatus, HaltReason as ModelHaltReason, LogicalBreakpoint, SourceLocationView,
+    TargetState, WireProtocol,
+};
 
 #[test]
 fn maps_probe_status_without_conflating_running_and_halted() {
@@ -29,7 +32,7 @@ fn maps_probe_status_without_conflating_running_and_halted() {
             probe_rs::BreakpointCause::Hardware,
         ))),
         TargetState::Halted {
-            reason: "Breakpoint(Hardware)".to_owned(),
+            reason: ModelHaltReason::HardwareBreakpoint,
         }
     );
 }
@@ -181,9 +184,11 @@ fn disassembles_thumb_code_without_a_live_target() {
 
 #[test]
 fn recognizes_cpp_languages_and_sign_extends_values() {
-    assert!(is_cpp_language(gimli_debug::DW_LANG_C_plus_plus));
-    assert!(is_cpp_language(gimli_debug::DW_LANG_C_plus_plus_14));
-    assert!(!is_cpp_language(gimli_debug::DW_LANG_C11));
+    assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus));
+    assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus_14));
+    assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus_17));
+    assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus_20));
+    assert!(!is_cpp_language(gimli::DW_LANG_C11));
     assert_eq!(sign_extend_bits(0xFF, 8), -1);
     assert_eq!(sign_extend_bits(0x7F, 8), 127);
     assert_eq!(
@@ -307,11 +312,15 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
             step_interrupt: Arc::new(AtomicU8::new(STEP_INTERRUPT_NONE)),
         },
     );
+    let protocol = match string("probe_protocol").to_ascii_uppercase().as_str() {
+        "JTAG" => WireProtocol::Jtag,
+        _ => WireProtocol::Swd,
+    };
     worker.handle_command(ProbeCommand::Connect {
         chip_name: string("probe_chip"),
-        protocol: string("probe_protocol"),
+        protocol,
         speed_khz,
-        selected_probe_id: config["selected_probe_id"].as_str().map(str::to_owned),
+        selected_probe: None,
     });
     assert!(
         worker.probe.connected,
@@ -351,7 +360,8 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
                 address: None,
                 enabled: true,
                 verified: false,
-                message: None,
+                status: BreakpointStatus::Pending,
+                relocation: None,
                 resolved_source: None,
             },
         );

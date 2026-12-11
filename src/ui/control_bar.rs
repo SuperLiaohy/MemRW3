@@ -1,11 +1,41 @@
 use crate::app::MemRW3App;
 use crate::i18n::{self, Lang};
+use crate::model::{ProbeDescriptor, ProbeSelector, WireProtocol};
 use crate::tr;
 use crate::ui::theme;
 use eframe::egui::{self, RichText, Ui};
 use std::sync::atomic::Ordering;
 
 const CONTROL_BAR_STROKE_WIDTH: f32 = 1.0;
+
+#[derive(Default)]
+pub struct ProbeSettingsModal {
+    pub open: bool,
+    edit_chip: String,
+    edit_protocol: WireProtocol,
+    edit_speed: u32,
+    edit_selector: Option<ProbeSelector>,
+    cached_probes: Option<Vec<ProbeDescriptor>>,
+    mcu_search: String,
+}
+
+impl ProbeSettingsModal {
+    pub fn open_from(&mut self, session: &crate::model::AppSession) {
+        self.open = true;
+        self.edit_chip = session.config.probe_chip.clone();
+        self.edit_protocol = session.config.probe_protocol;
+        self.edit_speed = session.config.probe_speed_khz;
+        self.edit_selector = session.probe_selector.clone();
+        self.cached_probes = None;
+        self.mcu_search.clear();
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.cached_probes = None;
+        self.mcu_search.clear();
+    }
+}
 
 pub fn control_bar(ui: &mut Ui, app: &mut MemRW3App) {
     let colors = theme::palette(ui);
@@ -59,7 +89,7 @@ pub fn control_bar(ui: &mut Ui, app: &mut MemRW3App) {
             });
         });
 
-    if app.session.show_probe_settings {
+    if app.probe_settings.open {
         settings_dialog(ui.ctx(), app);
     }
 }
@@ -107,56 +137,25 @@ fn language_button(ui: &mut Ui) {
 }
 
 fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
-    if !app.session.show_probe_settings {
+    if !app.probe_settings.open {
         return;
     }
     let mut confirm = false;
+    let mut close = false;
 
-    if app.session.edit_chip.is_empty() {
-        app.session.edit_chip = app.session.config.probe_chip.clone();
-        app.session.edit_protocol = app.session.config.probe_protocol.clone();
-        app.session.edit_speed = app.session.config.probe_speed_khz;
-    }
-    if app.session.cached_probe_list.is_none() {
-        app.session.cached_probe_list = Some(
+    if app.probe_settings.cached_probes.is_none() {
+        app.probe_settings.cached_probes = Some(
             probe_rs::probe::list::Lister::new()
                 .list_all()
                 .iter()
-                .map(|p| {
-                    format!(
-                        "{},SN:{}",
-                        p.identifier,
-                        p.serial_number.as_deref().unwrap_or("N/A")
-                    )
-                })
+                .map(ProbeDescriptor::from_probe_info)
                 .collect(),
         );
     }
-    if app.session.edit_id.is_none() {
-        app.session.edit_id = app.session.probe_id.clone();
-    }
-    let probe_text = match &app.session.edit_id {
-        Some(id) => id.clone(),
-        None => {
-            if app
-                .session
-                .cached_probe_list
-                .as_ref()
-                .unwrap_or(&Vec::new())
-                .is_empty()
-            {
-                tr!("未检测到 Probe", "No probe detected").to_string()
-            } else {
-                app.session
-                    .cached_probe_list
-                    .as_ref()
-                    .and_then(|list| list.first().cloned())
-                    .unwrap_or_default()
-            }
-        }
+    let probe_text = match &app.probe_settings.edit_selector {
+        Some(selector) => selector.display_label(),
+        None => tr!("自动 (Auto)", "Auto").to_owned(),
     };
-    let search_id = egui::Id::new("mcu_search");
-    let mut search = ctx.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
 
     egui::Modal::new(egui::Id::new("probe_settings_modal")).show(ctx, |ui| {
         ui.set_width(450.0);
@@ -178,23 +177,21 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                 // --- 芯片搜索与列表部分 ---
                 ui.horizontal(|ui| {
                     ui.label(tr!("MCU 型号:", "MCU:"));
-                    ui.label(egui::RichText::new(&app.session.edit_chip).strong());
+                    ui.label(egui::RichText::new(&app.probe_settings.edit_chip).strong());
                 });
                 ui.add_space(4.0);
 
                 // 搜索框填满可用宽度
                 ui.add_sized(
                     [ui.available_width(), 20.0],
-                    egui::TextEdit::singleline(&mut search)
-                        .hint_text(tr!("搜索过滤...", "Filter..."))
-                        .id(search_id),
+                    egui::TextEdit::singleline(&mut app.probe_settings.mcu_search)
+                        .hint_text(tr!("搜索过滤...", "Filter...")),
                 );
-                ctx.data_mut(|d| d.insert_temp(search_id, search.clone()));
 
-                let filtered: Vec<&String> = if search.is_empty() {
+                let filtered: Vec<&String> = if app.probe_settings.mcu_search.is_empty() {
                     app.session.all_chips.iter().collect()
                 } else {
-                    let s = search.to_lowercase();
+                    let s = app.probe_settings.mcu_search.to_lowercase();
                     app.session
                         .all_chips
                         .iter()
@@ -204,7 +201,6 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
 
                 ui.add_space(4.0);
 
-                // 2. 简化 ScrollArea 布局，不需要手动 allocate rect
                 egui::Frame::NONE
                     .fill(theme::palette(ui).field_bg)
                     .stroke(theme::panel_stroke(ui))
@@ -213,18 +209,18 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .max_height(200.0)
-                            .auto_shrink([false, false]) // 固定高度，不随内容减少而塌陷
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width()); // 让可选项填满整行
+                                ui.set_min_width(ui.available_width());
                                 for name in filtered {
                                     if ui
                                         .selectable_label(
-                                            app.session.edit_chip == *name,
+                                            app.probe_settings.edit_chip == *name,
                                             name.as_str(),
                                         )
                                         .clicked()
                                     {
-                                        app.session.edit_chip = name.clone();
+                                        app.probe_settings.edit_chip = name.clone();
                                     }
                                 }
                             });
@@ -235,22 +231,21 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                 ui.add_space(8.0);
 
                 // --- 硬件设置部分 ---
-                // 3. 优化 Grid 的列宽和间距
                 egui::Grid::new("probe_settings_grid")
                     .num_columns(2)
-                    .spacing([16.0, 10.0]) // 增加一点行列间距
-                    .min_col_width(70.0) // 保证左侧 Label 宽度一致
+                    .spacing([16.0, 10.0])
+                    .min_col_width(70.0)
                     .show(ui, |ui| {
                         ui.label(tr!("协议:", "Protocol:"));
                         egui::ComboBox::from_id_salt("protocol_combo")
-                            .selected_text(&app.session.edit_protocol)
-                            .width(ui.available_width()) // 下拉框占满右侧剩余宽度
+                            .selected_text(app.probe_settings.edit_protocol.label())
+                            .width(ui.available_width())
                             .show_ui(ui, |ui| {
-                                for p in &["SWD".to_string(), "JTAG".to_string()] {
+                                for protocol in WireProtocol::ALL {
                                     ui.selectable_value(
-                                        &mut app.session.edit_protocol,
-                                        p.clone(),
-                                        p.as_str(),
+                                        &mut app.probe_settings.edit_protocol,
+                                        protocol,
+                                        protocol.label(),
                                     );
                                 }
                             });
@@ -258,55 +253,49 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
 
                         ui.label(tr!("速度 (kHz):", "Speed (kHz):"));
                         ui.add(
-                            egui::Slider::new(&mut app.session.edit_speed, 100..=20000)
+                            egui::Slider::new(&mut app.probe_settings.edit_speed, 100..=20000)
                                 .text("kHz")
-                                .trailing_fill(true), // 进度条填充效果
+                                .trailing_fill(true),
                         );
                         ui.end_row();
 
                         ui.label(tr!("Probe 设备:", "Probe:"));
                         egui::Frame::NONE.inner_margin(2.0).show(ui, |ui| {
                             if ui.button(tr!("🔄 刷新", "🔄 Refresh")).clicked() {
-                                app.session.cached_probe_list = Some(
+                                let probes: Vec<ProbeDescriptor> =
                                     probe_rs::probe::list::Lister::new()
                                         .list_all()
-                                        .into_iter()
-                                        .map(|p| {
-                                            format!(
-                                                "{},SN:{}",
-                                                p.identifier,
-                                                p.serial_number.as_deref().unwrap_or("N/A")
-                                            )
-                                        })
-                                        .collect(),
-                                );
+                                        .iter()
+                                        .map(ProbeDescriptor::from_probe_info)
+                                        .collect();
+                                if let Some(selected) = &app.probe_settings.edit_selector
+                                    && !probes.iter().any(|probe| &probe.selector == selected)
+                                {
+                                    app.probe_settings.edit_selector = None;
+                                }
+                                app.probe_settings.cached_probes = Some(probes);
                             }
                             egui::ComboBox::from_id_salt("probe_combo")
                                 .selected_text(&probe_text)
-                                // .width(ui.available_width())
                                 .show_ui(ui, |ui| {
-                                    if app
-                                        .session
-                                        .cached_probe_list
-                                        .as_ref()
-                                        .unwrap_or(&Vec::new())
-                                        .is_empty()
-                                    {
+                                    ui.selectable_value(
+                                        &mut app.probe_settings.edit_selector,
+                                        None,
+                                        tr!("自动 (Auto)", "Auto"),
+                                    );
+                                    let probes =
+                                        app.probe_settings.cached_probes.as_deref().unwrap_or(&[]);
+                                    if probes.is_empty() {
                                         ui.label(tr!(
                                             "(无可用设备, 请插入调试器)",
                                             "(No device available, plug in a probe)"
                                         ));
                                     } else {
-                                        for name in app
-                                            .session
-                                            .cached_probe_list
-                                            .as_ref()
-                                            .unwrap_or(&Vec::new())
-                                        {
+                                        for probe in probes {
                                             ui.selectable_value(
-                                                &mut app.session.edit_id,
-                                                Some(name.clone()),
-                                                name.as_str(),
+                                                &mut app.probe_settings.edit_selector,
+                                                Some(probe.selector.clone()),
+                                                probe.display_label(),
                                             );
                                         }
                                     }
@@ -319,33 +308,27 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                 ui.separator();
                 ui.add_space(8.0);
 
-                // --- 底部按钮部分 ---
-                // 4. 使用从右向左的布局，让“确定/取消”按钮靠右对齐
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(tr!("确定", "OK")).clicked() {
                         confirm = true;
-                        app.session.show_probe_settings = false;
+                        close = true;
                     }
-                    ui.add_space(8.0); // 两个按钮之间的间距
+                    ui.add_space(8.0);
                     if ui.button(tr!("取消", "Cancel")).clicked() {
-                        app.session.show_probe_settings = false;
+                        close = true;
                     }
                 });
             });
     });
 
     if confirm {
-        app.session.config.probe_chip = std::mem::take(&mut app.session.edit_chip);
-        app.session.config.probe_protocol = std::mem::take(&mut app.session.edit_protocol);
-        app.session.config.probe_speed_khz = app.session.edit_speed;
-        app.session.probe_id = app.session.edit_id.clone();
-        app.session.cached_probe_list = None;
+        app.session.config.probe_chip = app.probe_settings.edit_chip.clone();
+        app.session.config.probe_protocol = app.probe_settings.edit_protocol;
+        app.session.config.probe_speed_khz = app.probe_settings.edit_speed;
+        app.session.probe_selector = app.probe_settings.edit_selector.clone();
     }
-    if !app.session.show_probe_settings {
-        app.session.edit_chip.clear();
-        app.session.edit_protocol.clear();
-        app.session.edit_id = None;
-        app.session.cached_probe_list = None;
+    if close {
+        app.probe_settings.close();
     }
 }
 
@@ -367,16 +350,19 @@ fn connect_button(ui: &mut Ui, app: &mut MemRW3App) {
 }
 
 fn settings_button(ui: &mut Ui, app: &mut MemRW3App) {
-    ui.add_enabled_ui(!app.session.connected, |ui| {
-        if ui
-            .add(egui::Button::new(
-                RichText::new(tr!("⚙ 设置", "⚙ Settings")).size(13.0),
-            ))
-            .clicked()
-        {
-            app.session.show_probe_settings = true;
-        }
-    });
+    ui.add_enabled_ui(
+        !app.session.connected && !app.is_connection_pending() && !app.is_flashing(),
+        |ui| {
+            if ui
+                .add(egui::Button::new(
+                    RichText::new(tr!("⚙ 设置", "⚙ Settings")).size(13.0),
+                ))
+                .clicked()
+            {
+                app.probe_settings.open_from(&app.session);
+            }
+        },
+    );
 }
 
 fn run_control(ui: &mut Ui, app: &mut MemRW3App) {

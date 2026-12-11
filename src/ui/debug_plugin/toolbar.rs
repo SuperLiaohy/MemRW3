@@ -41,7 +41,7 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
             TargetState::Halted { reason } => (
                 tr!("已暂停", "Paused"),
                 ui.visuals().warn_fg_color,
-                Some(reason),
+                Some(reason.label()),
             ),
             TargetState::LockedUp => ("Locked up", ui.visuals().error_fg_color, None),
         }
@@ -220,7 +220,9 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
             .clicked()
                 && let Some(cursor) = cursor
             {
-                state.pending.push(DebugCommand::RunTo(cursor));
+                state
+                    .pending
+                    .push(DebugCommand::RunTo(CodeLocation::from(cursor)));
             }
             ui.separator();
             let top_frame_selected = state.snapshot.selected_frame == 0;

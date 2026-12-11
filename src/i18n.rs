@@ -16,14 +16,15 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// 界面语言。
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lang {
     /// 简体中文。
     #[default]
-    Zh,
+    Zh = 0,
     /// English.
-    En,
+    En = 1,
 }
 
 impl Lang {
@@ -50,15 +51,34 @@ static CURRENT_LANG: AtomicU8 = AtomicU8::new(Lang::Zh as u8);
 
 /// 当前界面语言。
 pub fn lang() -> Lang {
-    match CURRENT_LANG.load(Ordering::Relaxed) {
-        1 => Lang::En,
+    match CURRENT_LANG.load(Ordering::Acquire) {
+        value if value == Lang::En as u8 => Lang::En,
         _ => Lang::Zh,
     }
 }
 
 /// 设置当前界面语言。调用方负责随后触发一次重绘。
 pub fn set_lang(lang: Lang) {
-    CURRENT_LANG.store(lang as u8, Ordering::Relaxed);
+    CURRENT_LANG.store(lang as u8, Ordering::Release);
+}
+
+#[cfg(test)]
+pub fn with_lang<R>(lang: Lang, f: impl FnOnce() -> R) -> R {
+    use std::sync::{Mutex, OnceLock};
+
+    static TEST_LANG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = TEST_LANG_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous = self::lang();
+    set_lang(lang);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    set_lang(previous);
+    match result {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// 编译期检查静态文案里是否残留 `{`。
@@ -132,5 +152,17 @@ mod tests {
         assert!(has_brace("value: {}"));
         let label: &'static str = crate::tr!("采集", "Acquire",);
         assert!(matches!(label, "采集" | "Acquire"));
+    }
+
+    #[test]
+    fn with_lang_isolates_and_restores_global_language() {
+        super::with_lang(Lang::En, || {
+            assert_eq!(super::lang(), Lang::En);
+            assert_eq!(crate::tr!("采集", "Acquire"), "Acquire");
+        });
+        super::with_lang(Lang::Zh, || {
+            assert_eq!(super::lang(), Lang::Zh);
+            assert_eq!(crate::tr!("采集", "Acquire"), "采集");
+        });
     }
 }

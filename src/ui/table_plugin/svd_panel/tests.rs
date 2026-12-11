@@ -1,12 +1,12 @@
 use eframe::egui;
 
-use crate::model::RegisterData;
+use crate::model::{RegisterData, RegisterWidth};
 use crate::ui::plugin::PluginAction;
 use crate::ui::table_plugin::svd::{SvdPeripheral, SvdRegister, SvdTree};
 
 use super::{
     SvdPanelState, parse_register_value, peripheral_matches, register_is_readable,
-    register_is_writable, register_runtimes, register_size_bytes,
+    register_is_writable, register_runtimes, register_width,
 };
 
 fn register(name: &str, address: u64, access: Option<&str>) -> SvdRegister {
@@ -65,16 +65,16 @@ fn register_access_controls_read_and_write_capabilities() {
 
 #[test]
 fn register_sizes_and_write_values_are_range_checked() {
-    assert_eq!(register_size_bytes(Some(1)), Ok(1));
-    assert_eq!(register_size_bytes(Some(16)), Ok(2));
-    assert_eq!(register_size_bytes(Some(24)), Ok(4));
-    assert_eq!(register_size_bytes(Some(64)), Ok(8));
-    assert!(register_size_bytes(Some(65)).is_err());
+    assert_eq!(register_width(Some(1)), Ok(RegisterWidth::B1));
+    assert_eq!(register_width(Some(16)), Ok(RegisterWidth::B2));
+    assert_eq!(register_width(Some(24)), Ok(RegisterWidth::B4));
+    assert_eq!(register_width(Some(64)), Ok(RegisterWidth::B8));
+    assert!(register_width(Some(65)).is_err());
 
-    assert_eq!(parse_register_value("0xFE", 1), Ok(0xFE));
-    assert_eq!(parse_register_value("254", 1), Ok(254));
-    assert!(parse_register_value("0x100", 1).is_err());
-    assert!(parse_register_value("not-a-value", 4).is_err());
+    assert_eq!(parse_register_value("0xFE", RegisterWidth::B1), Ok(0xFE));
+    assert_eq!(parse_register_value("254", RegisterWidth::B1), Ok(254));
+    assert!(parse_register_value("0x100", RegisterWidth::B1).is_err());
+    assert!(parse_register_value("not-a-value", RegisterWidth::B4).is_err());
 }
 
 #[test]

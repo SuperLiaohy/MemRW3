@@ -279,77 +279,7 @@ pub(super) fn nearest_mag(points: &[egui_plot::PlotPoint], target: f64) -> f64 {
 }
 
 pub(super) fn decode_value_f64(data: &[u8], ext_type: &crate::dwarf::types::ExtendType) -> f64 {
-    use crate::dwarf::types::ExtendType::*;
-    if data.is_empty() {
-        return 0.0;
-    }
-    match ext_type {
-        U8 => *data.first().unwrap_or(&0) as f64,
-        I8 => *data.first().unwrap_or(&0) as i8 as f64,
-        U16 => {
-            if data.len() >= 2 {
-                u16::from_le_bytes([data[0], data[1]]) as f64
-            } else {
-                0.0
-            }
-        }
-        I16 => {
-            if data.len() >= 2 {
-                i16::from_le_bytes([data[0], data[1]]) as f64
-            } else {
-                0.0
-            }
-        }
-        U32 => {
-            if data.len() >= 4 {
-                u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as f64
-            } else {
-                0.0
-            }
-        }
-        I32 => {
-            if data.len() >= 4 {
-                i32::from_le_bytes([data[0], data[1], data[2], data[3]]) as f64
-            } else {
-                0.0
-            }
-        }
-        U64 => {
-            if data.len() >= 8 {
-                u64::from_le_bytes([
-                    data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-                ]) as f64
-            } else {
-                0.0
-            }
-        }
-        I64 => {
-            if data.len() >= 8 {
-                i64::from_le_bytes([
-                    data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-                ]) as f64
-            } else {
-                0.0
-            }
-        }
-        Float => {
-            if data.len() >= 4 {
-                f32::from_le_bytes([data[0], data[1], data[2], data[3]]) as f64
-            } else {
-                0.0
-            }
-        }
-        Double => {
-            if data.len() >= 8 {
-                f64::from_le_bytes([
-                    data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-                ])
-            } else {
-                0.0
-            }
-        }
-        Other => 0.0,
-    }
+    ext_type.decode_le_f64(data)
 }
 
 pub(super) fn find_point_at(

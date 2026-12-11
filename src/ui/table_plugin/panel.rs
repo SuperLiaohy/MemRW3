@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use eframe::egui::{self, RichText, Ui};
@@ -7,8 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::svd_panel::{SavedSvdRegister, SvdPanelState, render_svd_panel};
 use super::tree::{CheckState, SavedTableLeaf, SavedTableNode, TableNode};
 use crate::dwarf::types::ExtendType;
-use crate::model::VariablePool;
-use crate::model::VariableReadClass;
+use crate::model::{BindingId, VariablePool};
 use crate::tr;
 use crate::ui::plugin::{
     MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, ToastLevel,
@@ -21,8 +19,8 @@ const REFRESH_COL_WIDTH: f32 = 92.0;
 pub struct TablePluginState {
     roots: Vec<TableNode>,
     next_node_id: u64,
-    pending_removals: Vec<(usize, bool)>,
-    pending_enabled: Vec<(usize, bool)>,
+    pending_removals: Vec<BindingId>,
+    pending_enabled: Vec<(BindingId, bool)>,
     pending_writes: Vec<(usize, u64)>,
     pending_svd_actions: Vec<PluginAction>,
     errors: Vec<String>,
@@ -115,21 +113,16 @@ impl MemRWPlugin for TablePluginState {
                 viewport_id: ctx.viewport_id,
             });
         }
-        actions.extend(self.pending_enabled.drain(..).map(|(var_id, enabled)| {
+        actions.extend(self.pending_enabled.drain(..).map(|(binding_id, enabled)| {
             PluginAction::SetVariableEnabled {
-                var_id,
+                binding_id,
                 enabled,
-                read_class: VariableReadClass::Latest,
             }
         }));
         actions.extend(
             self.pending_removals
                 .drain(..)
-                .map(|(var_id, was_enabled)| PluginAction::RemoveVariable {
-                    var_id,
-                    was_enabled,
-                    read_class: VariableReadClass::Latest,
-                }),
+                .map(|binding_id| PluginAction::RemoveVariable { binding_id }),
         );
         actions.extend(
             self.pending_writes
@@ -349,7 +342,7 @@ fn render_node(
     depth: usize,
     is_root: bool,
     pool: &VariablePool,
-    enabled_changes: &mut Vec<(usize, bool)>,
+    enabled_changes: &mut Vec<(BindingId, bool)>,
     pending_writes: &mut Vec<(usize, u64)>,
     errors: &mut Vec<String>,
 ) -> bool {
@@ -368,7 +361,7 @@ fn render_node(
         if let Some(leaf) = &mut node.leaf {
             let response = ui.checkbox(&mut leaf.enabled, "");
             if response.changed() {
-                enabled_changes.push((leaf.variable_id, leaf.enabled));
+                enabled_changes.push((leaf.binding_id, leaf.enabled));
             }
         } else {
             let (symbol, enabled) = match node.check_state() {
@@ -518,53 +511,12 @@ fn validate_write(input: &str, ext_type: &ExtendType) -> Result<u64, String> {
 }
 
 fn format_value_into(data: &[u8], ext_type: &ExtendType, output: &mut String) {
-    use ExtendType::*;
-    output.clear();
     if data.is_empty() {
+        output.clear();
         output.push_str("--");
         return;
     }
-    match ext_type {
-        U8 => write!(output, "0x{:02X} ({})", data[0], data[0]),
-        I8 => {
-            let value = i8::from_le_bytes([data[0]]);
-            write!(output, "0x{:02X} ({value})", data[0])
-        }
-        U16 if data.len() >= 2 => {
-            let value = u16::from_le_bytes([data[0], data[1]]);
-            write!(output, "0x{value:04X} ({value})")
-        }
-        I16 if data.len() >= 2 => {
-            let value = i16::from_le_bytes([data[0], data[1]]);
-            write!(output, "0x{value:04X} ({value})")
-        }
-        U32 if data.len() >= 4 => {
-            let value = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-            write!(output, "0x{value:08X} ({value})")
-        }
-        I32 if data.len() >= 4 => {
-            let value = i32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-            write!(output, "0x{value:08X} ({value})")
-        }
-        U64 if data.len() >= 8 => {
-            let value = u64::from_le_bytes(data[..8].try_into().unwrap());
-            write!(output, "0x{value:016X} ({value})")
-        }
-        I64 if data.len() >= 8 => {
-            let value = i64::from_le_bytes(data[..8].try_into().unwrap());
-            write!(output, "0x{value:016X} ({value})")
-        }
-        Float if data.len() >= 4 => {
-            let value = f32::from_le_bytes(data[..4].try_into().unwrap());
-            write!(output, "{value:.4}")
-        }
-        Double if data.len() >= 8 => {
-            let value = f64::from_le_bytes(data[..8].try_into().unwrap());
-            write!(output, "{value:.6}")
-        }
-        _ => write!(output, "{data:02X?}"),
-    }
-    .expect("writing to a String cannot fail");
+    ext_type.format_le_into(data, output);
 }
 
 #[cfg(test)]

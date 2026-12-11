@@ -12,12 +12,13 @@ impl ProbeWorker {
                 | DebugCommand::Continue
                 | DebugCommand::RunTo(_)
                 | DebugCommand::Step(_)
-                | DebugCommand::SelectFrame(_)
+                | DebugCommand::SelectFrame { .. }
                 | DebugCommand::ExpandVariable { .. }
                 | DebugCommand::WriteVariable { .. }
                 | DebugCommand::Refresh
         );
         if requires_active && !self.debug_active {
+            self.last_handled_request_id = Some(request_id);
             self.debug_revision = self.debug_revision.wrapping_add(1);
             let mut snapshot = self.build_snapshot();
             snapshot.last_error = Some("请先启动 DebugPlugin".to_owned());
@@ -28,6 +29,7 @@ impl ProbeWorker {
             return;
         }
         if requires_active && !self.acquisition_requested.load(Ordering::Acquire) {
+            self.last_handled_request_id = Some(request_id);
             self.debug_revision = self.debug_revision.wrapping_add(1);
             let mut snapshot = self.build_snapshot();
             snapshot.last_error = Some("全局采集已停止，Debug 命令已拒绝".to_owned());
@@ -51,9 +53,13 @@ impl ProbeWorker {
             }
             DebugCommand::Halt => self.debug_halt(),
             DebugCommand::Continue => self.debug_continue(),
-            DebugCommand::RunTo(spec) => self.debug_run_to(&spec),
-            DebugCommand::Disassemble(spec) => self.debug_disassemble(&spec),
+            DebugCommand::RunTo(location) => self.debug_run_to(&location),
+            DebugCommand::Disassemble(location) => self.debug_disassemble(&location),
             DebugCommand::Step(kind) => self.debug_step(kind),
+            DebugCommand::UpdateSettings(settings) => {
+                self.debug_settings = settings;
+                Ok(())
+            }
             DebugCommand::SetBreakpoint(logical) => {
                 self.breakpoints.insert(
                     logical.id,
@@ -63,7 +69,12 @@ impl ProbeWorker {
                         address: None,
                         enabled: logical.enabled,
                         verified: false,
-                        message: None,
+                        status: if logical.enabled {
+                            BreakpointStatus::Pending
+                        } else {
+                            BreakpointStatus::Disabled
+                        },
+                        relocation: None,
                         resolved_source: None,
                     },
                 );
@@ -74,10 +85,15 @@ impl ProbeWorker {
                 self.set_breakpoint_enabled(id, enabled)
             }
             DebugCommand::ReplaceBreakpoints(breakpoints) => self.replace_breakpoints(breakpoints),
-            DebugCommand::SelectFrame(index) => {
-                if index < self.stack_frames.len() {
-                    self.selected_frame = index;
-                    self.expand_frame_root(index)
+            DebugCommand::SelectFrame {
+                stop_id,
+                frame_index,
+            } => {
+                if stop_id != self.stop_id {
+                    Err("目标状态已经变化，栈帧切换请求已丢弃".to_owned())
+                } else if frame_index < self.stack_frames.len() {
+                    self.selected_frame = frame_index;
+                    self.expand_frame_root(frame_index)
                 } else {
                     Err("栈帧不存在或已失效".to_owned())
                 }
@@ -108,6 +124,7 @@ impl ProbeWorker {
             DebugCommand::Refresh => self.refresh_halted_data(),
         };
 
+        self.last_handled_request_id = Some(request_id);
         if let Err(error) = result {
             self.debug_revision = self.debug_revision.wrapping_add(1);
             let mut snapshot = self.build_snapshot();
@@ -248,7 +265,7 @@ impl ProbeWorker {
         };
         self.running.store(false, Ordering::Release);
         self.target_state = TargetState::Halted {
-            reason: "用户打断步进".to_owned(),
+            reason: ModelHaltReason::UserInterrupt,
         };
         self.stop_id = self.stop_id.wrapping_add(1);
         self.refresh_halted_data_at(Some(pc))
@@ -290,11 +307,11 @@ impl ProbeWorker {
         }
     }
 
-    pub(super) fn debug_run_to(&mut self, spec: &BreakpointSpec) -> Result<(), String> {
+    pub(super) fn debug_run_to(&mut self, location: &CodeLocation) -> Result<(), String> {
         if !self.target_state.is_halted() {
             return Err("运行到光标前必须先暂停目标".to_owned());
         }
-        let resolution = self.resolve_breakpoint(spec)?;
+        let resolution = self.resolve_code_location(location, false)?;
         let address = resolution.address;
         let already_installed = self.breakpoints.values().any(|breakpoint| {
             breakpoint.enabled && breakpoint.verified && breakpoint.address == Some(address)
@@ -332,8 +349,8 @@ impl ProbeWorker {
         }
     }
 
-    pub(super) fn debug_disassemble(&mut self, spec: &BreakpointSpec) -> Result<(), String> {
-        let address = self.resolve_breakpoint(spec)?.address;
+    pub(super) fn debug_disassemble(&mut self, location: &CodeLocation) -> Result<(), String> {
+        let address = self.resolve_code_location(location, false)?.address;
         let debug_info = self.debug_info.as_ref();
         let from_elf = self
             .program_code
@@ -483,11 +500,11 @@ impl ProbeWorker {
             {
                 self.target_state = TargetState::Halted {
                     reason: if hit_user_breakpoint {
-                        "用户断点".to_owned()
+                        ModelHaltReason::UserBreakpoint
                     } else if kind == StepKind::Instruction {
-                        "指令步进".to_owned()
+                        ModelHaltReason::Step
                     } else {
-                        "源码步进".to_owned()
+                        ModelHaltReason::SourceStep
                     },
                 };
             }
@@ -581,7 +598,8 @@ impl ProbeWorker {
                 for breakpoint in self.breakpoints.values_mut() {
                     if breakpoint.address == Some(*address) {
                         breakpoint.verified = false;
-                        breakpoint.message = Some(format!("源码步进后恢复失败: {error}"));
+                        breakpoint.status =
+                            BreakpointStatus::Error(format!("源码步进后恢复失败: {error}"));
                     }
                 }
             }

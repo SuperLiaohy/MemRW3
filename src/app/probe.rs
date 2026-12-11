@@ -13,9 +13,9 @@ impl MemRW3App {
             return;
         }
         let chip = self.session.config.probe_chip.clone();
-        let protocol = self.session.config.probe_protocol.clone();
+        let protocol = self.session.config.probe_protocol;
         let speed = self.session.config.probe_speed_khz;
-        let probe_id = self.session.probe_id.clone();
+        let probe_selector = self.session.probe_selector.clone();
         let connected = self.session.connected;
 
         if connected {
@@ -37,7 +37,7 @@ impl MemRW3App {
                 chip_name: chip,
                 protocol,
                 speed_khz: speed,
-                selected_probe_id: probe_id,
+                selected_probe: probe_selector,
             }) {
                 self.connection_pending = false;
                 self.show_plugin_toast(ToastLevel::Error, error);
@@ -67,16 +67,19 @@ impl MemRW3App {
                     chip_name,
                     speed_khz,
                     protocol,
-                    selected_probe_id,
+                    selected_probe,
                     error,
                 } => {
                     self.connection_pending = false;
                     self.session.connected = connected;
+                    let probe_label = selected_probe
+                        .as_ref()
+                        .map(|selector| selector.display_label());
                     self.toasts
                         .info(format!(
                             "{}: chip:{chip_name},freq:{speed_khz},protocol:{protocol},id:{}",
                             tr!("连接配置", "Connection"),
-                            selected_probe_id.as_deref().unwrap_or("auto")
+                            probe_label.as_deref().unwrap_or("auto")
                         ))
                         .duration(Some(Duration::from_secs(5)))
                         .closable(true);

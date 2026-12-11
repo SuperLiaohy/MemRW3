@@ -58,6 +58,7 @@ impl MemRW3App {
         self.reset_timer();
         for var in self.session.config.pool.iter() {
             var.incoming.discard_all();
+            var.latest.clear();
         }
     }
 
@@ -93,7 +94,7 @@ impl MemRW3App {
         let mut mappings: Vec<VarSlotMapping> = Vec::new();
 
         for var in pool.iter() {
-            if var.active_readers == 0 {
+            if var.active_readers() == 0 {
                 continue;
             }
             let addrs = ProbeSession::slot_addresses(var.address, var.size);
@@ -106,12 +107,12 @@ impl MemRW3App {
                     let index = slots.len();
                     slots.push(AcqSlot {
                         address: addr,
-                        needed_for_latest: var.latest_readers > 0,
+                        needed_for_latest: var.latest_readers() > 0,
                     });
                     slot_map.insert(addr, index);
                     index
                 };
-                if var.latest_readers > 0 {
+                if var.latest_readers() > 0 {
                     slots[slot_index].needed_for_latest = true;
                 }
                 slot_indices.push(slot_index);
@@ -122,8 +123,8 @@ impl MemRW3App {
                 byte_offset,
                 incoming: var.incoming.clone(),
                 latest: var.latest.clone(),
-                stream_enabled: var.stream_readers > 0,
-                latest_enabled: var.latest_readers > 0,
+                stream_enabled: var.stream_readers() > 0,
+                latest_enabled: var.latest_readers() > 0,
             });
         }
 
@@ -137,15 +138,7 @@ impl MemRW3App {
         }
     }
 
-    pub fn unbind_variable(
-        &mut self,
-        var_id: usize,
-        was_enabled: bool,
-        read_class: crate::model::VariableReadClass,
-    ) {
-        self.session
-            .config
-            .pool
-            .unbind(var_id, was_enabled, read_class);
+    pub fn unbind_variable(&mut self, binding_id: crate::model::BindingId) {
+        self.session.config.pool.unbind(binding_id);
     }
 }

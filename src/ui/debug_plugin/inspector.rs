@@ -162,7 +162,12 @@ pub(super) fn render_variable_children(
                 let edit = state
                     .variable_edits
                     .entry(variable.reference)
-                    .or_insert_with(|| editable_variable_value(&variable.value));
+                    .or_insert_with(|| {
+                        variable
+                            .editable_value
+                            .clone()
+                            .unwrap_or_else(|| editable_variable_value(&variable.value))
+                    });
                 let edit_width = (ui.available_width() - 38.0).max(1.0);
                 let response = ui.add(
                     egui::TextEdit::singleline(edit)

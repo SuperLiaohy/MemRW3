@@ -2,9 +2,12 @@ use eframe::egui::Color32;
 use egui_plot::PlotPoint;
 use std::collections::VecDeque;
 
+use crate::model::BindingId;
+
 pub struct ChartLegend {
     pub fft_cache: super::fft::FftCache,
     pub variable_id: usize,
+    pub binding_id: Option<BindingId>,
     pub curve_name: String,
     pub color: Color32,
     pub visible: bool,
@@ -18,6 +21,7 @@ impl ChartLegend {
         Self {
             fft_cache: super::fft::FftCache::default(),
             variable_id,
+            binding_id: None,
             curve_name,
             color: default_color(variable_id),
             visible: true,
@@ -25,6 +29,12 @@ impl ChartLegend {
             data_history: VecDeque::with_capacity(5000),
             plot_bridge: None,
         }
+    }
+
+    pub fn with_binding(variable_id: usize, binding_id: BindingId, curve_name: String) -> Self {
+        let mut legend = Self::new(variable_id, curve_name);
+        legend.binding_id = Some(binding_id);
+        legend
     }
 
     /// Make room for an incoming batch and return how many oldest incoming

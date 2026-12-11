@@ -517,7 +517,7 @@ fn trace_pool(dwarf_state: &mut dwarf::types::DwarfState, pool: &mut VariablePoo
             [node_id] => {
                 if let Some(node) = dwarf_state.find_node_by_id(*node_id) {
                     let ext_type = dwarf::types::basic_type_to_extend(&node.basic_type);
-                    variable.size = extend_type_size(&ext_type).unwrap_or(node.size);
+                    variable.size = ext_type.byte_size().unwrap_or(node.size);
                     variable.address = dwarf_state
                         .compute_extend_address(*node_id)
                         .unwrap_or(node.address);
@@ -534,17 +534,6 @@ fn trace_pool(dwarf_state: &mut dwarf::types::DwarfState, pool: &mut VariablePoo
         }
     }
     errors
-}
-
-fn extend_type_size(ext_type: &dwarf::types::ExtendType) -> Option<u32> {
-    use dwarf::types::ExtendType::*;
-    match ext_type {
-        U8 | I8 => Some(1),
-        U16 | I16 => Some(2),
-        U32 | I32 | Float => Some(4),
-        U64 | I64 | Double => Some(8),
-        Other => None,
-    }
 }
 
 fn bottom_sheet_handle(ui: &mut Ui, drag_state: &mut Option<(f32, f32)>, height: f32) -> f32 {

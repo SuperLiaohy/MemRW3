@@ -1,8 +1,7 @@
 use super::*;
 
-use crate::dwarf;
 use crate::i18n::{self, Lang};
-use crate::model::VariablePool;
+use crate::model::{ScalarType, VariablePool, VariableSpec, WireProtocol};
 use crate::probe::ProbeCommand;
 use crate::tr;
 use crate::ui::plugin::SavedPluginConfig;
@@ -14,7 +13,7 @@ use std::time::Duration;
 struct SaveConfig {
     elf_path: String,
     probe_chip: String,
-    probe_protocol: String,
+    probe_protocol: WireProtocol,
     probe_speed_khz: u32,
     variables: Vec<SavedVariable>,
     plugins: Vec<SavedPluginConfig>,
@@ -27,7 +26,7 @@ struct SaveConfig {
 struct SavedVariable {
     name: String,
     address: u64,
-    ext_type: dwarf::types::ExtendType,
+    ext_type: ScalarType,
     size: u32,
 }
 
@@ -42,7 +41,7 @@ impl MemRW3App {
         let config = SaveConfig {
             elf_path: self.variable_tree.elf_path.clone(),
             probe_chip: self.session.config.probe_chip.clone(),
-            probe_protocol: self.session.config.probe_protocol.clone(),
+            probe_protocol: self.session.config.probe_protocol,
             probe_speed_khz: self.session.config.probe_speed_khz,
             variables: self
                 .session
@@ -52,7 +51,7 @@ impl MemRW3App {
                 .map(|v| SavedVariable {
                     name: v.name.clone(),
                     address: v.address,
-                    ext_type: v.ext_type.clone(),
+                    ext_type: v.ext_type,
                     size: v.size,
                 })
                 .collect(),
@@ -132,15 +131,13 @@ impl MemRW3App {
 
         let mut new_pool = VariablePool::default();
         for sv in &config.variables {
-            let c = dwarf::types::ExtendConfig {
+            let spec = VariableSpec {
                 name: sv.name.clone(),
                 address: sv.address,
-                ext_type: sv.ext_type.clone(),
+                scalar_type: sv.ext_type,
                 size: sv.size,
-                array_index: None,
-                array_count: None,
             };
-            new_pool.add(&c);
+            new_pool.add(&spec);
         }
 
         let mut new_plugins = Self::default_plugins();

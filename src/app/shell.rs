@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 impl eframe::App for MemRW3App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        ui::set_native_dialog_parent(frame);
+        let _dialog_parent = ui::bind_native_dialog_parent(frame);
         self.system_theme_monitor.apply(ui.ctx());
         self.poll_probe_events();
         self.sync_program_to_worker();

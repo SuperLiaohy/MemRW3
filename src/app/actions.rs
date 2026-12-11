@@ -32,31 +32,27 @@ impl MemRW3App {
                         }
                     }
                 }
-                PluginAction::RemoveVariable {
-                    var_id,
-                    was_enabled,
-                    read_class,
-                } => {
-                    self.unbind_variable(var_id, was_enabled, read_class);
+                PluginAction::RemoveVariable { binding_id } => {
+                    self.unbind_variable(binding_id);
                     rebuild_slots = true;
                 }
                 PluginAction::SetVariableEnabled {
-                    var_id,
+                    binding_id,
                     enabled,
-                    read_class,
                 } => {
+                    let var_id = self.session.config.pool.binding_var_id(binding_id);
                     if self
                         .session
                         .config
                         .pool
-                        .set_binding_enabled(var_id, enabled, read_class)
+                        .set_binding_enabled(binding_id, enabled)
                     {
-                        if !enabled {
-                            if let Some(variable) = self.session.config.pool.get(var_id) {
-                                if variable.active_readers == 0 {
-                                    variable.incoming.discard_all();
-                                }
-                            }
+                        if !enabled
+                            && let Some(var_id) = var_id
+                            && let Some(variable) = self.session.config.pool.get(var_id)
+                            && variable.active_readers() == 0
+                        {
+                            variable.incoming.discard_all();
                         }
                         rebuild_slots = true;
                     }
@@ -112,7 +108,7 @@ impl MemRW3App {
                     if let Err(error) = self.probe_worker.send(ProbeCommand::WriteValue {
                         request_id,
                         address: request.address,
-                        size: u32::from(request.size_bytes),
+                        size: request.width.bytes_u32(),
                         value: request.value,
                         kind: WriteKind::Register,
                     }) {

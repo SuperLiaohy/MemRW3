@@ -237,7 +237,7 @@ impl ProbeWorker {
         let original_type = variable.type_name.clone();
         let mut writable_variable = variable;
         if is_cpp_language(writable_variable.language) {
-            writable_variable.language = gimli_debug::DW_LANG_C;
+            writable_variable.language = gimli::DW_LANG_C;
             if matches!(&writable_variable.type_name, VariableType::Base(name) if name == "bool") {
                 writable_variable.type_name = VariableType::Base("_Bool".to_owned());
             }
@@ -329,10 +329,12 @@ impl ProbeWorker {
             .unwrap_or_default();
         DebugSnapshot {
             revision: self.debug_revision,
+            last_handled_request_id: self.last_handled_request_id,
             program_generation: self.program_generation,
             stop_id: self.stop_id,
-            target_state: self.target_state.clone(),
+            target_state: self.target_state,
             active: self.debug_active,
+            instruction_set: self.instruction_set,
             pc: self.latest_pc,
             last_step_method: self.last_step_method,
             registers: self.latest_registers.clone(),

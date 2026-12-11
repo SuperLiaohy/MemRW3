@@ -52,17 +52,17 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
                 });
             });
         if assembly_clicked
-            && let Some(spec) =
+            && let Some(location) =
                 state
                     .source_cursor
                     .as_ref()
-                    .map(|(path, line)| BreakpointSpec::Source {
+                    .map(|(path, line)| CodeLocation::Source {
                         path: path.clone(),
                         line: *line,
                         column: None,
                     })
         {
-            state.pending.push(DebugCommand::Disassemble(spec));
+            state.pending.push(DebugCommand::Disassemble(location));
         }
     });
     if let Some(path) = activate_source {
@@ -806,7 +806,7 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                         state.cache_inline_assembly(&inline_key);
                         state
                             .pending
-                            .push(DebugCommand::Disassemble(BreakpointSpec::Source {
+                            .push(DebugCommand::Disassemble(CodeLocation::Source {
                                 path: debug_path.clone(),
                                 line: line_number as u64,
                                 column: None,

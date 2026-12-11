@@ -2,8 +2,7 @@ use std::collections::HashMap;
 
 use eframe::egui;
 
-use crate::dwarf::types::{ExtendConfig, ExtendType};
-use crate::model::VariablePool;
+use crate::model::{ScalarType, VariablePool, VariableSpec};
 use crate::ui::plugin::MemRWPlugin;
 
 use super::data::{
@@ -20,13 +19,11 @@ use super::{ChartPluginState, FFT_TOGGLE_BUTTON_SIZE, FftScrollMode, ZOOM_MODE_B
 use crate::ui::chart_plugin::legend::ChartLegend;
 
 fn add_u8(pool: &mut VariablePool, name: &str, address: u64) -> usize {
-    pool.add(&ExtendConfig {
+    pool.add(&VariableSpec {
         name: name.to_owned(),
         address,
-        ext_type: ExtendType::U8,
+        scalar_type: ScalarType::U8,
         size: 1,
-        array_index: None,
-        array_count: None,
     })
 }
 
@@ -119,7 +116,13 @@ fn ingests_samples_without_rendering_the_chart() {
     let mut pool = VariablePool::default();
     let variable_id = add_u8(&mut pool, "value", 0x2000_0000);
     let mut state = ChartPluginState::default();
-    state.add_legend(variable_id, &pool, "value".to_owned(), egui::Color32::WHITE);
+    state.add_legend(
+        variable_id,
+        None,
+        &pool,
+        "value".to_owned(),
+        egui::Color32::WHITE,
+    );
     let mut frame_data = HashMap::new();
     frame_data.insert(variable_id, vec![(0.0, [1; 8]), (0.1, [2; 8])]);
 
@@ -150,7 +153,13 @@ fn resetting_data_starts_with_an_empty_time_epoch() {
     let mut pool = VariablePool::default();
     let variable_id = add_u8(&mut pool, "value", 0x2000_0000);
     let mut state = ChartPluginState::default();
-    state.add_legend(variable_id, &pool, "value".to_owned(), egui::Color32::WHITE);
+    state.add_legend(
+        variable_id,
+        None,
+        &pool,
+        "value".to_owned(),
+        egui::Color32::WHITE,
+    );
     state.legends[0].push_prepared(10.0, 1.0);
     state.was_running = true;
 

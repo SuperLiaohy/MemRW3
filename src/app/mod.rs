@@ -23,6 +23,7 @@ use eframe::egui;
 pub struct MemRW3App {
     dock: DockLayoutState,
     pub session: AppSession,
+    pub probe_settings: ui::ProbeSettingsModal,
     variable_tree: VariableTreePanel,
     plugins: Vec<Box<dyn MemRWPlugin>>,
     probe_worker: ProbeWorkerHandle,
@@ -71,6 +72,7 @@ impl MemRW3App {
         Self {
             dock: DockLayoutState::default(),
             session,
+            probe_settings: ui::ProbeSettingsModal::default(),
             variable_tree: VariableTreePanel::new(dwarf_state),
             plugins: Self::default_plugins(),
             probe_worker,

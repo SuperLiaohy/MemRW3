@@ -123,7 +123,7 @@ pub fn vari_properties_ui(
                         ui.selectable_value(&mut config.ext_type, ExtendType::Other, "other");
                     });
                 if config.ext_type != prev_type && config.ext_type != ExtendType::Other {
-                    config.size = extend_type_default_size(&config.ext_type);
+                    config.size = config.ext_type.byte_size().unwrap_or(0);
                 }
             });
 
@@ -160,14 +160,4 @@ pub fn vari_properties_ui(
         });
 
     return_val
-}
-
-fn extend_type_default_size(et: &ExtendType) -> u32 {
-    match et {
-        ExtendType::U8 | ExtendType::I8 => 1,
-        ExtendType::U16 | ExtendType::I16 => 2,
-        ExtendType::U32 | ExtendType::I32 | ExtendType::Float => 4,
-        ExtendType::U64 | ExtendType::I64 | ExtendType::Double => 8,
-        ExtendType::Other => 0,
-    }
 }

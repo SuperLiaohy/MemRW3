@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-use crate::model::{VariablePool, VariableReadClass};
+use crate::model::{BindingId, VariablePool, VariableReadClass};
 use crate::tr;
 use crate::ui::plugin::{FrameData, VariableCandidate};
 
@@ -15,6 +15,7 @@ pub enum CheckState {
 
 pub struct TableLeaf {
     pub variable_id: usize,
+    pub binding_id: BindingId,
     pub enabled: bool,
     pub current_value: String,
     pub edit_buffer: String,
@@ -56,18 +57,11 @@ impl TableNode {
         *next_id = next_id.saturating_add(1);
 
         let leaf = candidate.is_readable().then(|| {
-            let variable_id = pool
-                .find_compatible(
-                    &candidate.name,
-                    candidate.address,
-                    &candidate.ext_type,
-                    candidate.size,
-                )
-                .map(|variable| variable.id)
-                .unwrap_or_else(|| pool.add(&candidate.to_config()));
-            pool.bind(variable_id, true, VariableReadClass::Latest);
+            let (variable_id, binding_id) =
+                pool.intern_and_bind(&candidate.to_spec(), true, VariableReadClass::Latest);
             TableLeaf {
                 variable_id,
+                binding_id,
                 enabled: true,
                 current_value: "--".to_owned(),
                 edit_buffer: String::new(),
@@ -127,9 +121,18 @@ impl TableNode {
                             saved_leaf.variable_name
                         )
                     })?;
-                pool.bind(variable_id, saved_leaf.enabled, VariableReadClass::Latest);
+                let binding_id = pool
+                    .bind(variable_id, saved_leaf.enabled, VariableReadClass::Latest)
+                    .ok_or_else(|| {
+                        tr!(
+                            "表格变量 \"{}\" 匹配失败",
+                            "Table variable \"{}\" could not be matched.",
+                            saved_leaf.variable_name
+                        )
+                    })?;
                 Some(TableLeaf {
                     variable_id,
+                    binding_id,
                     enabled: saved_leaf.enabled,
                     current_value: "--".to_owned(),
                     edit_buffer: String::new(),
@@ -209,11 +212,11 @@ impl TableNode {
         (enabled, total)
     }
 
-    pub fn set_enabled_recursive(&mut self, enabled: bool, changes: &mut Vec<(usize, bool)>) {
+    pub fn set_enabled_recursive(&mut self, enabled: bool, changes: &mut Vec<(BindingId, bool)>) {
         if let Some(leaf) = &mut self.leaf {
             if leaf.enabled != enabled {
                 leaf.enabled = enabled;
-                changes.push((leaf.variable_id, enabled));
+                changes.push((leaf.binding_id, enabled));
             }
         }
         for child in &mut self.children {
@@ -221,9 +224,9 @@ impl TableNode {
         }
     }
 
-    pub fn collect_removals(&self, removals: &mut Vec<(usize, bool)>) {
+    pub fn collect_removals(&self, removals: &mut Vec<BindingId>) {
         if let Some(leaf) = &self.leaf {
-            removals.push((leaf.variable_id, leaf.enabled));
+            removals.push(leaf.binding_id);
         }
         for child in &self.children {
             child.collect_removals(removals);
@@ -465,8 +468,8 @@ mod tests {
         let saved = root.to_saved(&pool);
 
         let mut restored_pool = VariablePool::default();
-        restored_pool.add(&first.to_config());
-        restored_pool.add(&second.to_config());
+        restored_pool.add(&first.to_spec());
+        restored_pool.add(&second.to_spec());
         let mut restored_id = 0;
         let restored = TableNode::from_saved(saved, &mut restored_pool, &mut restored_id).unwrap();
 
@@ -477,7 +480,7 @@ mod tests {
         assert_eq!(
             restored_pool
                 .iter()
-                .map(|variable| variable.active_readers)
+                .map(|variable| variable.active_readers())
                 .sum::<usize>(),
             1
         );

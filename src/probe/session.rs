@@ -3,7 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::model::{LatestValue, RegisterReadRequest, RingBuffer};
+use crate::model::{
+    LatestValue, ProbeSelector, RegisterReadRequest, RegisterWidth, RingBuffer, WireProtocol,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FirmwareImageKind {
@@ -60,9 +62,9 @@ pub struct ProbeSession {
     session: Option<Box<Session>>,
     pub connected: bool,
     pub chip_name: String,
-    pub protocol: String,
+    pub protocol: WireProtocol,
     pub speed_khz: u32,
-    pub selected_probe_id: Option<String>,
+    pub selected_probe: Option<ProbeSelector>,
     pub last_error: Option<String>,
     /// Deduplicated 32-bit aligned read slots.
     pub slots: Vec<AcqSlot>,
@@ -80,9 +82,9 @@ impl Default for ProbeSession {
             session: None,
             connected: false,
             chip_name: "STM32F407VG".into(),
-            protocol: "SWD".into(),
+            protocol: WireProtocol::Swd,
             speed_khz: 10000,
-            selected_probe_id: None,
+            selected_probe: None,
             last_error: None,
             slots: Vec::new(),
             slot_values: Vec::new(),
@@ -140,11 +142,7 @@ impl ProbeSession {
         self.session = None;
         self.connected = false;
         self.last_error = None;
-        let protocol = match self.protocol.as_str() {
-            "SWD" => Some(probe_rs::probe::WireProtocol::Swd),
-            "JTAG" => Some(probe_rs::probe::WireProtocol::Jtag),
-            _ => None,
-        };
+        let protocol = Some(self.protocol.as_probe_rs());
 
         // 1. 枚举当前所有连入的调试器
         let lister = probe_rs::probe::list::Lister::new();
@@ -155,14 +153,11 @@ impl ProbeSession {
             return false;
         }
 
-        let target_probe_info = if let Some(target_id) = &self.selected_probe_id {
-            match probes.into_iter().find(|p| {
-                format!(
-                    "{},SN:{}",
-                    p.identifier,
-                    p.serial_number.as_deref().unwrap_or("N/A")
-                ) == *target_id
-            }) {
+        let target_probe_info = if let Some(target_selector) = &self.selected_probe {
+            match probes
+                .into_iter()
+                .find(|probe| target_selector.matches_probe_info(probe))
+            {
                 Some(probe) => Some(probe),
                 None => {
                     self.last_error =
@@ -448,14 +443,11 @@ impl ProbeSession {
         requests
             .iter()
             .map(|request| {
-                let result = match request.size_bytes {
-                    1 => core.read_word_8(request.address).map(u64::from),
-                    2 => core.read_word_16(request.address).map(u64::from),
-                    4 => core.read_word_32(request.address).map(u64::from),
-                    8 => core.read_word_64(request.address),
-                    size => {
-                        return (request.id, Err(format!("不支持 {size} 字节寄存器读取")));
-                    }
+                let result = match request.width {
+                    RegisterWidth::B1 => core.read_word_8(request.address).map(u64::from),
+                    RegisterWidth::B2 => core.read_word_16(request.address).map(u64::from),
+                    RegisterWidth::B4 => core.read_word_32(request.address).map(u64::from),
+                    RegisterWidth::B8 => core.read_word_64(request.address),
                 };
                 (
                     request.id,

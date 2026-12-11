@@ -8,6 +8,9 @@ impl ProbeWorker {
             return Err("断点不存在".to_owned());
         };
         if !view.enabled {
+            if let Some(view) = self.breakpoints.get_mut(&id) {
+                view.status = BreakpointStatus::Disabled;
+            }
             return Ok(());
         }
         let spec = view.spec.clone();
@@ -17,23 +20,22 @@ impl ProbeWorker {
                 if let Some(view) = self.breakpoints.get_mut(&id) {
                     view.address = None;
                     view.verified = false;
-                    view.message = Some(error.clone());
+                    view.status = BreakpointStatus::Error(error.clone());
+                    view.relocation = None;
                     view.resolved_source = None;
                 }
                 return Err(error);
             }
         };
         let address = resolution.address;
-        let resolution_message = breakpoint_resolution_message(&spec, &resolution);
+        let relocation = breakpoint_relocation(&spec, &resolution);
         if !self.debug_active {
             if let Some(view) = self.breakpoints.get_mut(&id) {
                 view.address = Some(address);
                 view.verified = false;
                 view.resolved_source = resolution.source;
-                view.message = Some(match resolution_message {
-                    Some(message) => format!("{message}；启动调试后安装"),
-                    None => "已解析；启动调试后安装".to_owned(),
-                });
+                view.relocation = relocation;
+                view.status = BreakpointStatus::PendingDebugStart;
             }
             return Ok(());
         }
@@ -42,10 +44,8 @@ impl ProbeWorker {
                 view.address = Some(address);
                 view.verified = false;
                 view.resolved_source = resolution.source;
-                view.message = Some(match resolution_message {
-                    Some(message) => format!("{message}；连接目标后安装"),
-                    None => "已解析；连接目标后安装".to_owned(),
-                });
+                view.relocation = relocation;
+                view.status = BreakpointStatus::PendingConnect;
             }
             return Ok(());
         }
@@ -53,15 +53,16 @@ impl ProbeWorker {
         let view = self.breakpoints.get_mut(&id).expect("breakpoint exists");
         view.address = Some(address);
         view.resolved_source = resolution.source;
+        view.relocation = relocation;
         match result {
             Ok(()) => {
                 view.verified = true;
-                view.message = resolution_message;
+                view.status = BreakpointStatus::Installed;
                 Ok(())
             }
             Err(error) => {
                 view.verified = false;
-                view.message = Some(error.to_string());
+                view.status = BreakpointStatus::Error(error.to_string());
                 Err(format!("安装断点失败: {error}"))
             }
         }
@@ -91,6 +92,9 @@ impl ProbeWorker {
             let old = (view.verified, view.address);
             view.enabled = enabled;
             view.verified = false;
+            if !enabled {
+                view.status = BreakpointStatus::Disabled;
+            }
             old
         };
         if enabled {
@@ -111,8 +115,17 @@ impl ProbeWorker {
         &self,
         spec: &BreakpointSpec,
     ) -> Result<BreakpointResolution, String> {
-        match spec {
-            BreakpointSpec::Instruction { address } => Ok(BreakpointResolution {
+        let location = CodeLocation::from(spec);
+        self.resolve_code_location(&location, true)
+    }
+
+    pub(super) fn resolve_code_location(
+        &self,
+        location: &CodeLocation,
+        for_breakpoint: bool,
+    ) -> Result<BreakpointResolution, String> {
+        match location {
+            CodeLocation::Instruction { address } => Ok(BreakpointResolution {
                 address: normalize_code_address(*address),
                 source: self
                     .debug_info
@@ -121,7 +134,7 @@ impl ProbeWorker {
                     .as_ref()
                     .map(source_location_view),
             }),
-            BreakpointSpec::Source { path, line, column } => {
+            CodeLocation::Source { path, line, column } => {
                 let debug_info = self
                     .debug_info
                     .as_ref()
@@ -167,15 +180,22 @@ impl ProbeWorker {
                 }
                 match resolved.len() {
                     1 => Ok(resolved.remove(0)),
-                    0 => Err(format!(
-                        "源码断点无法解析：{}:{}。该行及之后 32 行没有可暂停指令。{}",
-                        path,
-                        line,
-                        errors
-                            .first()
-                            .map(|error| format!(" 首次错误：{error}"))
-                            .unwrap_or_default()
-                    )),
+                    0 => {
+                        let subject = if for_breakpoint {
+                            "源码断点"
+                        } else {
+                            "源码位置"
+                        };
+                        Err(format!(
+                            "{subject}无法解析：{}:{}。该行及之后 32 行没有可执行指令。{}",
+                            path,
+                            line,
+                            errors
+                                .first()
+                                .map(|error| format!(" 首次错误：{error}"))
+                                .unwrap_or_default()
+                        ))
+                    }
                     count => Err(format!(
                         "源码路径不唯一：{path}:{line} 可解析到 {count} 个不同地址，请从工程树选择完整路径"
                     )),
@@ -190,7 +210,12 @@ impl ProbeWorker {
             if let Some(view) = self.breakpoints.get_mut(&id) {
                 view.verified = false;
                 view.address = None;
-                view.message = None;
+                view.status = if view.enabled {
+                    BreakpointStatus::Pending
+                } else {
+                    BreakpointStatus::Disabled
+                };
+                view.relocation = None;
                 view.resolved_source = None;
             }
             let _ = self.install_breakpoint(id);
@@ -235,7 +260,12 @@ impl ProbeWorker {
                         address: None,
                         enabled: logical.enabled,
                         verified: false,
-                        message: None,
+                        status: if logical.enabled {
+                            BreakpointStatus::Pending
+                        } else {
+                            BreakpointStatus::Disabled
+                        },
+                        relocation: None,
                         resolved_source: None,
                     },
                 )
@@ -261,20 +291,21 @@ pub(super) struct BreakpointResolution {
     pub(super) source: Option<SourceLocationView>,
 }
 
-pub(super) fn breakpoint_resolution_message(
+pub(super) fn breakpoint_relocation(
     spec: &BreakpointSpec,
     resolution: &BreakpointResolution,
-) -> Option<String> {
+) -> Option<BreakpointRelocation> {
     let BreakpointSpec::Source { path, line, .. } = spec else {
         return None;
     };
     let source = resolution.source.as_ref()?;
     let resolved_line = source.line.unwrap_or_default();
     let path_changed = normalized_source_path(path) != normalized_source_path(&source.path);
-    (path_changed || resolved_line != *line).then(|| {
-        format!(
-            "请求 {}:{}，实际解析到 {}:{} @ 0x{:08X}",
-            path, line, source.path, resolved_line, resolution.address
-        )
+    (path_changed || resolved_line != *line).then(|| BreakpointRelocation {
+        requested_path: path.clone(),
+        requested_line: *line,
+        resolved_path: source.path.clone(),
+        resolved_line,
+        address: resolution.address,
     })
 }

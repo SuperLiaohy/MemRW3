@@ -4,10 +4,10 @@ use eframe::egui::{self, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::dwarf::types::{ExtendConfig, ExtendType};
+use crate::dwarf::types::ExtendType;
 use crate::model::{
-    DebugCommand, DebugSnapshot, RegisterData, RegisterReadRequest, RegisterWriteRequest,
-    VariablePool,
+    BindingId, DebugCommand, DebugSnapshot, RegisterData, RegisterReadRequest,
+    RegisterWriteRequest, VariablePool, VariableSpec,
 };
 
 pub type FrameData = HashMap<usize, Vec<(f64, [u8; 8])>>;
@@ -24,17 +24,15 @@ pub struct VariableCandidate {
 
 impl VariableCandidate {
     pub fn is_readable(&self) -> bool {
-        self.children.is_empty() && self.ext_type != ExtendType::Other
+        self.children.is_empty() && self.ext_type.is_readable()
     }
 
-    pub fn to_config(&self) -> ExtendConfig {
-        ExtendConfig {
+    pub fn to_spec(&self) -> VariableSpec {
+        VariableSpec {
             name: self.name.clone(),
             address: self.address,
-            ext_type: self.ext_type.clone(),
+            scalar_type: self.ext_type,
             size: self.size,
-            array_index: None,
-            array_count: None,
         }
     }
 }
@@ -61,14 +59,11 @@ pub enum PluginAction {
         path: String,
     },
     RemoveVariable {
-        var_id: usize,
-        was_enabled: bool,
-        read_class: crate::model::VariableReadClass,
+        binding_id: BindingId,
     },
     SetVariableEnabled {
-        var_id: usize,
+        binding_id: BindingId,
         enabled: bool,
-        read_class: crate::model::VariableReadClass,
     },
     WriteVariable {
         var_id: usize,

@@ -1,8 +1,9 @@
 use egui_ltreeview::TreeViewState;
 use gimli::{UnitOffset, UnitSectionOffset};
-use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashSet;
+
+pub use crate::model::ScalarType as ExtendType;
 
 #[derive(Debug, Clone)]
 pub struct TypeRef {
@@ -53,21 +54,6 @@ pub enum BasicType {
     ArrayElem(Box<BasicType>, u64),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ExtendType {
-    U8,
-    U16,
-    U32,
-    U64,
-    I8,
-    I16,
-    I32,
-    I64,
-    Float,
-    Double,
-    Other,
-}
-
 #[derive(Clone)]
 pub struct TreeNode {
     pub id: usize,
@@ -109,19 +95,7 @@ pub fn basic_type_to_extend(bt: &BasicType) -> ExtendType {
 
 /// Human-readable label for ExtendType.
 pub fn extend_type_label(et: &ExtendType) -> &'static str {
-    match et {
-        ExtendType::U8 => "u8",
-        ExtendType::U16 => "u16",
-        ExtendType::U32 => "u32",
-        ExtendType::U64 => "u64",
-        ExtendType::I8 => "i8",
-        ExtendType::I16 => "i16",
-        ExtendType::I32 => "i32",
-        ExtendType::I64 => "i64",
-        ExtendType::Float => "float",
-        ExtendType::Double => "double",
-        ExtendType::Other => "other",
-    }
+    et.label()
 }
 
 pub struct CuInfo {

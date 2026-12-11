@@ -76,18 +76,10 @@ pub(super) fn register_is_writable(register: &SvdRegister) -> bool {
     register_access(register) != "readonly"
 }
 
-pub(super) fn register_size_bytes(size_bits: Option<u32>) -> Result<u8, String> {
-    match size_bits.unwrap_or(32) {
-        1..=8 => Ok(1),
-        9..=16 => Ok(2),
-        17..=32 => Ok(4),
-        33..=64 => Ok(8),
-        bits => Err(tr!(
-            "不支持 {} bit 寄存器",
-            "{} bit registers are not supported.",
-            bits
-        )),
-    }
+use crate::model::RegisterWidth;
+
+pub(super) fn register_width(size_bits: Option<u32>) -> Result<RegisterWidth, String> {
+    RegisterWidth::from_bits(size_bits)
 }
 
 pub(super) fn register_interval(read_hz: u32) -> Duration {
@@ -106,7 +98,7 @@ pub(super) fn register_value_text(runtime: &RegisterRuntime) -> String {
     }
 }
 
-pub(super) fn parse_register_value(text: &str, size_bytes: u8) -> Result<u64, String> {
+pub(super) fn parse_register_value(text: &str, width: RegisterWidth) -> Result<u64, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(tr!("请输入寄存器值", "Please enter a register value.").to_owned());
@@ -123,25 +115,12 @@ pub(super) fn parse_register_value(text: &str, size_bytes: u8) -> Result<u64, St
             text
         )
     })?;
-    let max = match size_bytes {
-        1 => u64::from(u8::MAX),
-        2 => u64::from(u16::MAX),
-        4 => u64::from(u32::MAX),
-        8 => u64::MAX,
-        _ => {
-            return Err(tr!(
-                "不支持 {} 字节寄存器",
-                "{} byte registers are not supported.",
-                size_bytes
-            ));
-        }
-    };
-    if value > max {
+    if value > width.max_value() {
         return Err(tr!(
             "值 0x{:X} 超出 {} 字节范围",
             "Value 0x{:X} is out of range for {} bytes.",
             value,
-            size_bytes
+            width.bytes()
         ));
     }
     Ok(value)

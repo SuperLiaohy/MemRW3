@@ -96,7 +96,7 @@ impl DebugPluginState {
             self.assembly_scroll_target = Some(address);
         }
         self.pending
-            .push(DebugCommand::Disassemble(BreakpointSpec::Source {
+            .push(DebugCommand::Disassemble(CodeLocation::Source {
                 path,
                 line,
                 column: None,
@@ -214,7 +214,7 @@ impl DebugPluginState {
         }) {
             self.code_view = CodeView::Assembly;
             self.pending
-                .push(DebugCommand::Disassemble(BreakpointSpec::Instruction {
+                .push(DebugCommand::Disassemble(CodeLocation::Instruction {
                     address,
                 }));
         }

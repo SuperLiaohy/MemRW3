@@ -7,9 +7,8 @@ rust-version = "1.85"
 [dependencies]
 anyhow = "1.0"
 crossbeam-queue = "0.3"
-gimli = "0.31"
-gimli-debug = { package = "gimli", version = "0.32" }
-object = { version = "0.36", features = ["read", "elf"] }
+gimli = "0.32"
+object = { version = "0.38", features = ["read", "elf"] }
 eframe = "0.34"
 egui_ltreeview = "0.7.0"
 probe-rs = "=0.31.0"

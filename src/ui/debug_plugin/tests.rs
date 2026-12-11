@@ -13,8 +13,8 @@ use super::source_paths::{
 use super::toolbar::{compact_expander, render_toolbar, stabilize_debug_style, step_method_label};
 use crate::model::VariablePool;
 use crate::model::{
-    BreakpointSpec, BreakpointView, DebugCommand, DebugStartMode, InstructionView,
-    SourceLocationView,
+    BreakpointSpec, BreakpointStatus, BreakpointView, CodeLocation, DebugCommand, DebugStartMode,
+    HaltReason, InstructionView, SourceLocationView,
 };
 use crate::ui::plugin::{
     FrameData, MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext,
@@ -107,7 +107,8 @@ fn canonicalizes_all_snapshot_source_path_owners_and_deduplicates_indexes() {
             address: Some(0x100),
             enabled: true,
             verified: true,
-            message: None,
+            status: BreakpointStatus::Installed,
+            relocation: None,
             resolved_source: Some(SourceLocationView {
                 path: runtime.to_owned(),
                 line: Some(12),
@@ -280,7 +281,7 @@ fn source_and_assembly_jumps_preserve_split_mode_and_set_scroll_targets() {
     assert_eq!(plugin.assembly_scroll_target, Some(0x100));
     assert!(matches!(
         plugin.pending.last(),
-        Some(DebugCommand::Disassemble(BreakpointSpec::Source {
+        Some(DebugCommand::Disassemble(CodeLocation::Source {
             line: 42,
             ..
         }))
@@ -524,7 +525,7 @@ fn toolbar_height_is_stable_across_status_pending_and_error_changes() {
         plugin.command_pending = true;
         plugin.snapshot.active = true;
         plugin.snapshot.target_state = crate::model::TargetState::Halted {
-            reason: "Breakpoint(Hardware)".to_owned(),
+            reason: HaltReason::HardwareBreakpoint,
         };
         plugin.snapshot.pc = Some(0x0800_1234);
         plugin.snapshot.last_error =
@@ -541,18 +542,17 @@ fn toolbar_height_is_stable_across_status_pending_and_error_changes() {
 
 #[test]
 fn status_labels_the_actual_step_execution_method() {
-    // 文案随界面语言变化，这里固定为中文，避免默认语言调整后测试失效。
-    crate::i18n::set_lang(crate::i18n::Lang::Zh);
-
-    assert_eq!(step_method_label(None), "步进: —");
-    assert_eq!(
-        step_method_label(Some(crate::model::StepExecutionMethod::SingleStep)),
-        "步进: SingleStep"
-    );
-    assert_eq!(
-        step_method_label(Some(crate::model::StepExecutionMethod::HardwareBreakpoint)),
-        "步进: 硬件断点加速"
-    );
+    crate::i18n::with_lang(crate::i18n::Lang::Zh, || {
+        assert_eq!(step_method_label(None), "步进: —");
+        assert_eq!(
+            step_method_label(Some(crate::model::StepExecutionMethod::SingleStep)),
+            "步进: SingleStep"
+        );
+        assert_eq!(
+            step_method_label(Some(crate::model::StepExecutionMethod::HardwareBreakpoint)),
+            "步进: 硬件断点加速"
+        );
+    });
 }
 
 #[test]
@@ -710,7 +710,8 @@ fn focusing_a_breakpoint_opens_its_resolved_source() {
         address: Some(0x0800_0120),
         enabled: true,
         verified: true,
-        message: None,
+        status: BreakpointStatus::Installed,
+        relocation: None,
         resolved_source: Some(SourceLocationView {
             path: "/build/fw/src/main.c".to_owned(),
             line: Some(21),
