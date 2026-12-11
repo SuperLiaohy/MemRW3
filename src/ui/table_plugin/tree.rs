@@ -21,6 +21,7 @@ pub struct TableLeaf {
     pub edit_buffer: String,
     pub refresh_hz: u32,
     last_value_update: Option<Instant>,
+    last_seen_version: u64,
 }
 
 pub struct TableNode {
@@ -67,6 +68,7 @@ impl TableNode {
                 edit_buffer: String::new(),
                 refresh_hz: default_refresh_hz(),
                 last_value_update: None,
+                last_seen_version: 0,
             }
         });
         let children = candidate
@@ -138,6 +140,7 @@ impl TableNode {
                     edit_buffer: String::new(),
                     refresh_hz: saved_leaf.refresh_hz.clamp(1, 60),
                     last_value_update: None,
+                    last_seen_version: 0,
                 })
             }
             None => None,
@@ -233,6 +236,35 @@ impl TableNode {
         }
     }
 
+    pub fn collect_enabled_bindings(&self, bindings: &mut Vec<BindingId>) {
+        if let Some(leaf) = &self.leaf
+            && leaf.enabled
+        {
+            bindings.push(leaf.binding_id);
+        }
+        for child in &self.children {
+            child.collect_enabled_bindings(bindings);
+        }
+    }
+
+    pub fn live_name<'a>(&'a self, pool: &'a VariablePool) -> &'a str {
+        if let Some(leaf) = &self.leaf
+            && let Some(variable) = pool.get(leaf.variable_id)
+        {
+            return variable.name.as_str();
+        }
+        self.source_name.as_str()
+    }
+
+    pub fn live_address(&self, pool: &VariablePool) -> u64 {
+        if let Some(leaf) = &self.leaf
+            && let Some(variable) = pool.get(leaf.variable_id)
+        {
+            return variable.address;
+        }
+        self.source_address
+    }
+
     pub fn update_values(
         &mut self,
         pool: &VariablePool,
@@ -247,14 +279,17 @@ impl TableNode {
                     .is_none_or(|last_update| last_update.elapsed() >= interval);
                 if due {
                     if let Some(variable) = pool.get(leaf.variable_id) {
-                        let latest = variable.latest.load().map(|(_, raw)| raw).or_else(|| {
-                            frame_data
-                                .get(&leaf.variable_id)
-                                .and_then(|samples| samples.last())
-                                .map(|(_, raw)| *raw)
-                        });
-                        if let Some(raw) = latest {
-                            formatter(&raw, &variable.ext_type, &mut leaf.current_value);
+                        if let Some((version, raw)) = variable.latest.load() {
+                            if version > leaf.last_seen_version {
+                                leaf.last_seen_version = version;
+                                formatter(&raw, &variable.ext_type, &mut leaf.current_value);
+                                leaf.last_value_update = Some(Instant::now());
+                            }
+                        } else if let Some((_, raw)) = frame_data
+                            .get(&leaf.variable_id)
+                            .and_then(|samples| samples.last())
+                        {
+                            formatter(raw, &variable.ext_type, &mut leaf.current_value);
                             leaf.last_value_update = Some(Instant::now());
                         }
                     }
@@ -271,14 +306,16 @@ impl TableNode {
             leaf.current_value.clear();
             leaf.current_value.push_str("--");
             leaf.last_value_update = None;
+            // Preserve `last_seen_version` so already-consumed seqlock snapshots
+            // cannot resurrect on the next update frame before a fresh write arrives.
         }
         for child in &mut self.children {
             child.reset_values();
         }
     }
 
-    pub fn matches_root(&self, candidate: &VariableCandidate) -> bool {
-        self.source_name == candidate.name && self.source_address == candidate.address
+    pub fn matches_root(&self, candidate: &VariableCandidate, pool: &VariablePool) -> bool {
+        self.live_name(pool) == candidate.name && self.live_address(pool) == candidate.address
     }
 }
 
@@ -484,5 +521,50 @@ mod tests {
                 .sum::<usize>(),
             1
         );
+    }
+
+    #[test]
+    fn reset_values_does_not_resurrect_stale_latest_value() {
+        let candidate = leaf("value", 0x2000_0000);
+        let mut pool = VariablePool::default();
+        let mut next_id = 0;
+        let mut root =
+            TableNode::from_candidate(&candidate, "value".to_owned(), &mut pool, &mut next_id)
+                .unwrap();
+        let variable_id = root.leaf.as_ref().unwrap().variable_id;
+        let formatter = |raw: &[u8], _: &ExtendType, output: &mut String| {
+            *output = raw[0].to_string();
+        };
+
+        pool.get(variable_id).unwrap().latest.store([42; 8]);
+        root.update_values(&pool, &FrameData::default(), formatter);
+        assert_eq!(root.leaf.as_ref().unwrap().current_value, "42");
+
+        // Reset clears display without resetting `last_seen_version`; the old
+        // snapshot must NOT reappear until a newer write arrives.
+        root.reset_values();
+        assert_eq!(root.leaf.as_ref().unwrap().current_value, "--");
+        root.update_values(&pool, &FrameData::default(), formatter);
+        assert_eq!(root.leaf.as_ref().unwrap().current_value, "--");
+
+        pool.get(variable_id).unwrap().latest.store([99; 8]);
+        root.update_values(&pool, &FrameData::default(), formatter);
+        assert_eq!(root.leaf.as_ref().unwrap().current_value, "99");
+    }
+
+    #[test]
+    fn live_address_reflects_pool_updates_after_retrace() {
+        let candidate = leaf("sensor", 0x2000_0010);
+        let mut pool = VariablePool::default();
+        let mut next_id = 0;
+        let root =
+            TableNode::from_candidate(&candidate, "sensor".to_owned(), &mut pool, &mut next_id)
+                .unwrap();
+        let var_id = root.leaf.as_ref().unwrap().variable_id;
+        pool.get_mut(var_id).unwrap().address = 0x2000_0040;
+
+        assert_eq!(root.live_address(&pool), 0x2000_0040);
+        assert!(root.matches_root(&leaf("sensor", 0x2000_0040), &pool));
+        assert!(!root.matches_root(&leaf("sensor", 0x2000_0010), &pool));
     }
 }

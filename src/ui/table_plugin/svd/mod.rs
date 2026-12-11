@@ -5,6 +5,47 @@ use svd_parser::svd::{
     Access, ClusterInfo, FieldInfo, MaybeArray, PeripheralInfo, RegisterCluster, RegisterInfo,
 };
 
+use crate::tr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvdAccess {
+    ReadOnly,
+    WriteOnly,
+    ReadWrite,
+    WriteOnce,
+    ReadWriteOnce,
+}
+
+impl SvdAccess {
+    pub fn from_svd(access: Access) -> Self {
+        match access {
+            Access::ReadOnly => Self::ReadOnly,
+            Access::WriteOnly => Self::WriteOnly,
+            Access::ReadWrite => Self::ReadWrite,
+            Access::WriteOnce => Self::WriteOnce,
+            Access::ReadWriteOnce => Self::ReadWriteOnce,
+        }
+    }
+
+    pub const fn can_read(self) -> bool {
+        !matches!(self, Self::WriteOnly | Self::WriteOnce)
+    }
+
+    pub const fn can_write(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WriteOnly => "write-only",
+            Self::ReadWrite => "read-write",
+            Self::WriteOnce => "write-once",
+            Self::ReadWriteOnce => "read-writeOnce",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SvdTree {
     pub device_name: String,
@@ -25,7 +66,7 @@ pub struct SvdRegister {
     pub description: Option<String>,
     pub address: u64,
     pub size_bits: Option<u32>,
-    pub access: Option<String>,
+    pub access: Option<SvdAccess>,
     pub reset_value: Option<u64>,
     pub fields: Vec<SvdField>,
 }
@@ -36,13 +77,24 @@ pub struct SvdField {
     pub description: Option<String>,
     pub bit_offset: u32,
     pub bit_width: u32,
-    pub access: Option<String>,
+    pub access: Option<SvdAccess>,
 }
 
 pub fn load_svd(path: &Path) -> Result<SvdTree> {
-    let xml = std::fs::read_to_string(path)
-        .with_context(|| format!("读取 SVD 失败: {}", path.display()))?;
-    parse_svd(&xml).with_context(|| format!("解析 SVD 失败: {}", path.display()))
+    let xml = std::fs::read_to_string(path).with_context(|| {
+        tr!(
+            "读取 SVD 失败: {}",
+            "Failed to read SVD: {}",
+            path.display()
+        )
+    })?;
+    parse_svd(&xml).with_context(|| {
+        tr!(
+            "解析 SVD 失败: {}",
+            "Failed to parse SVD: {}",
+            path.display()
+        )
+    })
 }
 
 pub fn parse_svd(xml: &str) -> Result<SvdTree> {
@@ -132,7 +184,16 @@ fn collect_cluster(
 ) -> Result<()> {
     let address = parent_address
         .checked_add(u64::from(cluster.address_offset))
-        .ok_or_else(|| anyhow::anyhow!("寄存器簇 {} 地址溢出", cluster.name))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}",
+                tr!(
+                    "寄存器簇 {} 地址溢出",
+                    "Address overflow for register cluster {}",
+                    cluster.name
+                )
+            )
+        })?;
     let prefix = format!("{prefix}{}.", cluster.name);
     collect_registers(&cluster.children, address, &prefix, output)
 }
@@ -144,7 +205,16 @@ fn convert_register(
 ) -> Result<SvdRegister> {
     let address = base_address
         .checked_add(u64::from(register.address_offset))
-        .ok_or_else(|| anyhow::anyhow!("寄存器 {} 地址溢出", register.name))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}",
+                tr!(
+                    "寄存器 {} 地址溢出",
+                    "Address overflow for register {}",
+                    register.name
+                )
+            )
+        })?;
     let mut fields = Vec::new();
     if let Some(source_fields) = &register.fields {
         for field in source_fields {
@@ -167,7 +237,7 @@ fn convert_register(
         description: register.description.clone(),
         address,
         size_bits: register.properties.size,
-        access: access_label(register.properties.access),
+        access: register.properties.access.map(SvdAccess::from_svd),
         reset_value: register.properties.reset_value,
         fields,
     })
@@ -179,12 +249,8 @@ fn convert_field(field: &FieldInfo, inherited_access: Option<Access>) -> SvdFiel
         description: field.description.clone(),
         bit_offset: field.bit_offset(),
         bit_width: field.bit_width(),
-        access: access_label(field.access.or(inherited_access)),
+        access: field.access.or(inherited_access).map(SvdAccess::from_svd),
     }
-}
-
-fn access_label(access: Option<Access>) -> Option<String> {
-    access.map(|access| access.as_str().to_owned())
 }
 
 #[cfg(test)]

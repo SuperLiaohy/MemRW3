@@ -1,6 +1,5 @@
 use super::*;
 
-use crate::model::RegisterReadResult;
 use crate::probe::{ProbeCommand, ProbeEvent, WriteKind};
 use crate::tr;
 use crate::ui::plugin::ToastLevel;
@@ -190,13 +189,10 @@ impl MemRW3App {
                     request_id,
                     results,
                 } => {
-                    let _ = request_id;
-                    self.register_sequence = self.register_sequence.wrapping_add(1);
+                    self.register_sequence = self.register_sequence.wrapping_add(1).max(1);
                     let sequence = self.register_sequence;
-                    for (id, value) in results {
-                        self.register_data
-                            .insert(id, RegisterReadResult { sequence, value });
-                    }
+                    self.register_data
+                        .record_batch(request_id, sequence, results);
                 }
                 ProbeEvent::LinkLost(error) => {
                     self.session.set_running(false);

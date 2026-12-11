@@ -1,6 +1,6 @@
 use super::*;
 
-use super::super::svd::{SvdField, SvdPeripheral, SvdRegister};
+use super::super::svd::{SvdAccess, SvdField, SvdPeripheral, SvdRegister};
 use crate::model::RegisterWriteRequest;
 use crate::ui::plugin::ToastLevel;
 use crate::ui::theme;
@@ -8,7 +8,6 @@ use eframe::egui::{self, RichText, Ui};
 
 pub(crate) fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<PluginAction> {
     let mut actions = Vec::new();
-    state.poll();
     if state.task.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(50));
     }
@@ -36,6 +35,7 @@ pub(crate) fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<Pl
                     .pick_file()
             {
                 state.load_path(path);
+                ui.ctx().request_repaint();
             }
             if ui
                 .add_enabled(
@@ -107,6 +107,7 @@ pub(crate) fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<Pl
     let query = state.active_search.as_str();
     let view_generation = (state.generation, state.collapse_generation);
     let registers = &mut state.registers;
+    let mut active_changed = false;
     egui::ScrollArea::vertical()
         .id_salt(("svd_scroll", state.generation))
         .auto_shrink([false, false])
@@ -120,16 +121,26 @@ pub(crate) fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<Pl
                     .id_salt((view_generation, "peripheral", peripheral_index))
                     .default_open(false)
                     .show(ui, |ui| {
-                        for (register_index, register) in peripheral.registers.iter().enumerate() {
-                            render_register(
+                        let Some(peripheral_runtimes) = registers.get_mut(peripheral_index) else {
+                            return;
+                        };
+                        for (register_index, (register, runtime)) in peripheral
+                            .registers
+                            .iter()
+                            .zip(peripheral_runtimes.iter_mut())
+                            .enumerate()
+                        {
+                            if render_register(
                                 ui,
                                 view_generation,
                                 peripheral_index,
                                 register_index,
                                 register,
-                                registers,
+                                runtime,
                                 &mut actions,
-                            );
+                            ) {
+                                active_changed = true;
+                            }
                         }
                     });
                 if let Some(description) = &peripheral.description {
@@ -137,6 +148,9 @@ pub(crate) fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<Pl
                 }
             }
         });
+    if active_changed {
+        state.rebuild_active_registers();
+    }
     actions
 }
 
@@ -146,15 +160,12 @@ fn render_register(
     peripheral_index: usize,
     register_index: usize,
     register: &SvdRegister,
-    registers: &mut HashMap<(usize, usize), RegisterRuntime>,
+    runtime: &mut RegisterRuntime,
     actions: &mut Vec<PluginAction>,
-) {
-    let runtime = registers
-        .entry((peripheral_index, register_index))
-        .or_default();
+) -> bool {
     let metadata = [
         register.size_bits.map(|size| format!("{size}-bit")),
-        register.access.clone(),
+        register.access.map(|access| access.label().to_owned()),
         register
             .reset_value
             .map(|value| format!("reset=0x{value:X}")),
@@ -165,14 +176,17 @@ fn render_register(
     .join(" · ");
     let readable = register_is_readable(register);
     let writable = register_is_writable(register);
-    if !readable {
+    let mut toggled = false;
+    if !readable && runtime.enabled {
         runtime.enabled = false;
+        toggled = true;
     }
     let id = ui.make_persistent_id((generation, "register", peripheral_index, register_index));
     let (_, header_response, _) =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
             .show_header(ui, |ui| {
-                ui.add_enabled(readable, egui::Checkbox::without_text(&mut runtime.enabled))
+                let checkbox = ui
+                    .add_enabled(readable, egui::Checkbox::without_text(&mut runtime.enabled))
                     .on_hover_text(if readable {
                         tr!(
                             "勾选后按设定频率读取",
@@ -181,6 +195,9 @@ fn render_register(
                     } else {
                         tr!("该寄存器不可读", "This register is not readable")
                     });
+                if checkbox.changed() {
+                    toggled = true;
+                }
                 ui.label(
                     RichText::new(format!("{}  0x{:08X}", register.name, register.address))
                         .monospace()
@@ -229,6 +246,7 @@ fn render_register(
     if let Some(description) = &register.description {
         header_response.response.on_hover_text(description);
     }
+    toggled
 }
 
 fn render_register_write(
@@ -284,7 +302,7 @@ fn render_field(ui: &mut Ui, field: &SvdField) {
     } else {
         format!("[{high}:{}]", field.bit_offset)
     };
-    let access = field.access.as_deref().unwrap_or("inherited");
+    let access = field.access.map(SvdAccess::label).unwrap_or("inherited");
     let response = ui.label(
         RichText::new(format!("  {bits:<9} {:<24} {access}", field.name))
             .monospace()

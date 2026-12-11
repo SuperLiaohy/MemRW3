@@ -106,6 +106,23 @@ impl MemRWPlugin for TablePluginState {
         )
     }
 
+    fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
+        if !enabled {
+            self.svd.clear_in_flight();
+        }
+        let mut bindings = Vec::new();
+        for root in &self.roots {
+            root.collect_enabled_bindings(&mut bindings);
+        }
+        bindings
+            .into_iter()
+            .map(|binding_id| PluginAction::SetVariableEnabled {
+                binding_id,
+                enabled,
+            })
+            .collect()
+    }
+
     fn reset_data(&mut self) {
         for root in &mut self.roots {
             root.reset_values();
@@ -168,7 +185,11 @@ impl MemRWPlugin for TablePluginState {
             return Ok(false);
         }
         let candidate = candidate()?;
-        if self.roots.iter().any(|root| root.matches_root(&candidate)) {
+        if self
+            .roots
+            .iter()
+            .any(|root| root.matches_root(&candidate, pool))
+        {
             return Err(tr!(
                 "{} 已添加到 Table",
                 "{} is already added to Table.",
@@ -191,7 +212,11 @@ impl MemRWPlugin for TablePluginState {
         candidate: VariableCandidate,
         pool: &mut VariablePool,
     ) -> Result<bool, String> {
-        if self.roots.iter().any(|root| root.matches_root(&candidate)) {
+        if self
+            .roots
+            .iter()
+            .any(|root| root.matches_root(&candidate, pool))
+        {
             return Err(tr!(
                 "{} 已添加到 Table",
                 "{} is already added to Table.",
@@ -259,7 +284,7 @@ impl MemRWPlugin for TablePluginState {
         }
         self.svd.set_saved_registers(svd_registers);
         if let Some(path) = svd_path.filter(|path| !path.is_empty()) {
-            self.svd.load_path(PathBuf::from(path));
+            self.svd.queue_load_path(PathBuf::from(path));
         }
         Ok(())
     }
@@ -377,97 +402,111 @@ fn render_node(
     errors: &mut Vec<String>,
 ) -> bool {
     let mut remove = false;
-    ui.horizontal(|ui| {
-        ui.add_space(depth as f32 * 16.0);
-        if node.children.is_empty() {
-            ui.add_space(20.0);
-        } else if ui
-            .small_button(if node.expanded { "▼" } else { "▶" })
-            .clicked()
-        {
-            node.expanded = !node.expanded;
-        }
-
-        if let Some(leaf) = &mut node.leaf {
-            let response = ui.checkbox(&mut leaf.enabled, "");
-            if response.changed() {
-                enabled_changes.push((leaf.binding_id, leaf.enabled));
-            }
-        } else {
-            let (symbol, enabled) = match node.check_state() {
-                CheckState::All => ("☑", true),
-                CheckState::Partial => ("▣", true),
-                CheckState::None => ("☐", true),
-                CheckState::Unavailable => ("—", false),
-            };
-            if ui
-                .add_enabled(enabled, egui::Button::new(symbol).frame(false))
+    ui.push_id(node.id, |ui| {
+        ui.horizontal(|ui| {
+            ui.add_space(depth as f32 * 16.0);
+            if node.children.is_empty() {
+                ui.add_space(20.0);
+            } else if ui
+                .small_button(if node.expanded { "▼" } else { "▶" })
                 .clicked()
             {
-                let target = node.check_state() != CheckState::All;
-                node.set_enabled_recursive(target, enabled_changes);
+                node.expanded = !node.expanded;
             }
-        }
 
-        let name_response = ui.add_sized(
-            [180.0 - (depth as f32 * 8.0).min(80.0), 20.0],
-            egui::Label::new(&node.label).truncate(),
-        );
-        name_response.on_hover_text(format!(
-            "{} @ 0x{:X}",
-            node.source_name, node.source_address
-        ));
-
-        if let Some(leaf) = &mut node.leaf {
-            ui.add_sized(
-                [135.0, 20.0],
-                egui::Label::new(RichText::new(&leaf.current_value).monospace().size(11.0))
-                    .truncate(),
-            );
-            ui.add_sized(
-                [REFRESH_COL_WIDTH, 20.0],
-                egui::DragValue::new(&mut leaf.refresh_hz)
-                    .range(1..=60)
-                    .speed(1)
-                    .suffix(" Hz"),
-            )
-            .on_hover_text(tr!(
-                "仅控制 Table 当前值文本的刷新频率，不改变底层采集率",
-                "Only controls how often the Table current-value text refreshes; it does not change the underlying acquisition rate."
-            ));
-            ui.add(
-                egui::TextEdit::singleline(&mut leaf.edit_buffer)
-                    .id(egui::Id::new(("table_write", node.id)))
-                    .desired_width(72.0)
-                    .font(egui::TextStyle::Monospace),
-            );
-            if ui.small_button(tr!("写", "Write")).clicked() {
-                if let Some(variable) = pool.get(leaf.variable_id) {
-                    match validate_write(&leaf.edit_buffer, &variable.ext_type) {
-                        Ok(value) => pending_writes.push((leaf.variable_id, value)),
-                        Err(error) => errors.push(error),
-                    }
+            if let Some(leaf) = &mut node.leaf {
+                let response = ui.checkbox(&mut leaf.enabled, "");
+                if response.changed() {
+                    enabled_changes.push((leaf.binding_id, leaf.enabled));
+                }
+            } else {
+                let (symbol, enabled) = match node.check_state() {
+                    CheckState::All => ("☑", true),
+                    CheckState::Partial => ("▣", true),
+                    CheckState::None => ("☐", true),
+                    CheckState::Unavailable => ("—", false),
+                };
+                if ui
+                    .add_enabled(enabled, egui::Button::new(symbol).frame(false))
+                    .clicked()
+                {
+                    let target = node.check_state() != CheckState::All;
+                    node.set_enabled_recursive(target, enabled_changes);
                 }
             }
-        } else {
-            ui.add_sized(
-                [135.0, 20.0],
-                egui::Label::new(
-                    RichText::new(tr!("{} 个变量", "{} variables", node.leaf_count()))
-                        .size(10.5)
-                        .color(theme::muted_text(ui)),
-                ),
-            );
-            ui.add_space(REFRESH_COL_WIDTH);
-        }
 
-        if is_root
-            && ui
-                .small_button(RichText::new(tr!("删除", "Delete")).color(theme::danger_text(ui)))
-                .clicked()
-        {
-            remove = true;
-        }
+            let hover_text = if let Some(leaf) = &node.leaf
+                && let Some(variable) = pool.get(leaf.variable_id)
+            {
+                format!(
+                    "{} ({}) @ 0x{:X}",
+                    variable.name,
+                    variable.ext_type.label(),
+                    variable.address
+                )
+            } else {
+                format!("{} @ 0x{:X}", node.live_name(pool), node.live_address(pool))
+            };
+            let name_response = ui.add_sized(
+                [180.0 - (depth as f32 * 8.0).min(80.0), 20.0],
+                egui::Label::new(&node.label).truncate(),
+            );
+            name_response.on_hover_text(hover_text);
+
+            if let Some(leaf) = &mut node.leaf {
+                ui.add_sized(
+                    [135.0, 20.0],
+                    egui::Label::new(RichText::new(&leaf.current_value).monospace().size(11.0))
+                        .truncate(),
+                );
+                ui.add_sized(
+                    [REFRESH_COL_WIDTH, 20.0],
+                    egui::DragValue::new(&mut leaf.refresh_hz)
+                        .range(1..=60)
+                        .speed(1)
+                        .suffix(" Hz"),
+                )
+                .on_hover_text(tr!(
+                    "仅控制 Table 当前值文本的刷新频率，不改变底层采集率",
+                    "Only controls how often the Table current-value text refreshes; it does not change the underlying acquisition rate."
+                ));
+                let edit_response = ui.add(
+                    egui::TextEdit::singleline(&mut leaf.edit_buffer)
+                        .id(egui::Id::new(("table_write", node.id)))
+                        .desired_width(72.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+                let submit = ui.small_button(tr!("写", "Write")).clicked()
+                    || (edit_response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                if submit {
+                    if let Some(variable) = pool.get(leaf.variable_id) {
+                        match validate_write(&leaf.edit_buffer, &variable.ext_type) {
+                            Ok(value) => pending_writes.push((leaf.variable_id, value)),
+                            Err(error) => errors.push(error),
+                        }
+                    }
+                }
+            } else {
+                ui.add_sized(
+                    [135.0, 20.0],
+                    egui::Label::new(
+                        RichText::new(tr!("{} 个变量", "{} variables", node.leaf_count()))
+                            .size(10.5)
+                            .color(theme::muted_text(ui)),
+                    ),
+                );
+                ui.add_space(REFRESH_COL_WIDTH);
+            }
+
+            if is_root
+                && ui
+                    .small_button(RichText::new(tr!("删除", "Delete")).color(theme::danger_text(ui)))
+                    .clicked()
+            {
+                remove = true;
+            }
+        });
     });
 
     if node.expanded {
@@ -487,46 +526,79 @@ fn render_node(
     remove
 }
 
+fn parse_unsigned_radix(input: &str) -> Result<u64, std::num::ParseIntError> {
+    if let Some(hex) = input
+        .strip_prefix("0x")
+        .or_else(|| input.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+    } else {
+        input.parse::<u64>()
+    }
+}
+
+fn parse_signed_radix(input: &str) -> Result<i64, std::num::ParseIntError> {
+    if let Some(hex) = input
+        .strip_prefix("0x")
+        .or_else(|| input.strip_prefix("0X"))
+    {
+        i64::from_str_radix(hex, 16)
+    } else if let Some(hex) = input
+        .strip_prefix("-0x")
+        .or_else(|| input.strip_prefix("-0X"))
+    {
+        i64::from_str_radix(&format!("-{hex}"), 16)
+    } else {
+        input.parse::<i64>()
+    }
+}
+
 fn validate_write(input: &str, ext_type: &ExtendType) -> Result<u64, String> {
     let value = input.trim();
     if value.is_empty() {
         return Err(tr!("请输入值", "Please enter a value.").to_owned());
     }
     match ext_type {
-        ExtendType::U8 => value
-            .parse::<u8>()
+        ExtendType::U8 => parse_unsigned_radix(value)
+            .ok()
+            .and_then(|v| u8::try_from(v).ok())
             .map(u64::from)
-            .map_err(|_| tr!("超出 u8 范围 (0-255)", "Out of u8 range (0-255)").to_owned()),
-        ExtendType::I8 => value
-            .parse::<i8>()
-            .map(|value| value as u64)
-            .map_err(|_| tr!("超出 i8 范围 (-128~127)", "Out of i8 range (-128..127)").to_owned()),
-        ExtendType::U16 => value
-            .parse::<u16>()
+            .ok_or_else(|| tr!("超出 u8 范围 (0-255)", "Out of u8 range (0-255)").to_owned()),
+        ExtendType::I8 => parse_signed_radix(value)
+            .ok()
+            .and_then(|v| i8::try_from(v).ok())
+            .map(|v| v as u64)
+            .ok_or_else(|| {
+                tr!("超出 i8 范围 (-128~127)", "Out of i8 range (-128..127)").to_owned()
+            }),
+        ExtendType::U16 => parse_unsigned_radix(value)
+            .ok()
+            .and_then(|v| u16::try_from(v).ok())
             .map(u64::from)
-            .map_err(|_| tr!("超出 u16 范围", "Out of u16 range").to_owned()),
-        ExtendType::I16 => value
-            .parse::<i16>()
-            .map(|value| value as u64)
-            .map_err(|_| tr!("超出 i16 范围", "Out of i16 range").to_owned()),
-        ExtendType::U32 => value
-            .parse::<u32>()
+            .ok_or_else(|| tr!("超出 u16 范围", "Out of u16 range").to_owned()),
+        ExtendType::I16 => parse_signed_radix(value)
+            .ok()
+            .and_then(|v| i16::try_from(v).ok())
+            .map(|v| v as u64)
+            .ok_or_else(|| tr!("超出 i16 范围", "Out of i16 range").to_owned()),
+        ExtendType::U32 => parse_unsigned_radix(value)
+            .ok()
+            .and_then(|v| u32::try_from(v).ok())
             .map(u64::from)
-            .map_err(|_| tr!("超出 u32 范围", "Out of u32 range").to_owned()),
-        ExtendType::I32 => value
-            .parse::<i32>()
-            .map(|value| value as u64)
-            .map_err(|_| tr!("超出 i32 范围", "Out of i32 range").to_owned()),
-        ExtendType::U64 => value
-            .parse::<u64>()
+            .ok_or_else(|| tr!("超出 u32 范围", "Out of u32 range").to_owned()),
+        ExtendType::I32 => parse_signed_radix(value)
+            .ok()
+            .and_then(|v| i32::try_from(v).ok())
+            .map(|v| v as u64)
+            .ok_or_else(|| tr!("超出 i32 范围", "Out of i32 range").to_owned()),
+        ExtendType::U64 => parse_unsigned_radix(value)
             .map_err(|_| tr!("超出 u64 范围", "Out of u64 range").to_owned()),
-        ExtendType::I64 => value
-            .parse::<i64>()
-            .map(|value| value as u64)
+        ExtendType::I64 => parse_signed_radix(value)
+            .map(|v| v as u64)
             .map_err(|_| tr!("超出 i64 范围", "Out of i64 range").to_owned()),
         ExtendType::Float => value
             .parse::<f32>()
-            .map(|value| u64::from(value.to_bits()))
+            .map(|v| u64::from(v.to_bits()))
             .map_err(|_| tr!("无效的 float", "Invalid float").to_owned()),
         ExtendType::Double => value
             .parse::<f64>()
@@ -551,14 +623,82 @@ fn format_value_into(data: &[u8], ext_type: &ExtendType, output: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SavedTablePayload, validate_write};
+    use super::{SavedTablePayload, TablePluginState, validate_write};
     use crate::dwarf::types::ExtendType;
+    use crate::model::VariablePool;
+    use crate::ui::plugin::{MemRWPlugin, PluginAction, VariableCandidate};
 
     #[test]
-    fn validates_integer_write_ranges() {
+    fn validates_integer_write_ranges_and_hex_inputs() {
         assert_eq!(validate_write("255", &ExtendType::U8), Ok(255));
+        assert_eq!(validate_write("0xFF", &ExtendType::U8), Ok(255));
         assert!(validate_write("256", &ExtendType::U8).is_err());
+        assert!(validate_write("0x100", &ExtendType::U8).is_err());
         assert_eq!(validate_write("-1", &ExtendType::I8), Ok(u64::MAX));
+        assert_eq!(
+            validate_write("-0x80", &ExtendType::I8),
+            Ok((-128_i8) as u64)
+        );
+        assert_eq!(
+            validate_write("0x1234ABCD", &ExtendType::U32),
+            Ok(0x1234_ABCD)
+        );
+    }
+
+    #[test]
+    fn pause_disables_only_checked_leaf_bindings_and_resume_restores_them() {
+        let mut pool = VariablePool::default();
+        let mut state = TablePluginState::default();
+        let candidate = VariableCandidate {
+            label: "root".into(),
+            name: "root".into(),
+            address: 0x2000_0000,
+            ext_type: ExtendType::Other,
+            size: 8,
+            children: vec![
+                VariableCandidate {
+                    label: "a".into(),
+                    name: "root.a".into(),
+                    address: 0x2000_0000,
+                    ext_type: ExtendType::U32,
+                    size: 4,
+                    children: Vec::new(),
+                },
+                VariableCandidate {
+                    label: "b".into(),
+                    name: "root.b".into(),
+                    address: 0x2000_0004,
+                    ext_type: ExtendType::U32,
+                    size: 4,
+                    children: Vec::new(),
+                },
+            ],
+        };
+        state
+            .add_composite_candidate("root".into(), candidate, &mut pool)
+            .unwrap();
+        let binding_a = state.roots[0].children[0].leaf.as_ref().unwrap().binding_id;
+        state.roots[0].children[1].leaf.as_mut().unwrap().enabled = false;
+
+        let pause_actions = state.on_enabled_changed(false);
+        assert_eq!(pause_actions.len(), 1);
+        assert!(matches!(
+            pause_actions[0],
+            PluginAction::SetVariableEnabled {
+                binding_id,
+                enabled: false
+            } if binding_id == binding_a
+        ));
+
+        let resume_actions = state.on_enabled_changed(true);
+        assert_eq!(resume_actions.len(), 1);
+        assert!(matches!(
+            resume_actions[0],
+            PluginAction::SetVariableEnabled {
+                binding_id,
+                enabled: true
+            } if binding_id == binding_a
+        ));
     }
 
     #[test]

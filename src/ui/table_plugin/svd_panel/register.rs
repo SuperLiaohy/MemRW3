@@ -1,79 +1,92 @@
+use std::collections::HashMap;
+
 use super::*;
 
-use super::super::svd::SvdRegister;
+use super::super::svd::{SvdAccess, SvdRegister};
 
-pub(super) fn register_runtimes(tree: &SvdTree) -> HashMap<(usize, usize), RegisterRuntime> {
+pub(super) fn register_runtimes(tree: &SvdTree) -> Vec<Vec<RegisterRuntime>> {
     tree.peripherals
         .iter()
-        .enumerate()
-        .flat_map(|(peripheral_index, peripheral)| {
+        .map(|peripheral| {
             peripheral
                 .registers
                 .iter()
-                .enumerate()
-                .map(move |(register_index, _)| {
-                    (
-                        (peripheral_index, register_index),
-                        RegisterRuntime::default(),
-                    )
-                })
+                .map(|_| RegisterRuntime::default())
+                .collect()
         })
         .collect()
 }
 
+pub(super) fn rebuild_active_registers(
+    tree: &SvdTree,
+    runtimes: &[Vec<RegisterRuntime>],
+) -> Vec<(usize, usize)> {
+    let mut active = Vec::new();
+    for (peripheral_index, (peripheral, peripheral_runtimes)) in
+        tree.peripherals.iter().zip(runtimes.iter()).enumerate()
+    {
+        for (register_index, (register, runtime)) in peripheral
+            .registers
+            .iter()
+            .zip(peripheral_runtimes.iter())
+            .enumerate()
+        {
+            if runtime.enabled && register_is_readable(register) {
+                active.push((peripheral_index, register_index));
+            }
+        }
+    }
+    active
+}
+
 pub(super) fn apply_saved_settings(
     tree: &SvdTree,
-    runtimes: &mut HashMap<(usize, usize), RegisterRuntime>,
+    runtimes: &mut [Vec<RegisterRuntime>],
     settings: &[SavedSvdRegister],
-) {
+) -> Vec<(usize, usize)> {
+    if settings.is_empty() {
+        return rebuild_active_registers(tree, runtimes);
+    }
+    let mut index_by_key: HashMap<(&str, &str, u64), (usize, usize)> = HashMap::new();
+    for (peripheral_index, peripheral) in tree.peripherals.iter().enumerate() {
+        for (register_index, register) in peripheral.registers.iter().enumerate() {
+            index_by_key.insert(
+                (
+                    peripheral.name.as_str(),
+                    register.name.as_str(),
+                    register.address,
+                ),
+                (peripheral_index, register_index),
+            );
+        }
+    }
     for setting in settings {
-        let Some((peripheral_index, peripheral)) = tree
-            .peripherals
-            .iter()
-            .enumerate()
-            .find(|(_, peripheral)| peripheral.name == setting.peripheral_name)
-        else {
+        let Some(&(peripheral_index, register_index)) = index_by_key.get(&(
+            setting.peripheral_name.as_str(),
+            setting.register_name.as_str(),
+            setting.address,
+        )) else {
             continue;
         };
-        let Some((register_index, register)) =
-            peripheral
-                .registers
-                .iter()
-                .enumerate()
-                .find(|(_, register)| {
-                    register.name == setting.register_name && register.address == setting.address
-                })
-        else {
-            continue;
-        };
-        if let Some(runtime) = runtimes.get_mut(&(peripheral_index, register_index)) {
+        let register = &tree.peripherals[peripheral_index].registers[register_index];
+        if let Some(runtime) = runtimes
+            .get_mut(peripheral_index)
+            .and_then(|regs| regs.get_mut(register_index))
+        {
             runtime.enabled = setting.enabled && register_is_readable(register);
             runtime.read_hz = setting.read_hz.clamp(MIN_REGISTER_HZ, MAX_REGISTER_HZ);
             runtime.last_request = None;
         }
     }
-}
-
-pub(super) fn register_access(register: &SvdRegister) -> String {
-    register
-        .access
-        .as_deref()
-        .unwrap_or("read-write")
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+    rebuild_active_registers(tree, runtimes)
 }
 
 pub(super) fn register_is_readable(register: &SvdRegister) -> bool {
-    !matches!(
-        register_access(register).as_str(),
-        "writeonly" | "writeonce"
-    )
+    register.access.unwrap_or(SvdAccess::ReadWrite).can_read()
 }
 
 pub(super) fn register_is_writable(register: &SvdRegister) -> bool {
-    register_access(register) != "readonly"
+    register.access.unwrap_or(SvdAccess::ReadWrite).can_write()
 }
 
 use crate::model::RegisterWidth;

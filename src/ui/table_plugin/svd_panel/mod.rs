@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -64,9 +63,9 @@ impl Default for RegisterRuntime {
     }
 }
 
-#[derive(Default)]
 pub struct SvdPanelState {
     path: Option<PathBuf>,
+    pending_load_path: Option<PathBuf>,
     tree: Option<SvdTree>,
     task: Option<SvdLoadTask>,
     error: Option<String>,
@@ -74,19 +73,51 @@ pub struct SvdPanelState {
     active_search: String,
     generation: u64,
     collapse_generation: u64,
-    registers: HashMap<(usize, usize), RegisterRuntime>,
+    registers: Vec<Vec<RegisterRuntime>>,
+    active_registers: Vec<(usize, usize)>,
     pending_settings: Vec<SavedSvdRegister>,
+    next_read_request_id: u64,
+    in_flight_request_id: Option<u64>,
+}
+
+impl Default for SvdPanelState {
+    fn default() -> Self {
+        Self {
+            path: None,
+            pending_load_path: None,
+            tree: None,
+            task: None,
+            error: None,
+            search_input: String::new(),
+            active_search: String::new(),
+            generation: 0,
+            collapse_generation: 0,
+            registers: Vec::new(),
+            active_registers: Vec::new(),
+            pending_settings: Vec::new(),
+            next_read_request_id: 1,
+            in_flight_request_id: None,
+        }
+    }
 }
 
 impl SvdPanelState {
     pub fn path(&self) -> Option<&std::path::Path> {
-        self.path.as_deref()
+        self.path.as_deref().or(self.pending_load_path.as_deref())
+    }
+
+    /// Defer spawning the SVD loader thread until the next `update()` tick so
+    /// throwaway plugin instances built during transactional config validation
+    /// never leak background threads.
+    pub fn queue_load_path(&mut self, path: PathBuf) {
+        self.pending_load_path = Some(path);
     }
 
     pub fn load_path(&mut self, path: PathBuf) {
         if self.task.is_some() {
             return;
         }
+        self.pending_load_path = None;
         self.error = None;
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -98,13 +129,31 @@ impl SvdPanelState {
         self.task = Some(SvdLoadTask { receiver });
     }
 
-    fn poll(&mut self) {
+    pub fn clear_in_flight(&mut self) {
+        self.in_flight_request_id = None;
+    }
+
+    fn alloc_read_request_id(&mut self) -> u64 {
+        let id = self.next_read_request_id;
+        self.next_read_request_id = self.next_read_request_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn rebuild_active_registers(&mut self) {
+        if let Some(tree) = &self.tree {
+            self.active_registers = rebuild_active_registers(tree, &self.registers);
+        } else {
+            self.active_registers.clear();
+        }
+    }
+
+    fn poll(&mut self) -> bool {
         let Some(task) = self.task.as_ref() else {
-            return;
+            return false;
         };
         let result = match task.receiver.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => Err(tr!(
                 "SVD 解析线程意外结束",
                 "The SVD parsing thread ended unexpectedly."
@@ -116,13 +165,20 @@ impl SvdPanelState {
             Ok((path, tree)) => {
                 self.registers = register_runtimes(&tree);
                 let pending_settings = std::mem::take(&mut self.pending_settings);
-                apply_saved_settings(&tree, &mut self.registers, &pending_settings);
+                self.active_registers =
+                    apply_saved_settings(&tree, &mut self.registers, &pending_settings);
                 self.path = Some(path);
                 self.tree = Some(tree);
                 self.error = None;
+                self.in_flight_request_id = None;
                 self.generation = self.generation.wrapping_add(1);
+                true
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                self.pending_settings.clear();
+                self.error = Some(error);
+                false
+            }
         }
     }
 
@@ -135,10 +191,7 @@ impl SvdPanelState {
     }
 
     fn selected_register_count(&self) -> usize {
-        self.registers
-            .values()
-            .filter(|runtime| runtime.enabled)
-            .count()
+        self.active_registers.len()
     }
 
     pub fn update(
@@ -148,73 +201,107 @@ impl SvdPanelState {
         hardware_busy: bool,
         egui_ctx: &egui::Context,
     ) -> Vec<PluginAction> {
-        self.poll();
+        let mut actions = Vec::new();
+        if self.task.is_none()
+            && let Some(path) = self.pending_load_path.take()
+        {
+            self.load_path(path);
+        }
+        if self.poll() {
+            actions.push(PluginAction::ClearRegisterCache);
+        }
         if self.task.is_some() {
             egui_ctx.request_repaint_after(Duration::from_millis(50));
         }
         self.apply_results(register_data);
+        if let Some(in_flight) = self.in_flight_request_id
+            && register_data.last_completed_request_id() == Some(in_flight)
+        {
+            self.in_flight_request_id = None;
+        }
         if !connected || hardware_busy {
-            return Vec::new();
+            self.in_flight_request_id = None;
+            return actions;
+        }
+        if self.in_flight_request_id.is_some() {
+            egui_ctx.request_repaint_after(Duration::from_millis(50));
+            return actions;
         }
 
         let now = Instant::now();
         let mut requests = Vec::new();
         let mut next_repaint = None;
         let Some(tree) = &self.tree else {
-            return Vec::new();
+            return actions;
         };
-        for (peripheral_index, peripheral) in tree.peripherals.iter().enumerate() {
-            for (register_index, register) in peripheral.registers.iter().enumerate() {
-                let Some(runtime) = self.registers.get_mut(&(peripheral_index, register_index))
-                else {
+        for &(peripheral_index, register_index) in &self.active_registers {
+            let Some(register) = tree
+                .peripherals
+                .get(peripheral_index)
+                .and_then(|peripheral| peripheral.registers.get(register_index))
+            else {
+                continue;
+            };
+            let Some(runtime) = self
+                .registers
+                .get_mut(peripheral_index)
+                .and_then(|regs| regs.get_mut(register_index))
+            else {
+                continue;
+            };
+            if !runtime.enabled || !register_is_readable(register) {
+                continue;
+            }
+            let interval = register_interval(runtime.read_hz);
+            let remaining = runtime
+                .last_request
+                .and_then(|last| interval.checked_sub(now.saturating_duration_since(last)));
+            if remaining.is_none() {
+                let Ok(width) = register_width(register.size_bits) else {
+                    runtime.value = Some(Err(tr!(
+                        "仅支持 1–64 bit 寄存器",
+                        "Only 1–64 bit registers are supported."
+                    )
+                    .to_owned()));
                     continue;
                 };
-                if !runtime.enabled || !register_is_readable(register) {
-                    continue;
-                }
-                let interval = register_interval(runtime.read_hz);
-                let remaining = runtime
-                    .last_request
-                    .and_then(|last| interval.checked_sub(now.saturating_duration_since(last)));
-                if remaining.is_none() {
-                    let Ok(width) = register_width(register.size_bits) else {
-                        runtime.value = Some(Err(tr!(
-                            "仅支持 1–64 bit 寄存器",
-                            "Only 1–64 bit registers are supported."
-                        )
-                        .to_owned()));
-                        continue;
-                    };
-                    requests.push(RegisterReadRequest {
-                        id: runtime.read_id,
-                        address: register.address,
-                        width,
-                    });
-                    runtime.last_request = Some(now);
-                    next_repaint = min_duration(next_repaint, interval);
-                } else if let Some(remaining) = remaining {
-                    next_repaint = min_duration(next_repaint, remaining);
-                }
+                requests.push(RegisterReadRequest {
+                    id: runtime.read_id,
+                    address: register.address,
+                    width,
+                });
+                runtime.last_request = Some(now);
+                next_repaint = min_duration(next_repaint, interval);
+            } else if let Some(remaining) = remaining {
+                next_repaint = min_duration(next_repaint, remaining);
             }
         }
 
         if let Some(delay) = next_repaint {
             egui_ctx.request_repaint_after(delay.max(Duration::from_millis(1)));
         }
-        if requests.is_empty() {
-            Vec::new()
-        } else {
+        if !requests.is_empty() {
+            let request_id = self.alloc_read_request_id();
+            self.in_flight_request_id = Some(request_id);
             // The follow-up repaint applies results written by the app after this update pass.
             egui_ctx.request_repaint();
-            vec![PluginAction::ReadRegisters { requests }]
+            actions.push(PluginAction::ReadRegisters {
+                request_id,
+                requests,
+            });
         }
+        actions
     }
 
     pub fn reset_values(&mut self) {
-        for runtime in self.registers.values_mut() {
-            runtime.last_request = None;
-            runtime.last_sequence = 0;
-            runtime.value = None;
+        self.in_flight_request_id = None;
+        for peripheral_runtimes in &mut self.registers {
+            for runtime in peripheral_runtimes {
+                runtime.last_request = None;
+                // Keep `last_sequence` intact so stale entries in `RegisterData`
+                // cannot resurrect before a newer probe read completes.
+                runtime.value = None;
+            }
         }
     }
 
@@ -222,36 +309,41 @@ impl SvdPanelState {
         let Some(tree) = &self.tree else {
             return self.pending_settings.clone();
         };
-        tree.peripherals
-            .iter()
-            .enumerate()
-            .flat_map(|(peripheral_index, peripheral)| {
-                peripheral.registers.iter().enumerate().filter_map(
-                    move |(register_index, register)| {
-                        self.registers
-                            .get(&(peripheral_index, register_index))
-                            .map(|runtime| SavedSvdRegister {
-                                peripheral_name: peripheral.name.clone(),
-                                register_name: register.name.clone(),
-                                address: register.address,
-                                enabled: runtime.enabled,
-                                read_hz: runtime.read_hz,
-                            })
-                    },
-                )
-            })
-            .collect()
+        let mut saved = Vec::new();
+        for (peripheral, peripheral_runtimes) in tree.peripherals.iter().zip(self.registers.iter())
+        {
+            for (register, runtime) in peripheral.registers.iter().zip(peripheral_runtimes.iter()) {
+                if runtime.enabled || runtime.read_hz != DEFAULT_REGISTER_HZ {
+                    saved.push(SavedSvdRegister {
+                        peripheral_name: peripheral.name.clone(),
+                        register_name: register.name.clone(),
+                        address: register.address,
+                        enabled: runtime.enabled,
+                        read_hz: runtime.read_hz,
+                    });
+                }
+            }
+        }
+        saved
     }
 
     pub fn set_saved_registers(&mut self, settings: Vec<SavedSvdRegister>) {
         self.pending_settings = settings;
         if let Some(tree) = &self.tree {
-            apply_saved_settings(tree, &mut self.registers, &self.pending_settings);
+            self.active_registers =
+                apply_saved_settings(tree, &mut self.registers, &self.pending_settings);
         }
     }
 
     fn apply_results(&mut self, register_data: &RegisterData) {
-        for runtime in self.registers.values_mut() {
+        for &(peripheral_index, register_index) in &self.active_registers {
+            let Some(runtime) = self
+                .registers
+                .get_mut(peripheral_index)
+                .and_then(|regs| regs.get_mut(register_index))
+            else {
+                continue;
+            };
             let Some(result) = register_data.get(&runtime.read_id) else {
                 continue;
             };

@@ -76,17 +76,24 @@ impl MemRW3App {
                             .duration(Some(Duration::from_secs(3)));
                     }
                 }
-                PluginAction::ReadRegisters { requests } => {
+                PluginAction::ReadRegisters {
+                    request_id,
+                    requests,
+                } => {
                     if requests.is_empty() || !self.session.connected || self.is_flashing() {
+                        self.register_data.mark_completed(request_id);
                         continue;
                     }
-                    let request_id = self.next_request_id();
                     if let Err(error) = self.probe_worker.send(ProbeCommand::ReadRegisters {
                         request_id,
                         requests,
                     }) {
+                        self.register_data.mark_completed(request_id);
                         self.show_plugin_toast(ToastLevel::Error, error);
                     }
+                }
+                PluginAction::ClearRegisterCache => {
+                    self.register_data.clear_results();
                 }
                 PluginAction::WriteRegister { request } => {
                     if !self.session.connected {

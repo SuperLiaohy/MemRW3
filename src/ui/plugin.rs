@@ -70,8 +70,10 @@ pub enum PluginAction {
         value: u64,
     },
     ReadRegisters {
+        request_id: u64,
         requests: Vec<RegisterReadRequest>,
     },
+    ClearRegisterCache,
     WriteRegister {
         request: RegisterWriteRequest,
     },
