@@ -9,7 +9,7 @@ mod shell;
 pub use fonts::setup_fonts;
 
 use crate::dwarf;
-use crate::model::{AppSession, DebugSnapshot, RegisterData};
+use crate::model::{AppSession, ChipEntry, DebugSnapshot, RegisterData};
 use crate::probe::ProbeWorkerHandle;
 use crate::ui;
 use crate::ui::chart_plugin::ChartPluginState;
@@ -58,7 +58,7 @@ impl MemRW3App {
             .flat_map(|f| f.variants.iter().map(|v| v.name.clone()))
             .collect();
         chips.sort();
-        session.all_chips = chips;
+        session.all_chips = chips.into_iter().map(ChipEntry::new).collect();
 
         let system_theme_monitor = ui::theme::SystemThemeMonitor::new(repaint_ctx.clone());
         let probe_worker = ProbeWorkerHandle::spawn(

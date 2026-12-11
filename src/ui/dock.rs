@@ -273,13 +273,9 @@ fn activity_button(
 
     ui.add_sized(
         [44.0, 42.0],
-        egui::Button::new(
-            RichText::new(plugin_icon(plugin.id(), plugin.title()))
-                .size(20.0)
-                .color(text_color),
-        )
-        .fill(fill)
-        .frame(is_active),
+        egui::Button::new(RichText::new(plugin.icon()).size(20.0).color(text_color))
+            .fill(fill)
+            .frame(is_active),
     )
     .on_hover_text(if is_paused {
         tr!(
@@ -298,31 +294,16 @@ fn activity_button(
     })
 }
 
-fn plugin_icon(plugin_id: &str, title: &str) -> String {
-    match plugin_id {
-        "chart" => "📈".to_owned(),
-        "table" => "📋".to_owned(),
-        "debug" => "🐞".to_owned(),
-        _ => title.chars().next().unwrap_or('□').to_string(),
-    }
-}
-
-fn native_window_title(plugin_id: &str, title: &str) -> String {
-    match plugin_id {
-        "chart" => "Chart".to_owned(),
-        "table" => "Table".to_owned(),
-        "debug" => "Debug".to_owned(),
-        _ => {
-            let title = title
-                .chars()
-                .filter(|ch| ch.is_ascii_graphic() || ch.is_ascii_whitespace())
-                .collect::<String>();
-            if title.trim().is_empty() {
-                plugin_id.to_owned()
-            } else {
-                title.trim().to_owned()
-            }
-        }
+fn native_window_title(plugin: &dyn MemRWPlugin) -> String {
+    let title = plugin
+        .native_window_title()
+        .chars()
+        .filter(|ch| ch.is_ascii_graphic() || ch.is_ascii_whitespace())
+        .collect::<String>();
+    if title.trim().is_empty() {
+        plugin.id().to_owned()
+    } else {
+        title.trim().to_owned()
     }
 }
 
@@ -345,7 +326,13 @@ fn show_plugin_docked(
             ui.set_height(ui.available_height());
             let overlay_open = variable_tree.is_open_in(ui.ctx().viewport_id(), Some(plugin.id()));
             let paused = dock.is_plugin_paused(plugin.id());
-            let controls = dock_control_bar(ui, Some(plugin.title()), "Pop out", paused);
+            let controls = dock_control_bar(
+                ui,
+                Some(plugin.title()),
+                "Pop out",
+                paused,
+                interaction_enabled,
+            );
             if controls.toggle_paused {
                 dock.toggle_plugin_paused(plugin.id());
                 actions.extend(plugin.on_enabled_changed(!dock.is_plugin_paused(plugin.id())));
@@ -380,7 +367,7 @@ fn show_popout_viewports(
 
         let plugin_id = plugin.id().to_owned();
         let viewport_id = egui::ViewportId::from_hash_of(format!("{plugin_id}_popout_viewport"));
-        let title = native_window_title(plugin.id(), plugin.title());
+        let title = native_window_title(plugin.as_ref());
         let keep_popped = ui.ctx().show_viewport_immediate(
             viewport_id,
             egui::ViewportBuilder::default()
@@ -397,7 +384,13 @@ fn show_popout_viewports(
                     let overlay_open =
                         variable_tree.is_open_in(ui.ctx().viewport_id(), Some(plugin.id()));
                     let paused = dock.is_plugin_paused(plugin.id());
-                    let controls = dock_control_bar(ui, Some(plugin.title()), "Pop in", paused);
+                    let controls = dock_control_bar(
+                        ui,
+                        Some(plugin.title()),
+                        "Pop in",
+                        paused,
+                        interaction_enabled,
+                    );
                     if controls.toggle_paused {
                         dock.toggle_plugin_paused(plugin.id());
                         actions
@@ -417,7 +410,7 @@ fn show_popout_viewports(
         );
         if !keep_popped {
             variable_tree.close_in(viewport_id);
-            dock.set_popped(&plugin_id, false);
+            dock.focus_plugin(&plugin_id);
             if dock.pending_pop_in.as_deref() == Some(plugin_id.as_str()) {
                 dock.pending_pop_in = None;
             }
@@ -453,6 +446,7 @@ fn dock_control_bar(
     title: Option<&str>,
     button: &str,
     paused: bool,
+    interaction_enabled: bool,
 ) -> DockControlAction {
     let colors = theme::palette(ui);
     let mut action = DockControlAction::default();
@@ -472,7 +466,10 @@ fn dock_control_bar(
                 Lang::En => 108.0,
             };
             action.toggle_paused = ui
-                .add_sized([pause_width, 22.0], egui::Button::new(pause_label))
+                .add_enabled(
+                    interaction_enabled,
+                    egui::Button::new(pause_label).min_size(egui::vec2(pause_width, 22.0)),
+                )
                 .on_hover_text(if paused {
                     tr!(
                         "恢复此插件的数据更新和交互",

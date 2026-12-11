@@ -18,6 +18,8 @@ pub struct ProbeSettingsModal {
     cached_probes: Option<Vec<ProbeDescriptor>>,
     probes_loading: bool,
     mcu_search: String,
+    filtered_chip_indices: Vec<usize>,
+    filtered_chip_query: Option<String>,
 }
 
 impl ProbeSettingsModal {
@@ -30,6 +32,8 @@ impl ProbeSettingsModal {
         self.cached_probes = None;
         self.probes_loading = false;
         self.mcu_search.clear();
+        self.filtered_chip_indices.clear();
+        self.filtered_chip_query = None;
     }
 
     pub fn mark_loading(&mut self) {
@@ -51,6 +55,26 @@ impl ProbeSettingsModal {
         self.cached_probes = None;
         self.probes_loading = false;
         self.mcu_search.clear();
+        self.filtered_chip_indices.clear();
+        self.filtered_chip_query = None;
+    }
+
+    fn ensure_filtered_chips(&mut self, all_chips: &[crate::model::ChipEntry]) {
+        if self.filtered_chip_query.as_deref() == Some(self.mcu_search.as_str()) {
+            return;
+        }
+        self.filtered_chip_indices.clear();
+        let needle = self.mcu_search.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            self.filtered_chip_indices.extend(0..all_chips.len());
+        } else {
+            for (idx, chip) in all_chips.iter().enumerate() {
+                if chip.lower.contains(&needle) {
+                    self.filtered_chip_indices.push(idx);
+                }
+            }
+        }
+        self.filtered_chip_query = Some(self.mcu_search.clone());
     }
 }
 
@@ -85,7 +109,10 @@ pub fn control_bar(ui: &mut Ui, app: &mut MemRW3App) {
                     app.save_config();
                 }
                 ui.add_enabled_ui(
-                    !app.session.is_running() && !app.session.connected && !app.is_flashing(),
+                    !app.session.is_running()
+                        && !app.session.connected
+                        && !app.is_connection_pending()
+                        && !app.is_flashing(),
                     |ui| {
                         if ui
                             .button(RichText::new(tr!("加载", "Load")).size(12.0))
@@ -199,16 +226,9 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                         .hint_text(tr!("搜索过滤...", "Filter...")),
                 );
 
-                let filtered: Vec<&String> = if app.probe_settings.mcu_search.is_empty() {
-                    app.session.all_chips.iter().collect()
-                } else {
-                    let s = app.probe_settings.mcu_search.to_lowercase();
-                    app.session
-                        .all_chips
-                        .iter()
-                        .filter(|n| n.to_lowercase().contains(&s))
-                        .collect()
-                };
+                app.probe_settings
+                    .ensure_filtered_chips(&app.session.all_chips);
+                let total_rows = app.probe_settings.filtered_chip_indices.len();
 
                 ui.add_space(4.0);
 
@@ -218,12 +238,17 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                     .corner_radius(4.0)
                     .inner_margin(4.0)
                     .show(ui, |ui| {
+                        let row_height = ui.text_style_height(&egui::TextStyle::Button)
+                            + ui.spacing().button_padding.y * 2.0;
                         egui::ScrollArea::vertical()
                             .max_height(200.0)
                             .auto_shrink([false, false])
-                            .show(ui, |ui| {
+                            .show_rows(ui, row_height, total_rows, |ui, row_range| {
                                 ui.set_min_width(ui.available_width());
-                                for name in filtered {
+                                for row_idx in row_range {
+                                    let chip_idx =
+                                        app.probe_settings.filtered_chip_indices[row_idx];
+                                    let name = &app.session.all_chips[chip_idx].name;
                                     if ui
                                         .selectable_label(
                                             app.probe_settings.edit_chip == *name,
@@ -443,38 +468,38 @@ fn control_bar_appearance(
 fn delay_slider(ui: &mut Ui, app: &mut MemRW3App) {
     ui.add_enabled_ui(!app.session.is_running(), |ui| {
         ui.label(RichText::new(tr!("延迟:", "Delay:")).size(12.0));
-        let mut val = app.session.config.delay_us.load(Ordering::Acquire) as f64;
+        let mut val = app.session.config.delay_us.load(Ordering::Acquire);
         if ui
             .add(
-                egui::Slider::new(&mut val, 0.0..=10000.0)
+                egui::Slider::new(&mut val, 0..=10000)
                     .step_by(50.0)
                     .text("μs"),
             )
             .changed()
         {
-            app.session
-                .config
-                .delay_us
-                .store(val as u64, Ordering::Release);
+            app.session.config.delay_us.store(val, Ordering::Release);
         }
     });
 }
 
 fn reset_button(ui: &mut Ui, app: &mut MemRW3App) {
-    ui.add_enabled_ui(app.session.connected, |ui| {
-        if ui
-            .add(egui::Button::new(RichText::new("Reset").size(13.0)))
-            .clicked()
-        {
-            app.sync_reset();
-        }
-    });
+    ui.add_enabled_ui(
+        app.session.connected && !app.is_connection_pending() && !app.is_flashing(),
+        |ui| {
+            if ui
+                .add(egui::Button::new(RichText::new("Reset").size(13.0)))
+                .clicked()
+            {
+                app.sync_reset();
+            }
+        },
+    );
 }
 
 fn flash_button(ui: &mut Ui, app: &mut MemRW3App) {
     let response = ui
         .add_enabled(
-            app.session.connected && !app.is_flashing(),
+            app.session.connected && !app.is_connection_pending() && !app.is_flashing(),
             egui::Button::new(RichText::new(tr!("烧录固件", "Flash firmware")).size(12.0)),
         )
         .on_hover_text(tr!(
@@ -564,9 +589,30 @@ fn acquisition_status(ui: &mut Ui, running: bool, colors: theme::Palette) -> egu
 mod tests {
     use eframe::egui;
 
+    use crate::model::ChipEntry;
     use crate::ui::theme;
 
-    use super::{acquisition_status, control_bar_appearance};
+    use super::{ProbeSettingsModal, acquisition_status, control_bar_appearance};
+
+    #[test]
+    fn chip_filter_matches_case_insensitively_and_caches_query() {
+        let chips = vec![
+            ChipEntry::new("STM32F407VG".into()),
+            ChipEntry::new("STM32H723VG".into()),
+            ChipEntry::new("nRF52840_xxAA".into()),
+        ];
+        let mut modal = ProbeSettingsModal::default();
+        modal.ensure_filtered_chips(&chips);
+        assert_eq!(modal.filtered_chip_indices, vec![0, 1, 2]);
+
+        modal.mcu_search = "  h723 ".into();
+        modal.ensure_filtered_chips(&chips);
+        assert_eq!(modal.filtered_chip_indices, vec![1]);
+
+        modal.mcu_search = "NRF52".into();
+        modal.ensure_filtered_chips(&chips);
+        assert_eq!(modal.filtered_chip_indices, vec![2]);
+    }
 
     #[test]
     fn control_bar_uses_distinct_disconnected_paused_and_running_styles() {

@@ -109,6 +109,14 @@ pub trait MemRWPlugin {
     fn id(&self) -> &'static str;
     fn title(&self) -> &'static str;
 
+    fn icon(&self) -> &'static str {
+        "□"
+    }
+
+    fn native_window_title(&self) -> &'static str {
+        self.id()
+    }
+
     fn viewport_size(&self) -> egui::Vec2 {
         egui::vec2(640.0, 400.0)
     }

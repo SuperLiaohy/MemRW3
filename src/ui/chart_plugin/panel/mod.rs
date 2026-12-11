@@ -219,6 +219,14 @@ impl MemRWPlugin for ChartPluginState {
         tr!("Chart 实时数据", "Chart live data")
     }
 
+    fn icon(&self) -> &'static str {
+        "📈"
+    }
+
+    fn native_window_title(&self) -> &'static str {
+        "Chart"
+    }
+
     fn viewport_size(&self) -> egui::Vec2 {
         egui::vec2(720.0, 420.0)
     }

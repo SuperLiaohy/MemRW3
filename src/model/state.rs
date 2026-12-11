@@ -3,6 +3,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+#[derive(Debug, Clone)]
+pub struct ChipEntry {
+    pub name: String,
+    pub lower: String,
+}
+
+impl ChipEntry {
+    pub fn new(name: String) -> Self {
+        let lower = name.to_ascii_lowercase();
+        Self { name, lower }
+    }
+}
+
 pub struct AppSession {
     pub connected: bool,
     pub acquisition_requested: Arc<AtomicBool>,
@@ -12,7 +25,7 @@ pub struct AppSession {
     pub slot_count: Arc<AtomicU64>,
     pub hz_last_cycles: u64,
     pub hz_last_time: Instant,
-    pub all_chips: Vec<String>,
+    pub all_chips: Vec<ChipEntry>,
     pub probe_selector: Option<ProbeSelector>,
     pub timer_was_started: bool,
     pub config: Config,

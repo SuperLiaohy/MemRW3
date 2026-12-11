@@ -74,6 +74,14 @@ impl MemRWPlugin for TablePluginState {
         tr!("Table 变量与寄存器", "Table Variables and Registers")
     }
 
+    fn icon(&self) -> &'static str {
+        "📋"
+    }
+
+    fn native_window_title(&self) -> &'static str {
+        "Table"
+    }
+
     fn viewport_size(&self) -> egui::Vec2 {
         egui::vec2(1080.0, 620.0)
     }

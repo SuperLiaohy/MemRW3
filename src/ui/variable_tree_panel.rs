@@ -189,7 +189,7 @@ impl VariableTreePanel {
         };
         let viewport_id = egui::ViewportId::from_hash_of("variable_tree_popout");
         let host_viewport_id = host_ui.ctx().viewport_id();
-        let title = variable_tree_window_title(plugin.id());
+        let title = variable_tree_window_title(plugin.native_window_title());
         let mut close_requested = false;
         host_ui.ctx().show_viewport_immediate(
             viewport_id,
@@ -540,24 +540,15 @@ impl VariableTreePanel {
     }
 }
 
-fn variable_tree_window_title(plugin_id: &str) -> String {
-    let owner = match plugin_id {
-        "chart" => "Chart".to_owned(),
-        "table" => "Table".to_owned(),
-        _ => {
-            let owner = plugin_id
-                .chars()
-                .filter(|character| {
-                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
-                })
-                .collect::<String>();
-            if owner.is_empty() {
-                "Plugin".to_owned()
-            } else {
-                owner
-            }
-        }
-    };
+fn variable_tree_window_title(native_title: &str) -> String {
+    let owner = native_title
+        .chars()
+        .filter(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | ' ')
+        })
+        .collect::<String>();
+    let owner = owner.trim();
+    let owner = if owner.is_empty() { "Plugin" } else { owner };
     format!("Variable Tree - {owner}")
 }
 
@@ -810,9 +801,10 @@ mod tests {
 
     #[test]
     fn native_variable_tree_titles_are_ascii_only() {
-        assert_eq!(variable_tree_window_title("chart"), "Variable Tree - Chart");
-        assert_eq!(variable_tree_window_title("table"), "Variable Tree - Table");
+        assert_eq!(variable_tree_window_title("Chart"), "Variable Tree - Chart");
+        assert_eq!(variable_tree_window_title("Table"), "Variable Tree - Table");
         assert_eq!(variable_tree_window_title("插件-x"), "Variable Tree - -x");
+        assert_eq!(variable_tree_window_title("插件"), "Variable Tree - Plugin");
         assert!(variable_tree_window_title("插件").is_ascii());
     }
 

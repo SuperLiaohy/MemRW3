@@ -284,6 +284,14 @@ impl MemRWPlugin for DebugPluginState {
         tr!("Debug 调试器", "Debug")
     }
 
+    fn icon(&self) -> &'static str {
+        "🐞"
+    }
+
+    fn native_window_title(&self) -> &'static str {
+        "Debug"
+    }
+
     fn viewport_size(&self) -> egui::Vec2 {
         egui::vec2(1160.0, 720.0)
     }
