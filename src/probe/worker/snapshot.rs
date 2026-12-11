@@ -358,8 +358,36 @@ impl ProbeWorker {
                 index,
                 function: frame.function_name.clone(),
                 pc: register_value_u64(frame.pc).unwrap_or_default(),
-                source: frame.source_location.as_ref().map(source_location_view),
+                source: frame.source_location.as_ref().map(|loc| {
+                    self.source_index
+                        .canonicalize_location(source_location_view(loc))
+                }),
                 is_inline: frame.is_inlined,
+            })
+            .collect();
+        let instructions = self
+            .latest_instructions
+            .iter()
+            .cloned()
+            .map(|mut insn| {
+                if let Some(source) = insn.source.take() {
+                    insn.source = Some(self.source_index.canonicalize_location(source));
+                }
+                insn
+            })
+            .collect();
+        let breakpoints = self
+            .breakpoints
+            .values()
+            .cloned()
+            .map(|mut bp| {
+                if let BreakpointSpec::Source { path, .. } = &mut bp.spec {
+                    *path = self.source_index.canonicalize_runtime_path(path);
+                }
+                if let Some(source) = bp.resolved_source.take() {
+                    bp.resolved_source = Some(self.source_index.canonicalize_location(source));
+                }
+                bp
             })
             .collect();
         let variables = self
@@ -382,14 +410,14 @@ impl ProbeWorker {
             frames,
             selected_frame: self.selected_frame,
             variables,
-            breakpoints: self.breakpoints.values().cloned().collect(),
-            instructions: self.latest_instructions.clone(),
+            breakpoints,
+            instructions,
             stack_memory: self.latest_stack_memory.clone(),
             warnings: self.latest_debug_warnings.clone(),
             breakpoint_capacity: self.breakpoint_capacity,
             program_path: self.program_path.clone(),
-            source_files: self.source_files.clone(),
-            executable_lines: self.source_lines.clone(),
+            source_files: self.source_index.files().to_vec(),
+            executable_lines: self.source_index.executable_lines(),
             ..Default::default()
         }
     }

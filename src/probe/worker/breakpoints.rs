@@ -152,9 +152,12 @@ impl ProbeWorker {
 
     pub(super) fn set_breakpoint(
         &mut self,
-        logical: crate::model::LogicalBreakpoint,
+        mut logical: crate::model::LogicalBreakpoint,
         mut core: Option<&mut probe_rs::Core<'_>>,
     ) -> Result<(), String> {
+        if let BreakpointSpec::Source { path, .. } = &mut logical.spec {
+            *path = self.source_index.canonicalize_runtime_path(path);
+        }
         if let Some(existing) = self.breakpoints.get(&logical.id)
             && existing.verified
             && let Some(old_address) = existing.address
@@ -274,7 +277,10 @@ impl ProbeWorker {
                         .as_ref()
                         .and_then(|debug_info| debug_info.get_source_location(normalized))
                         .as_ref()
-                        .map(source_location_view),
+                        .map(|loc| {
+                            self.source_index
+                                .canonicalize_location(source_location_view(loc))
+                        }),
                 })
             }
             CodeLocation::Source { path, line, column } => {
@@ -282,7 +288,7 @@ impl ProbeWorker {
                     .debug_info
                     .as_ref()
                     .ok_or_else(|| "请先加载 ELF 调试信息".to_owned())?;
-                let candidates = source_path_candidates(path, &self.source_files)?;
+                let candidates = self.source_index.raw_candidates_for(path)?;
                 let mut resolved = Vec::new();
                 let mut errors = Vec::new();
                 for candidate in candidates {
@@ -293,24 +299,22 @@ impl ProbeWorker {
                     ) {
                         Ok(verified) => Some(BreakpointResolution {
                             address: normalize_code_address_for_isa(verified.address, isa),
-                            source: Some(source_location_view(&verified.source_location)),
+                            source: Some(self.source_index.canonicalize_location(
+                                source_location_view(&verified.source_location),
+                            )),
                         }),
                         Err(error) => {
                             errors.push(error.to_string());
-                            nearest_executable_source_line(
-                                &self.source_lines,
-                                &candidate,
-                                *line,
-                                32,
-                            )
-                            .map(|record| BreakpointResolution {
-                                address: normalize_code_address_for_isa(record.address, isa),
-                                source: Some(SourceLocationView {
-                                    path: record.path.clone(),
-                                    line: Some(record.line),
-                                    column: None,
-                                }),
-                            })
+                            self.source_index
+                                .nearest_executable_line(&candidate, *line, 32)
+                                .map(|record| BreakpointResolution {
+                                    address: normalize_code_address_for_isa(record.address, isa),
+                                    source: Some(SourceLocationView {
+                                        path: record.path.clone(),
+                                        line: Some(record.line),
+                                        column: None,
+                                    }),
+                                })
                         }
                     };
                     if let Some(result) = candidate_result
@@ -412,7 +416,10 @@ impl ProbeWorker {
             let _ = self.remove_breakpoint(id, core.as_deref_mut());
         }
         self.breakpoints.clear();
-        for logical in breakpoints {
+        for mut logical in breakpoints {
+            if let BreakpointSpec::Source { path, .. } = &mut logical.spec {
+                *path = self.source_index.canonicalize_runtime_path(path);
+            }
             self.breakpoints.insert(
                 logical.id,
                 BreakpointView {
@@ -460,7 +467,7 @@ pub(super) fn breakpoint_relocation(
     };
     let source = resolution.source.as_ref()?;
     let resolved_line = source.line.unwrap_or_default();
-    let path_changed = normalized_source_path(path) != normalized_source_path(&source.path);
+    let path_changed = canonical_source_path(path) != canonical_source_path(&source.path);
     (path_changed || resolved_line != *line).then(|| BreakpointRelocation {
         requested_path: path.clone(),
         requested_line: *line,

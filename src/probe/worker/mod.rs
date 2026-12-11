@@ -2,11 +2,13 @@ mod breakpoints;
 mod code;
 mod debug;
 mod snapshot;
+mod source_index;
 mod source_step;
 mod variables;
 
 use breakpoints::HwBreakpointTable;
 use code::ProgramCode;
+use source_index::SourceIndex;
 use variables::LocalValueOverride;
 
 #[cfg(test)]
@@ -31,13 +33,12 @@ use probe_rs_debug::{
     VariableLocation, VariableType, exception_handler_for_core, stack_frame::StackFrameInfo,
 };
 
-use crate::dwarf::extract::SourceLineRecord;
 use crate::model::{
     BreakpointRelocation, BreakpointSpec, BreakpointStatus, BreakpointView, CodeLocation,
     DebugCommand, DebugSettings, DebugSnapshot, DebugStartMode, HaltReason as ModelHaltReason,
     InstructionView, ProbeDescriptor, ProbeSelector, RegisterReadRequest, RegisterView, RingBuffer,
     SourceLocationView, StackFrameView, StackMemoryWord, StepExecutionMethod, StepKind, TargetIsa,
-    TargetState, VariableView, WireProtocol,
+    TargetState, VariableView, WireProtocol, canonical_source_path,
 };
 
 use super::{AcqPlan, AcqSlot, FirmwareImageKind, ProbeSession, VarSlotMapping};
@@ -332,8 +333,7 @@ struct ProbeWorker {
     debug_info: Option<DebugInfo>,
     program_generation: u64,
     program_path: Option<String>,
-    source_files: Vec<String>,
-    source_lines: Arc<[SourceLineRecord]>,
+    source_index: SourceIndex,
     target_state: TargetState,
     debug_active: bool,
     debug_settings: DebugSettings,
@@ -392,8 +392,7 @@ impl ProbeWorker {
             debug_info: None,
             program_generation: 0,
             program_path: None,
-            source_files: Vec::new(),
-            source_lines: Arc::from([]),
+            source_index: SourceIndex::default(),
             target_state: TargetState::Disconnected,
             debug_active: false,
             debug_settings: DebugSettings::default(),
@@ -993,8 +992,7 @@ impl ProbeWorker {
                 self.debug_info = Some(debug_info);
                 self.program_generation = generation;
                 self.program_path = Some(path.display().to_string());
-                self.source_files = source_index.files;
-                self.source_lines = source_index.executable_lines.into();
+                self.source_index = SourceIndex::from_debug_index(source_index);
                 self.program_code = program_code;
                 self.stop_id = self.stop_id.wrapping_add(1);
                 self.invalidate_halted_data();
@@ -1004,7 +1002,7 @@ impl ProbeWorker {
                     .as_ref()
                     .and_then(|code| {
                         code.disassemble(
-                            self.source_lines.first().map(|line| line.address),
+                            self.source_index.first_executable_address(),
                             self.debug_info.as_ref(),
                             runtime_isa,
                         )
@@ -1018,8 +1016,7 @@ impl ProbeWorker {
                 self.debug_info = None;
                 self.program_generation = generation;
                 self.program_path = Some(path.display().to_string());
-                self.source_files.clear();
-                self.source_lines = Arc::from([]);
+                self.source_index = SourceIndex::default();
                 self.program_code = None;
                 self.latest_instructions.clear();
                 self.stop_id = self.stop_id.wrapping_add(1);
@@ -1038,8 +1035,7 @@ impl ProbeWorker {
         self.debug_info = None;
         self.program_generation = generation;
         self.program_path = None;
-        self.source_files.clear();
-        self.source_lines = Arc::from([]);
+        self.source_index = SourceIndex::default();
         self.program_code = None;
         self.latest_instructions.clear();
         self.stop_id = self.stop_id.wrapping_add(1);

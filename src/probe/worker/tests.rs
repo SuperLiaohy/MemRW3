@@ -7,18 +7,18 @@ use probe_rs::{CoreStatus, HaltReason, InstructionSet, RegisterValue};
 use probe_rs_debug::{BitOffset, Bitfield, VariableType};
 
 use super::code::{decode_single_instruction, disassemble_bytes, is_call_instruction};
+use super::source_index::SourceIndex;
 use super::source_step::{
     check_step_interrupt, cortex_m_primask_clear_bit0, cortex_m_primask_set_bit0,
-    nearest_executable_source_line, normalize_code_address_for_isa, register_value_u64,
-    same_source_line, source_path_candidates, source_step_was_interrupted, target_state,
-    unwind_caller_resume_address, valid_source_location,
+    normalize_code_address_for_isa, register_value_u64, same_source_line,
+    source_step_was_interrupted, target_state, unwind_caller_resume_address, valid_source_location,
 };
 use super::variables::{
     cpp_type_name, encode_cpp_scalar_write, format_cpp_raw_value, is_cpp_language,
     is_signed_cpp_integer, sign_extend_bits,
 };
 use super::{ConnectRequest, DebugStartMode, ProbeWorker, StepInterruptKind, StepInterruptState};
-use crate::dwarf::extract::SourceLineRecord;
+use crate::dwarf::extract::{DebugSourceIndex, SourceLineRecord};
 use crate::model::{
     HaltReason as ModelHaltReason, LogicalBreakpoint, SourceLocationView, TargetIsa, TargetState,
     WireProtocol,
@@ -355,53 +355,70 @@ fn recognizes_cpp_languages_signed_integers_and_direct_scalar_writes() {
 
 #[test]
 fn resolves_mapped_source_paths_by_the_longest_unique_suffix() {
-    let sources = vec![
-        "/build/firmware/src/main.c".to_owned(),
-        "/build/firmware/drivers/gpio.c".to_owned(),
-    ];
+    let index = SourceIndex::from_debug_index(DebugSourceIndex {
+        files: vec![
+            "/build/firmware/src/main.c".to_owned(),
+            "/build/firmware/drivers/gpio.c".to_owned(),
+        ],
+        executable_lines: Vec::new(),
+    });
     assert_eq!(
-        source_path_candidates(r"C:\local\project\src\main.c", &sources).unwrap(),
+        index
+            .raw_candidates_for(r"C:\local\project\src\main.c")
+            .unwrap(),
         vec!["/build/firmware/src/main.c"]
     );
     assert_eq!(
-        source_path_candidates("gpio.c", &sources).unwrap(),
+        index.raw_candidates_for("gpio.c").unwrap(),
         vec!["/build/firmware/drivers/gpio.c"]
     );
 
-    let duplicate_names = vec![
-        "/build/firmware/app/main.c".to_owned(),
-        "/build/firmware/boot/main.c".to_owned(),
-    ];
-    assert!(source_path_candidates("main.c", &duplicate_names).is_err());
+    let duplicate_index = SourceIndex::from_debug_index(DebugSourceIndex {
+        files: vec![
+            "/build/firmware/app/main.c".to_owned(),
+            "/build/firmware/boot/main.c".to_owned(),
+        ],
+        executable_lines: Vec::new(),
+    });
+    assert!(duplicate_index.raw_candidates_for("main.c").is_err());
     assert_eq!(
-        source_path_candidates("boot/main.c", &duplicate_names).unwrap(),
+        duplicate_index.raw_candidates_for("boot/main.c").unwrap(),
         vec!["/build/firmware/boot/main.c"]
     );
 }
 
 #[test]
 fn finds_the_nearest_executable_source_line_forward() {
-    let rows = vec![
-        SourceLineRecord {
-            path: "/build/src/main.c".to_owned(),
-            line: 10,
-            address: 0x0800_0100,
-        },
-        SourceLineRecord {
-            path: "/build/src/main.c".to_owned(),
-            line: 20,
-            address: 0x0800_0200,
-        },
-        SourceLineRecord {
-            path: "/build/src/main.c".to_owned(),
-            line: 20,
-            address: 0x0800_0204,
-        },
-    ];
-    let resolved = nearest_executable_source_line(&rows, r"\build\src\main.c", 15, 32).unwrap();
+    let index = SourceIndex::from_debug_index(DebugSourceIndex {
+        files: vec!["/build/src/main.c".to_owned()],
+        executable_lines: vec![
+            SourceLineRecord {
+                path: "/build/src/main.c".to_owned(),
+                line: 10,
+                address: 0x0800_0100,
+            },
+            SourceLineRecord {
+                path: "/build/src/main.c".to_owned(),
+                line: 20,
+                address: 0x0800_0200,
+            },
+            SourceLineRecord {
+                path: "/build/src/main.c".to_owned(),
+                line: 20,
+                address: 0x0800_0204,
+            },
+        ],
+    });
+    let resolved = index
+        .nearest_executable_line(r"\build\src\main.c", 15, 32)
+        .unwrap();
     assert_eq!(resolved.line, 20);
     assert_eq!(resolved.address, 0x0800_0200);
-    assert!(nearest_executable_source_line(&rows, "/build/src/main.c", 21, 2).is_none());
+    assert!(
+        index
+            .nearest_executable_line("/build/src/main.c", 21, 2)
+            .is_none()
+    );
 }
 
 #[test]
@@ -687,10 +704,10 @@ fn resolves_a_real_source_breakpoint_from_the_test_elf() {
     }
     let executable = std::env::current_exe().unwrap();
     let debug_info = probe_rs_debug::DebugInfo::from_file(&executable).unwrap();
-    let sources = crate::dwarf::extract::load_source_index(executable.to_string_lossy().as_ref())
-        .unwrap()
-        .files;
-    let candidates = source_path_candidates(file!(), &sources).unwrap();
+    let raw_index =
+        crate::dwarf::extract::load_source_index(executable.to_string_lossy().as_ref()).unwrap();
+    let index = SourceIndex::from_debug_index(raw_index);
+    let candidates = index.raw_candidates_for(file!()).unwrap();
     let requested_line = line!() as u64 + 1;
     std::hint::black_box(requested_line);
 

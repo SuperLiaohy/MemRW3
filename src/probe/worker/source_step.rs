@@ -4,88 +4,6 @@ use super::code::DecodedInstruction;
 
 const SOURCE_STEP_UNWIND_LIMIT: usize = 128;
 
-pub(super) fn normalized_source_path(path: &str) -> String {
-    let replaced = path.replace('\\', "/");
-    let absolute = replaced.starts_with('/');
-    let mut components = Vec::new();
-    for component in replaced.split('/') {
-        match component {
-            "" | "." => {}
-            ".." => {
-                components.pop();
-            }
-            other => components.push(other),
-        }
-    }
-    let normalized = components.join("/");
-    if absolute {
-        format!("/{normalized}")
-    } else {
-        normalized
-    }
-}
-
-pub(super) fn source_path_candidates(
-    requested: &str,
-    source_files: &[String],
-) -> Result<Vec<String>, String> {
-    let requested_normalized = normalized_source_path(requested);
-    let exact: Vec<String> = source_files
-        .iter()
-        .filter(|candidate| normalized_source_path(candidate) == requested_normalized)
-        .cloned()
-        .collect();
-    if !exact.is_empty() {
-        return Ok(exact);
-    }
-
-    let requested_components: Vec<&str> = requested_normalized.split('/').collect();
-    for suffix_len in (1..=requested_components.len()).rev() {
-        let suffix = requested_components[requested_components.len() - suffix_len..].join("/");
-        let candidates: Vec<String> = source_files
-            .iter()
-            .filter(|candidate| {
-                let candidate = normalized_source_path(candidate);
-                candidate == suffix || candidate.ends_with(&format!("/{suffix}"))
-            })
-            .cloned()
-            .collect();
-        if candidates.len() == 1 {
-            return Ok(candidates);
-        }
-        if candidates.len() > 1 {
-            if suffix_len > 1 {
-                return Ok(candidates);
-            }
-            return Err(format!(
-                "源码文件名不唯一，请从工程树选择完整路径：{}",
-                candidates.join(", ")
-            ));
-        }
-    }
-
-    // Still try the exact user input so DebugInfo can report its authoritative error.
-    Ok(vec![requested.to_owned()])
-}
-
-pub(super) fn nearest_executable_source_line<'a>(
-    source_lines: &'a [SourceLineRecord],
-    path: &str,
-    requested_line: u64,
-    forward_limit: u64,
-) -> Option<&'a SourceLineRecord> {
-    let normalized_path = normalized_source_path(path);
-    let max_line = requested_line.saturating_add(forward_limit);
-    source_lines
-        .iter()
-        .filter(|record| {
-            normalized_source_path(&record.path) == normalized_path
-                && record.line >= requested_line
-                && record.line <= max_line
-        })
-        .min_by_key(|record| (record.line, record.address))
-}
-
 #[allow(dead_code)]
 pub(super) fn _assert_worker_payloads_are_send(_buffer: Arc<RingBuffer<(f64, [u8; 8])>>) {}
 
@@ -472,7 +390,7 @@ pub(super) fn same_source_line(
 ) -> bool {
     match (left, right) {
         (Some(left), Some(right)) => {
-            normalized_source_path(&left.path) == normalized_source_path(&right.path)
+            canonical_source_path(&left.path) == canonical_source_path(&right.path)
                 && left.line == right.line
         }
         (None, None) => true,
