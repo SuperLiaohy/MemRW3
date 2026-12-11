@@ -11,10 +11,12 @@ pub(super) fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
         }
         if let Some(fft) = legend.fft_cache.get(
             &legend.data_history,
+            legend.mutation_seq,
             state.fft_sample_count,
             state.fft_window_type,
         ) {
             fft_series.push((
+                legend.id,
                 legend.curve_name.as_str(),
                 legend.color,
                 std::sync::Arc::clone(&fft),
@@ -40,11 +42,11 @@ pub(super) fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
 
     let min_sample_rate = fft_series
         .iter()
-        .map(|series| series.3)
+        .map(|series| series.4)
         .fold(f64::INFINITY, f64::min);
     let max_sample_rate = fft_series
         .iter()
-        .map(|series| series.3)
+        .map(|series| series.4)
         .fold(f64::NEG_INFINITY, f64::max);
     let sample_rate_text = if max_sample_rate - min_sample_rate <= max_sample_rate.max(1.0) * 0.01 {
         tr!(
@@ -79,22 +81,33 @@ pub(super) fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
                     {
                         state.fft_window_type = w;
                         state.fft_plot_bounds = None;
+                        state.fft_manual_bounds = false;
+                        state.fft_reset_auto_bounds = true;
                     }
                 }
             });
         ui.label(tr!("取样:", "Samples:"));
-        let mut sc_str = state.fft_sample_count.to_string();
-        if ui
-            .add_sized(
-                [50.0, 18.0],
-                egui::TextEdit::singleline(&mut sc_str).hint_text("1024"),
-            )
-            .changed()
+        let sc_resp = ui.add_sized(
+            [56.0, 18.0],
+            egui::TextEdit::singleline(&mut state.fft_samples_draft).hint_text("1024"),
+        );
+        if sc_resp.changed()
+            && let Ok(v) = state.fft_samples_draft.trim().parse::<usize>()
+            && v >= 4
         {
-            if let Ok(v) = sc_str.parse::<usize>() {
+            state.fft_sample_count = v.min(65536);
+            state.fft_plot_bounds = None;
+            state.fft_manual_bounds = false;
+            state.fft_reset_auto_bounds = true;
+        }
+        if sc_resp.lost_focus() {
+            if let Ok(v) = state.fft_samples_draft.trim().parse::<usize>() {
                 state.fft_sample_count = v.clamp(4, 65536);
                 state.fft_plot_bounds = None;
+                state.fft_manual_bounds = false;
+                state.fft_reset_auto_bounds = true;
             }
+            state.fft_samples_draft = state.fft_sample_count.to_string();
         }
         ui.separator();
         ui.label(tr!("缩放:", "Zoom:"));
@@ -112,9 +125,10 @@ pub(super) fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
     let plot_rect =
         egui::Rect::from_min_size(plot_pos, egui::vec2(ui.available_width(), plot_height));
 
-    let hovered = ui
-        .ctx()
-        .input(|i| i.pointer.hover_pos().is_some_and(|p| plot_rect.contains(p)));
+    let hovered = ui.is_enabled()
+        && ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos().is_some_and(|p| plot_rect.contains(p)));
     let scroll_delta = ui.ctx().input(|i| i.smooth_scroll_delta);
 
     if hovered && scroll_delta.y != 0.0 {
@@ -127,12 +141,14 @@ pub(super) fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
         let new_bounds =
             compute_scroll_zoom(current_bounds, factor, state.fft_scroll_mode, &fft_series);
         state.fft_plot_bounds = Some(new_bounds);
-    } else {
-        if let Some(bounds) = &state.fft_plot_bounds {
-            let range = bounds.3 - bounds.2;
-            if range <= 0.0 || !range.is_finite() {
-                state.fft_plot_bounds = None;
-            }
+        state.fft_manual_bounds = true;
+        state.fft_reset_auto_bounds = false;
+    } else if let Some(bounds) = &state.fft_plot_bounds {
+        let range = bounds.3 - bounds.2;
+        if range <= 0.0 || !range.is_finite() {
+            state.fft_plot_bounds = None;
+            state.fft_manual_bounds = false;
+            state.fft_reset_auto_bounds = true;
         }
     }
 
@@ -147,6 +163,7 @@ pub(super) fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
         .allow_drag([true, true])
         .allow_scroll(false)
         .allow_boxed_zoom(true)
+        .allow_double_click_reset(false)
         .x_axis_formatter(|f, _range| format!("{:.0} Hz", f.value))
         .y_axis_formatter(|v, _range| {
             if v.value.abs() < 0.001 && v.value != 0.0 {
@@ -157,15 +174,35 @@ pub(super) fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
         })
         .set_margin_fraction(egui::vec2(0.02, 0.05))
         .show(ui, |plot_ui| {
-            if let Some((x_min, x_max, y_min, y_max)) = state.fft_plot_bounds {
+            if plot_ui.response().drag_started()
+                || plot_ui
+                    .response()
+                    .dragged_by(egui::PointerButton::Secondary)
+            {
+                state.fft_manual_bounds = true;
+                state.fft_reset_auto_bounds = false;
+            }
+            if plot_ui.response().double_clicked() {
+                state.fft_manual_bounds = false;
+                state.fft_plot_bounds = None;
+                state.fft_reset_auto_bounds = true;
+            }
+
+            if state.fft_reset_auto_bounds {
+                state.fft_reset_auto_bounds = false;
+                plot_ui.set_auto_bounds([true, true]);
+            } else if state.fft_manual_bounds
+                && let Some((x_min, x_max, y_min, y_max)) = state.fft_plot_bounds
+            {
                 plot_ui.set_plot_bounds(PlotBounds::from_min_max([x_min, y_min], [x_max, y_max]));
             }
 
-            for (name, color, fft, _sr) in &fft_series {
+            for (legend_id, name, color, fft, _sr) in &fft_series {
                 plot_ui.line(
                     Line::new(*name, PlotPoints::Borrowed(&fft.points))
+                        .id(egui::Id::new(("fft_line", *legend_id)))
                         .color(*color)
-                        .width(1.2),
+                        .width(1.2_f32),
                 );
             }
 
@@ -173,7 +210,7 @@ pub(super) fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
                 let freq = cursor.x;
                 let screen = plot_ui.screen_from_plot(cursor);
                 let mut data: Vec<(String, f64, f64, Color32)> = Vec::new();
-                for (name, color, fft, _sr) in &fft_series {
+                for (_legend_id, name, color, fft, _sr) in &fft_series {
                     let mag = nearest_mag(&fft.points, freq);
                     data.push((name.to_string(), freq, mag, *color));
                 }
@@ -184,7 +221,7 @@ pub(super) fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
                 plot_ui.vline(
                     egui_plot::VLine::new("fft_cursor", freq)
                         .color(cursor_line)
-                        .width(1.0),
+                        .width(1.0_f32),
                 );
             }
         });
@@ -199,31 +236,29 @@ pub(super) fn render_fft_chart(ui: &mut Ui, state: &mut ChartPluginState) {
 
     if let Some((sx, sy, cursor_data)) = &cursor_labels {
         let font_id = egui::FontId::proportional(11.0);
-        let mut max_w = 0.0f32;
-        let mut total_h = 0.0f32;
-        for (name, freq, mag, _) in cursor_data {
-            let line = format!("{}: {:.1} Hz → {:.3}", name, freq, mag);
-            let g = ui
-                .painter()
-                .layout_no_wrap(line, font_id.clone(), theme::palette(ui).text);
-            max_w = max_w.max(g.size().x);
-            total_h += g.size().y + 1.0;
+        let painter = ui.painter().with_clip_rect(plot_frame);
+        let mut max_w = 0.0_f32;
+        let mut total_h = 0.0_f32;
+        let mut galleys = Vec::with_capacity(cursor_data.len());
+        for (name, freq, mag, color) in cursor_data {
+            let line = format!("{name}: {freq:.1} Hz → {mag:.3}");
+            let galley = painter.layout_no_wrap(line, font_id.clone(), *color);
+            max_w = max_w.max(galley.size().x);
+            total_h += galley.size().y + 1.0;
+            galleys.push((galley, *color));
         }
         let w = max_w + 8.0;
         let h = total_h + 4.0;
         let r = confined_overlay_rect(plot_frame, egui::pos2(*sx, *sy), egui::vec2(w, h));
-        let painter = ui.painter().with_clip_rect(plot_frame);
         painter.rect_filled(
             r,
             egui::CornerRadius::same(3),
             theme::palette(ui).tooltip_bg,
         );
         let mut ty = r.top() + 2.0;
-        for (name, freq, mag, color) in cursor_data {
-            let line = format!("{}: {:.1} Hz → {:.3}", name, freq, mag);
-            let g = painter.layout_no_wrap(line, font_id.clone(), *color);
-            let gh = g.size().y;
-            painter.galley(egui::pos2(r.left() + 4.0, ty), g, *color);
+        for (galley, color) in galleys {
+            let gh = galley.size().y;
+            painter.galley(egui::pos2(r.left() + 4.0, ty), galley, color);
             ty += gh + 1.0;
         }
     }

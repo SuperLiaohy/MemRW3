@@ -1,5 +1,5 @@
 use super::fft::{FftResult, FftWindowType};
-use super::legend::ChartLegend;
+use super::legend::{ChartLegend, LegendId};
 use crate::dwarf::types::ExtendType;
 use crate::model::{BindingId, VariablePool, VariableReadClass};
 use crate::tr;
@@ -13,7 +13,6 @@ use egui_plot::{Line, Plot, PlotBounds, PlotPoint, PlotPoints, Points};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
-use std::time::Instant;
 
 const ZOOM_MODE_BUTTON_SIZE: [f32; 2] = [42.0, 22.0];
 const FFT_TOGGLE_BUTTON_SIZE: [f32; 2] = [80.0, 22.0];
@@ -23,7 +22,7 @@ const DEFAULT_POINT_MARKER_THRESHOLD: usize = 32;
 const MAX_POINT_MARKER_THRESHOLD: usize = 1000;
 type CursorValue = (String, f64, f64, Color32);
 type CursorOverlay = (f32, f32, Vec<CursorValue>);
-type FftSeries<'a> = (&'a str, Color32, std::sync::Arc<FftResult>, f64);
+type FftSeries<'a> = (LegendId, &'a str, Color32, std::sync::Arc<FftResult>, f64);
 
 #[derive(Clone, PartialEq)]
 pub enum YAxisMode {
@@ -66,14 +65,18 @@ impl FftScrollMode {
 
 pub struct ChartPluginState {
     pub legends: Vec<ChartLegend>,
-    pub editing_legend: Option<usize>,
+    next_legend_id: u64,
+    pub editing_legend: Option<LegendId>,
     pub show_line_dialog: bool,
     pub auto_scroll: bool,
     pub x_mode: XAxisMode,
     pub y_mode: YAxisMode,
-    pub acq_hz: f64,
+    x_width_draft: String,
+    y_min_draft: String,
+    y_max_draft: String,
+    fft_samples_draft: String,
     pub removed_binding_ids: Vec<BindingId>,
-    pub reset_timer: bool,
+    pending_toasts: Vec<(ToastLevel, String)>,
     pub edit_curve_name: String,
     pub edit_color: Color32,
     pub edit_buffer_size: usize,
@@ -82,8 +85,6 @@ pub struct ChartPluginState {
     log_writer: Option<BufWriter<std::fs::File>>,
     log_positions: Vec<usize>,
     logging_active: bool,
-    pub log_started: bool,
-    pub log_stopped: bool,
     pub cursor_txt: String,
     pub show_fft: bool,
     pub show_sparse_points: bool,
@@ -92,25 +93,31 @@ pub struct ChartPluginState {
     pub fft_window_type: FftWindowType,
     pub fft_scroll_mode: FftScrollMode,
     fft_plot_bounds: Option<(f64, f64, f64, f64)>,
+    fft_manual_bounds: bool,
+    fft_reset_auto_bounds: bool,
     pub td_scroll_mode: FftScrollMode,
     td_plot_bounds: Option<(f64, f64, f64, f64)>,
-    acq_frame_count: u64,
-    acq_last_reset: Instant,
     was_running: bool,
+    paused: bool,
+    needs_monotonic_check: bool,
 }
 
 impl Default for ChartPluginState {
     fn default() -> Self {
         Self {
             legends: Vec::new(),
+            next_legend_id: 1,
             editing_legend: None,
             show_line_dialog: false,
             auto_scroll: true,
             x_mode: XAxisMode::Auto,
             y_mode: YAxisMode::Auto,
-            acq_hz: 0.0,
+            x_width_draft: "6.000".to_owned(),
+            y_min_draft: "0.00".to_owned(),
+            y_max_draft: "10.00".to_owned(),
+            fft_samples_draft: "1024".to_owned(),
             removed_binding_ids: Vec::new(),
-            reset_timer: false,
+            pending_toasts: Vec::new(),
             edit_curve_name: String::new(),
             edit_color: Color32::WHITE,
             edit_buffer_size: 10000,
@@ -119,8 +126,6 @@ impl Default for ChartPluginState {
             log_writer: None,
             log_positions: Vec::new(),
             logging_active: false,
-            log_started: false,
-            log_stopped: false,
             cursor_txt: String::new(),
             show_fft: false,
             show_sparse_points: false,
@@ -129,16 +134,32 @@ impl Default for ChartPluginState {
             fft_window_type: FftWindowType::Hann,
             fft_scroll_mode: FftScrollMode::Both,
             fft_plot_bounds: None,
+            fft_manual_bounds: false,
+            fft_reset_auto_bounds: false,
             td_scroll_mode: FftScrollMode::Both,
             td_plot_bounds: None,
-            acq_frame_count: 0,
-            acq_last_reset: Instant::now(),
             was_running: false,
+            paused: false,
+            needs_monotonic_check: false,
         }
     }
 }
 
 impl ChartPluginState {
+    fn alloc_legend_id(&mut self) -> LegendId {
+        let id = LegendId(self.next_legend_id);
+        self.next_legend_id = self.next_legend_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn legend_by_id(&self, id: LegendId) -> Option<&ChartLegend> {
+        self.legends.iter().find(|legend| legend.id == id)
+    }
+
+    pub fn legend_by_id_mut(&mut self, id: LegendId) -> Option<&mut ChartLegend> {
+        self.legends.iter_mut().find(|legend| legend.id == id)
+    }
+
     pub fn add_legend(
         &mut self,
         variable_id: usize,
@@ -146,33 +167,76 @@ impl ChartPluginState {
         pool: &VariablePool,
         curve_name: String,
         color: Color32,
-    ) {
-        if let Some(var) = pool.get(variable_id) {
-            let mut legend = match binding_id {
-                Some(binding_id) => {
-                    ChartLegend::with_binding(variable_id, binding_id, var.name.clone())
-                }
-                None => ChartLegend::new(variable_id, var.name.clone()),
-            };
-            legend.curve_name = if curve_name.is_empty() {
-                var.name.clone()
-            } else {
-                curve_name
-            };
-            legend.color = color;
-            self.legends.push(legend);
+    ) -> Option<LegendId> {
+        let var = pool.get(variable_id)?;
+        let id = self.alloc_legend_id();
+        let mut legend = match binding_id {
+            Some(binding_id) => {
+                ChartLegend::with_binding(id, variable_id, binding_id, var.name.clone())
+            }
+            None => ChartLegend::new(id, variable_id, var.name.clone()),
+        };
+        legend.curve_name = if curve_name.is_empty() {
+            var.name.clone()
+        } else {
+            curve_name
+        };
+        legend.color = color;
+        self.legends.push(legend);
+        Some(id)
+    }
+
+    pub fn remove_legend_by_id(&mut self, id: LegendId) -> bool {
+        let Some(index) = self.legends.iter().position(|legend| legend.id == id) else {
+            return false;
+        };
+        if let Some(binding_id) = self.legends[index].binding_id {
+            self.removed_binding_ids.push(binding_id);
+        }
+        self.legends.remove(index);
+        if self.editing_legend == Some(id) {
+            self.editing_legend = None;
+            self.show_line_dialog = false;
+        }
+        true
+    }
+
+    pub(super) fn clear_history_only(&mut self) {
+        for legend in &mut self.legends {
+            legend.clear_history();
+        }
+        self.auto_scroll = true;
+        self.td_plot_bounds = None;
+        self.fft_plot_bounds = None;
+        self.fft_manual_bounds = false;
+        self.fft_reset_auto_bounds = true;
+    }
+
+    pub(super) fn stop_logging(&mut self) -> Option<(ToastLevel, String)> {
+        let had_active = self.logging_active || self.log_writer.is_some();
+        self.logging_active = false;
+        let flush_result = self.log_writer.take().map(|mut writer| writer.flush());
+        if !had_active {
+            return None;
+        }
+        match flush_result {
+            Some(Err(err)) => Some((
+                ToastLevel::Error,
+                tr!("CSV 日志刷盘失败: {}", "Failed to flush CSV log: {}", err),
+            )),
+            _ => Some((
+                ToastLevel::Success,
+                tr!("Log 停止", "Log stopped.").to_owned(),
+            )),
         }
     }
-    pub fn remove_legend(&mut self, index: usize) {
-        if index < self.legends.len() {
-            if let Some(binding_id) = self.legends[index].binding_id {
-                self.removed_binding_ids.push(binding_id);
-            }
-            self.legends.remove(index);
-            if self.editing_legend == Some(index) {
-                self.editing_legend = None;
-            }
-        }
+
+    fn drain_toasts(&mut self, actions: &mut Vec<PluginAction>) {
+        actions.extend(
+            self.pending_toasts
+                .drain(..)
+                .map(|(level, message)| PluginAction::Toast { level, message }),
+        );
     }
 }
 
@@ -243,25 +307,41 @@ impl MemRWPlugin for ChartPluginState {
             ctx.running,
             ctx.acquisition_requested,
         );
-        Vec::new()
+        let mut actions = Vec::new();
+        self.drain_toasts(&mut actions);
+        actions
+    }
+
+    fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
+        let mut actions = Vec::new();
+        if !enabled {
+            self.paused = true;
+            self.needs_monotonic_check = true;
+            self.was_running = false;
+            if let Some((level, message)) = self.stop_logging() {
+                actions.push(PluginAction::Toast { level, message });
+            }
+        } else {
+            self.paused = false;
+        }
+        for legend in &self.legends {
+            if let Some(binding_id) = legend.binding_id {
+                actions.push(PluginAction::SetVariableEnabled {
+                    binding_id,
+                    enabled,
+                });
+            }
+        }
+        actions
     }
 
     fn reset_data(&mut self) {
-        if self.logging_active {
-            self.log_stopped = true;
+        if let Some(toast) = self.stop_logging() {
+            self.pending_toasts.push(toast);
         }
-        for legend in &mut self.legends {
-            legend.data_history.clear();
-            legend.plot_bridge = None;
-        }
-        self.auto_scroll = true;
-        self.td_plot_bounds = None;
-        self.fft_plot_bounds = None;
-        self.acq_hz = 0.0;
-        self.acq_frame_count = 0;
+        self.clear_history_only();
         self.was_running = false;
-        self.log_writer = None;
-        self.logging_active = false;
+        self.needs_monotonic_check = false;
     }
 
     fn render(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
@@ -276,24 +356,7 @@ impl MemRWPlugin for ChartPluginState {
         for binding_id in self.removed_binding_ids.drain(..) {
             actions.push(PluginAction::RemoveVariable { binding_id });
         }
-        if self.reset_timer {
-            self.reset_timer = false;
-            actions.push(PluginAction::ResetTimer);
-        }
-        if self.log_started {
-            self.log_started = false;
-            actions.push(PluginAction::Toast {
-                level: ToastLevel::Success,
-                message: tr!("Log 开始", "Log started.").to_owned(),
-            });
-        }
-        if self.log_stopped {
-            self.log_stopped = false;
-            actions.push(PluginAction::Toast {
-                level: ToastLevel::Success,
-                message: tr!("Log 停止", "Log stopped.").to_owned(),
-            });
-        }
+        self.drain_toasts(&mut actions);
 
         actions
     }
@@ -313,21 +376,38 @@ impl MemRWPlugin for ChartPluginState {
             ui.data_mut(|d| *d.get_temp_mut_or(color_id, Color32::from_rgb(66, 133, 244)));
         let mut curve_name = temp_text_value(ui, name_id, name_default_id, default_name);
 
-        chart_add_config_ui(ui, default_name, &mut curve_name, &mut chart_color);
-        let added = ui.button(tr!("添加到 Chart", "Add to Chart")).clicked();
+        let mut added = false;
+        ui.add_enabled_ui(!self.logging_active, |ui| {
+            chart_add_config_ui(ui, default_name, &mut curve_name, &mut chart_color);
+            added = ui.button(tr!("添加到 Chart", "Add to Chart")).clicked();
+        });
+        if self.logging_active {
+            ui.small(
+                RichText::new(tr!(
+                    "CSV 记录期间不可添加曲线",
+                    "Cannot add curves while CSV logging is active."
+                ))
+                .color(theme::muted_text(ui)),
+            );
+        }
 
         ui.data_mut(|d| {
             d.insert_temp(color_id, chart_color);
             d.insert_temp(name_id, curve_name.clone());
         });
 
-        if added {
+        if added && !self.logging_active {
             let candidate = candidate()?;
-            let (variable_id, binding_id) =
-                pool.intern_and_bind(&candidate.to_spec(), true, VariableReadClass::Stream);
+            let (variable_id, binding_id) = pool.intern_and_bind(
+                &candidate.to_spec(),
+                !self.paused,
+                VariableReadClass::Stream,
+            );
             self.add_legend(variable_id, Some(binding_id), pool, curve_name, chart_color);
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(added)
     }
 
     fn is_dialog_open(&self) -> bool {
@@ -420,7 +500,8 @@ impl MemRWPlugin for ChartPluginState {
                         saved.variable_name
                     )
                 })?;
-            let mut legend = ChartLegend::with_binding(var_id, binding_id, saved.curve_name);
+            let id = self.alloc_legend_id();
+            let mut legend = ChartLegend::with_binding(id, var_id, binding_id, saved.curve_name);
             legend.color = Color32::from_rgba_premultiplied(
                 saved.color[0],
                 saved.color[1],
@@ -428,7 +509,7 @@ impl MemRWPlugin for ChartPluginState {
                 saved.color[3],
             );
             legend.visible = saved.visible;
-            legend.buffer_size = saved.buffer_size;
+            legend.buffer_size = saved.buffer_size.max(1);
             self.legends.push(legend);
         }
         Ok(())

@@ -20,32 +20,7 @@ pub fn chart_add_config_ui(
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label(tr!("颜色:", "Color:"));
-        color_pick(ui, out_color);
-    });
-}
-
-pub(super) fn color_pick(ui: &mut Ui, current: &mut Color32) {
-    ui.vertical(|ui| {
-        ui.color_edit_button_srgba(current);
-        let colors = super::super::legend::preset_colors();
-        egui::Grid::new("add_color_grid").show(ui, |ui| {
-            for (i, &c) in colors.iter().enumerate() {
-                let fill = if *current == c {
-                    c
-                } else {
-                    c.linear_multiply(0.5)
-                };
-                if ui
-                    .add_sized([18.0, 18.0], egui::Button::new("").fill(fill))
-                    .clicked()
-                {
-                    *current = c;
-                }
-                if (i + 1) % 6 == 0 {
-                    ui.end_row();
-                }
-            }
-        });
+        super::super::line_dialog::color_pick(ui, "add_color_grid", out_color);
     });
 }
 
@@ -84,15 +59,15 @@ pub fn chart_panel(
             ui.add_space(2.0);
 
             ui.horizontal(|ui| {
-                if ui.button(tr!("清空", "Clear")).clicked() {
-                    for legend in &mut state.legends {
-                        legend.data_history.clear();
-                    }
-                    state.auto_scroll = true;
-                    state.td_plot_bounds = None;
-                    state.acq_hz = 0.0;
-                    state.acq_frame_count = 0;
-                    state.reset_timer = true;
+                if ui
+                    .button(tr!("清空", "Clear"))
+                    .on_hover_text(tr!(
+                        "仅清空 Chart 内存中的曲线历史（不影响 CSV 日志、Table 或寄存器）",
+                        "Clear only in-memory Chart history (does not affect CSV logging, Table, or SVD registers)"
+                    ))
+                    .clicked()
+                {
+                    state.clear_history_only();
                 }
                 if ui.button(tr!("回到最新", "Go to latest")).clicked() {
                     state.auto_scroll = true;
@@ -144,21 +119,25 @@ pub fn chart_panel(
                             let xr = visible_history_bounds(&state.legends)
                                 .map(|(x_min, x_max, _, _)| (x_max - x_min).max(6.0))
                                 .unwrap_or(6.0);
-                            state.x_mode = XAxisMode::Fixed(xr.max(6.0));
+                            let width = xr.max(6.0);
+                            state.x_mode = XAxisMode::Fixed(width);
+                            state.x_width_draft = format!("{width:.3}");
                         }
                     });
                 if let XAxisMode::Fixed(w) = &mut state.x_mode {
-                    let mut w_str = format!("{:.3}", *w);
-                    if ui
-                        .add_sized(
-                            [65.0, 20.0],
-                            egui::TextEdit::singleline(&mut w_str).hint_text("s"),
-                        )
-                        .changed()
+                    let resp = ui.add_sized(
+                        [65.0, 20.0],
+                        egui::TextEdit::singleline(&mut state.x_width_draft).hint_text("s"),
+                    );
+                    if resp.changed()
+                        && let Ok(v) = state.x_width_draft.trim().parse::<f64>()
+                        && v.is_finite()
+                        && v >= 0.001
                     {
-                        if let Ok(v) = w_str.parse::<f64>() {
-                            *w = v.max(0.001);
-                        }
+                        *w = v;
+                    }
+                    if resp.lost_focus() {
+                        state.x_width_draft = format!("{:.3}", *w);
                     }
                     ui.label("s");
                 }
@@ -183,10 +162,11 @@ pub fn chart_panel(
                                 .map(|(_, _, y_min, y_max)| (y_min, y_max))
                                 .unwrap_or((0.0, 0.0));
                             let range = (hi - lo).max(10.0);
-                            state.y_mode = YAxisMode::Fixed {
-                                min: lo - range * 0.1,
-                                max: hi + range * 0.1,
-                            };
+                            let min = lo - range * 0.1;
+                            let max = hi + range * 0.1;
+                            state.y_mode = YAxisMode::Fixed { min, max };
+                            state.y_min_draft = format!("{min:.2}");
+                            state.y_max_draft = format!("{max:.2}");
                         }
                         if ui
                             .selectable_label(state.y_mode == YAxisMode::None, tr!("无", "None"))
@@ -197,24 +177,34 @@ pub fn chart_panel(
                     });
                 if let YAxisMode::Fixed { min, max } = &mut state.y_mode {
                     ui.label("min:");
-                    let mut min_str = format!("{:.2}", *min);
-                    if ui
-                        .add_sized([55.0, 20.0], egui::TextEdit::singleline(&mut min_str))
-                        .changed()
+                    let min_resp = ui.add_sized(
+                        [55.0, 20.0],
+                        egui::TextEdit::singleline(&mut state.y_min_draft),
+                    );
+                    if min_resp.changed()
+                        && let Ok(v) = state.y_min_draft.trim().parse::<f64>()
+                        && v.is_finite()
+                        && v < *max
                     {
-                        if let Ok(v) = min_str.parse::<f64>() {
-                            *min = v;
-                        }
+                        *min = v;
+                    }
+                    if min_resp.lost_focus() {
+                        state.y_min_draft = format!("{:.2}", *min);
                     }
                     ui.label("max:");
-                    let mut max_str = format!("{:.2}", *max);
-                    if ui
-                        .add_sized([55.0, 20.0], egui::TextEdit::singleline(&mut max_str))
-                        .changed()
+                    let max_resp = ui.add_sized(
+                        [55.0, 20.0],
+                        egui::TextEdit::singleline(&mut state.y_max_draft),
+                    );
+                    if max_resp.changed()
+                        && let Ok(v) = state.y_max_draft.trim().parse::<f64>()
+                        && v.is_finite()
+                        && v > *min
                     {
-                        if let Ok(v) = max_str.parse::<f64>() {
-                            *max = v;
-                        }
+                        *max = v;
+                    }
+                    if max_resp.lost_focus() {
+                        state.y_max_draft = format!("{:.2}", *max);
                     }
                 }
                 if !state.auto_scroll {
@@ -299,14 +289,13 @@ pub fn chart_panel(
         });
 
         if state.show_line_dialog {
-            if let Some(edit_idx) = state.editing_legend {
-                let (ext_info, win_title) = {
-                    let legend = &state.legends[edit_idx];
-                    let ext_info = pool
-                        .get(legend.variable_id)
-                        .map(|v| (v.name.clone(), v.address, v.ext_type.clone(), v.size));
-                    (ext_info, legend.curve_name.clone())
-                };
+            if let Some(edit_id) = state.editing_legend
+                && let Some(legend) = state.legend_by_id(edit_id)
+            {
+                let ext_info = pool
+                    .get(legend.variable_id)
+                    .map(|v| (v.name.clone(), v.address, v.ext_type.clone(), v.size));
+                let win_title = legend.curve_name.clone();
                 let mut action: Option<super::super::line_dialog::DialogAction> = None;
                 egui::Modal::new(egui::Id::new("line_dialog_modal")).show(ui.ctx(), |ui| {
                     ui.set_width(320.0);
@@ -340,25 +329,33 @@ pub fn chart_panel(
                 if let Some(act) = action {
                     match act {
                         super::super::line_dialog::DialogAction::Delete => {
-                            state.remove_legend(edit_idx);
+                            if !state.logging_active {
+                                state.remove_legend_by_id(edit_id);
+                            }
                         }
                         super::super::line_dialog::DialogAction::Cancel => {}
                         super::super::line_dialog::DialogAction::Confirm => {
-                            let legend = &mut state.legends[edit_idx];
-                            legend.curve_name = std::mem::take(&mut state.edit_curve_name);
-                            legend.color = state.edit_color;
-                            legend.visible = state.edit_visible;
-                            if legend.buffer_size != state.edit_buffer_size {
-                                legend.buffer_size = state.edit_buffer_size;
-                                legend.data_history = std::collections::VecDeque::with_capacity(
-                                    state.edit_buffer_size,
-                                );
+                            let logging_active = state.logging_active;
+                            let new_name = std::mem::take(&mut state.edit_curve_name);
+                            let new_color = state.edit_color;
+                            let new_visible = state.edit_visible;
+                            let new_buffer_size = state.edit_buffer_size;
+                            if let Some(legend) = state.legend_by_id_mut(edit_id) {
+                                if !logging_active && !new_name.is_empty() {
+                                    legend.curve_name = new_name;
+                                }
+                                legend.color = new_color;
+                                legend.visible = new_visible;
+                                if legend.buffer_size != new_buffer_size {
+                                    legend.resize_buffer(new_buffer_size);
+                                }
                             }
                         }
                     }
                     state.show_line_dialog = false;
                 }
             } else {
+                state.editing_legend = None;
                 state.show_line_dialog = false;
             }
         }

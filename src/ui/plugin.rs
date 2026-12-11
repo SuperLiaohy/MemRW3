@@ -75,7 +75,6 @@ pub enum PluginAction {
     WriteRegister {
         request: RegisterWriteRequest,
     },
-    ResetTimer,
     RebuildSlots,
     Debug {
         request_id: u64,

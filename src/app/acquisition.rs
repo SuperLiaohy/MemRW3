@@ -44,22 +44,13 @@ impl MemRW3App {
         if !self.session.timer_was_started {
             for variable in self.session.config.pool.iter() {
                 variable.incoming.discard_all();
+                variable.latest.clear();
             }
             self.reset_active_plugin_data();
             self.reset_timer();
             self.session.timer_was_started = true;
         }
         self.session.set_running(true);
-    }
-
-    pub fn clear_all_buffers(&mut self) {
-        self.session.timer_was_started = self.session.is_running();
-        self.reset_plugin_data();
-        self.reset_timer();
-        for var in self.session.config.pool.iter() {
-            var.incoming.discard_all();
-            var.latest.clear();
-        }
     }
 
     pub(super) fn next_request_id(&mut self) -> u64 {

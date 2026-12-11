@@ -28,10 +28,10 @@ pub fn line_dialog_ui(
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
             ui.label(tr!("曲线名称:", "Curve name:"));
-            ui.text_edit_singleline(curve_name);
+            ui.add_enabled(!logging_active, egui::TextEdit::singleline(curve_name));
             ui.end_row();
             ui.label(tr!("颜色:", "Color:"));
-            color_pick(ui, color);
+            color_pick(ui, "dialog_color_grid", color);
             ui.end_row();
             ui.label(tr!("缓冲区:", "Buffer:"));
             ui.add_enabled_ui(!running, |ui| {
@@ -59,7 +59,7 @@ pub fn line_dialog_ui(
             ui.end_row();
 
             ui.label(tr!("类型:", "Type:"));
-            ui.label(extend_type_label(ext_type));
+            ui.label(ext_type.label());
             ui.end_row();
 
             ui.label(tr!("大小:", "Size:"));
@@ -91,27 +91,11 @@ pub fn line_dialog_ui(
     result
 }
 
-fn extend_type_label(et: &ExtendType) -> &'static str {
-    match et {
-        ExtendType::U8 => "u8",
-        ExtendType::U16 => "u16",
-        ExtendType::U32 => "u32",
-        ExtendType::U64 => "u64",
-        ExtendType::I8 => "i8",
-        ExtendType::I16 => "i16",
-        ExtendType::I32 => "i32",
-        ExtendType::I64 => "i64",
-        ExtendType::Float => "float",
-        ExtendType::Double => "double",
-        ExtendType::Other => "other",
-    }
-}
-
-fn color_pick(ui: &mut Ui, current: &mut Color32) {
+pub(super) fn color_pick(ui: &mut Ui, id_salt: impl std::hash::Hash, current: &mut Color32) {
     ui.vertical(|ui| {
         ui.color_edit_button_srgba(current);
         let colors = preset_colors();
-        egui::Grid::new("dialog_color_grid").show(ui, |ui| {
+        egui::Grid::new(id_salt).show(ui, |ui| {
             for (i, &c) in colors.iter().enumerate() {
                 let fill = if *current == c {
                     c

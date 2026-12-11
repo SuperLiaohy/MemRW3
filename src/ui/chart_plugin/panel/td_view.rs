@@ -102,31 +102,31 @@ pub(super) fn render_chart(ui: &mut Ui, state: &mut ChartPluginState) {
         .y_axis_formatter(|v, _range| y_axis_fmt(v.value))
         .set_margin_fraction(egui::vec2(0.02, 0.05))
         .show(ui, |plot_ui| {
-            for (legend_index, legend) in state.legends.iter().enumerate() {
+            for legend in &state.legends {
                 if !legend.visible || legend.data_history.len() < 2 {
                     continue;
                 }
                 let (first, second) = legend.data_history.as_slices();
                 plot_ui.line(
                     Line::new(legend.curve_name.clone(), PlotPoints::Borrowed(first))
-                        .id(egui::Id::new(("chart_line", legend_index, 0)))
+                        .id(egui::Id::new(("chart_line", legend.id, 0)))
                         .color(legend.color)
-                        .width(1.5),
+                        .width(1.5_f32),
                 );
                 if let Some(bridge) = legend.plot_bridge.as_ref() {
                     plot_ui.line(
                         Line::new(legend.curve_name.clone(), PlotPoints::Borrowed(bridge))
-                            .id(egui::Id::new(("chart_line", legend_index, 1)))
+                            .id(egui::Id::new(("chart_line", legend.id, 1)))
                             .color(legend.color)
-                            .width(1.5),
+                            .width(1.5_f32),
                     );
                 }
                 if !second.is_empty() {
                     plot_ui.line(
                         Line::new(legend.curve_name.clone(), PlotPoints::Borrowed(second))
-                            .id(egui::Id::new(("chart_line", legend_index, 2)))
+                            .id(egui::Id::new(("chart_line", legend.id, 2)))
                             .color(legend.color)
-                            .width(1.5),
+                            .width(1.5_f32),
                     );
                 }
             }
@@ -149,7 +149,7 @@ pub(super) fn render_chart(ui: &mut Ui, state: &mut ChartPluginState) {
                 plot_ui.vline(
                     egui_plot::VLine::new("cursor", t)
                         .color(cursor_line)
-                        .width(1.0),
+                        .width(1.0_f32),
                 );
             } else {
                 state.cursor_txt.clear();
@@ -180,7 +180,7 @@ pub(super) fn render_chart(ui: &mut Ui, state: &mut ChartPluginState) {
                     bounds.min()[1],
                     bounds.max()[1],
                 ];
-                for (legend_index, legend) in state.legends.iter().enumerate() {
+                for legend in &state.legends {
                     if let Some(points) =
                         sparse_visible_points(legend, visible_bounds, state.sparse_point_threshold)
                     {
@@ -189,9 +189,9 @@ pub(super) fn render_chart(ui: &mut Ui, state: &mut ChartPluginState) {
                                 format!("{} visible points", legend.curve_name),
                                 PlotPoints::Owned(points),
                             )
-                            .id(egui::Id::new(("chart_visible_points", legend_index)))
+                            .id(egui::Id::new(("chart_visible_points", legend.id)))
                             .color(legend.color)
-                            .radius(3.0)
+                            .radius(3.0_f32)
                             .allow_hover(false),
                         );
                     }
@@ -209,31 +209,29 @@ pub(super) fn render_chart(ui: &mut Ui, state: &mut ChartPluginState) {
 
     if let Some((sx, sy, cursor_data)) = &cursor_labels {
         let font_id = egui::FontId::proportional(11.0);
-        let mut max_w = 0.0f32;
-        let mut total_h = 0.0f32;
-        for (name, dt, dv, _) in cursor_data {
-            let line = format!("{}: {:.3} @ {}", name, dv, fmt_time(*dt));
-            let g = ui
-                .painter()
-                .layout_no_wrap(line, font_id.clone(), theme::palette(ui).text);
-            max_w = max_w.max(g.size().x);
-            total_h += g.size().y + 1.0;
+        let painter = ui.painter().with_clip_rect(plot_frame);
+        let mut max_w = 0.0_f32;
+        let mut total_h = 0.0_f32;
+        let mut galleys = Vec::with_capacity(cursor_data.len());
+        for (name, dt, dv, color) in cursor_data {
+            let line = format_td_cursor_line(name, *dt, *dv);
+            let galley = painter.layout_no_wrap(line, font_id.clone(), *color);
+            max_w = max_w.max(galley.size().x);
+            total_h += galley.size().y + 1.0;
+            galleys.push((galley, *color));
         }
         let w = max_w + 8.0;
         let h = total_h + 4.0;
         let r = confined_overlay_rect(plot_frame, egui::pos2(*sx, *sy), egui::vec2(w, h));
-        let painter = ui.painter().with_clip_rect(plot_frame);
         painter.rect_filled(
             r,
             egui::CornerRadius::same(3),
             theme::palette(ui).tooltip_bg,
         );
         let mut ty = r.top() + 2.0;
-        for (name, dt, dv, color) in cursor_data {
-            let line = format!("{}: {} @ {:.3}", name, fmt_time(*dt), dv);
-            let g = painter.layout_no_wrap(line, font_id.clone(), *color);
-            let gh = g.size().y;
-            painter.galley(egui::pos2(r.left() + 4.0, ty), g, *color);
+        for (galley, color) in galleys {
+            let gh = galley.size().y;
+            painter.galley(egui::pos2(r.left() + 4.0, ty), galley, color);
             ty += gh + 1.0;
         }
     }
@@ -242,6 +240,10 @@ pub(super) fn render_chart(ui: &mut Ui, state: &mut ChartPluginState) {
     ui.data_mut(|d| {
         d.insert_temp(legend_metrics_id, legend_metrics);
     });
+}
+
+pub(super) fn format_td_cursor_line(name: &str, dt: f64, dv: f64) -> String {
+    format!("{name}: {dv:.3} @ {}", fmt_time(dt))
 }
 
 pub(super) const LEGEND_OVERLAY_MARGIN: f32 = 8.0;
@@ -402,8 +404,8 @@ pub(super) fn legend_overlay(
         egui::Sense::click_and_drag(),
     );
 
-    let mut toggle = None;
-    let mut edit = None;
+    let mut toggle: Option<LegendId> = None;
+    let mut edit: Option<LegendId> = None;
 
     let mut content_ui = ui.new_child(
         egui::UiBuilder::new()
@@ -450,7 +452,7 @@ pub(super) fn legend_overlay(
     #[cfg_attr(not(test), allow(unused_variables))]
     let scroll_output = scroll_area.show(&mut content_ui, |ui| {
         row_width = ui.available_width().max(0.0);
-        for (i, legend) in state.legends.iter().enumerate() {
+        for legend in &state.legends {
             let (_, row_rect) = ui.allocate_space(egui::vec2(row_width, LEGEND_ROW_HEIGHT));
             if !ui.is_rect_visible(row_rect) {
                 continue;
@@ -459,16 +461,16 @@ pub(super) fn legend_overlay(
             let resp = ui
                 .interact(
                     row_rect,
-                    ui.make_persistent_id(("chart_legend_row", i)),
+                    ui.make_persistent_id(("chart_legend_row", legend.id)),
                     egui::Sense::click(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
 
             if resp.clicked() {
-                toggle = Some(i);
+                toggle = Some(legend.id);
             }
             if resp.secondary_clicked() {
-                edit = Some(i);
+                edit = Some(legend.id);
             }
 
             if resp.hovered() {
@@ -521,17 +523,28 @@ pub(super) fn legend_overlay(
         }
     });
 
-    if let Some(i) = toggle {
-        state.legends[i].visible = !state.legends[i].visible;
+    if let Some(id) = toggle
+        && let Some(legend) = state.legend_by_id_mut(id)
+    {
+        legend.visible = !legend.visible;
     }
-    if let Some(i) = edit {
-        state.editing_legend = Some(i);
+    if let Some(id) = edit
+        && let Some((curve_name, color, buffer_size, visible)) =
+            state.legend_by_id(id).map(|legend| {
+                (
+                    legend.curve_name.clone(),
+                    legend.color,
+                    legend.buffer_size,
+                    legend.visible,
+                )
+            })
+    {
+        state.editing_legend = Some(id);
         state.show_line_dialog = true;
-        let legend = &state.legends[i];
-        state.edit_curve_name = legend.curve_name.clone();
-        state.edit_color = legend.color;
-        state.edit_buffer_size = legend.buffer_size;
-        state.edit_visible = legend.visible;
+        state.edit_curve_name = curve_name;
+        state.edit_color = color;
+        state.edit_buffer_size = buffer_size;
+        state.edit_visible = visible;
     }
 
     Some(LegendOverlayMetrics {

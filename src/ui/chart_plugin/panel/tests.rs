@@ -2,21 +2,21 @@ use std::collections::HashMap;
 
 use eframe::egui;
 
-use crate::model::{ScalarType, VariablePool, VariableSpec};
-use crate::ui::plugin::MemRWPlugin;
+use crate::model::{ScalarType, VariablePool, VariableReadClass, VariableSpec};
+use crate::ui::plugin::{MemRWPlugin, PluginAction, ToastLevel};
 
 use super::data::{
-    sparse_visible_points, update_chart_data, visible_history_bounds, write_log_frame,
+    csv_escape, sparse_visible_points, update_chart_data, visible_history_bounds, write_log_frame,
 };
 use super::fft_view::{confined_overlay_rect, fft_toggle_button, zoom_mode_button};
 use super::td_view::{
     LEGEND_MAX_VISIBLE_ROWS, LEGEND_OVERLAY_MARGIN, LEGEND_OVERLAY_MAX_HEIGHT,
     LEGEND_OVERLAY_PADDING_Y, LEGEND_OVERLAY_WIDTH, LEGEND_ROW_GAP, LEGEND_ROW_HEIGHT,
-    LegendOverlayMetrics, layout_truncated_legend_name, legend_overlay, legend_overlay_colors,
-    legend_overlay_layout, render_chart,
+    LegendOverlayMetrics, format_td_cursor_line, layout_truncated_legend_name, legend_overlay,
+    legend_overlay_colors, legend_overlay_layout, render_chart,
 };
 use super::{ChartPluginState, FFT_TOGGLE_BUTTON_SIZE, FftScrollMode, ZOOM_MODE_BUTTON_SIZE};
-use crate::ui::chart_plugin::legend::ChartLegend;
+use crate::ui::chart_plugin::legend::{ChartLegend, LegendId};
 
 fn add_u8(pool: &mut VariablePool, name: &str, address: u64) -> usize {
     pool.add(&VariableSpec {
@@ -33,8 +33,8 @@ fn log_writer_merges_fifo_batches_without_timestamp_scratch() {
     let first_id = add_u8(&mut pool, "first", 0x1000);
     let second_id = add_u8(&mut pool, "second", 0x1001);
     let legends = vec![
-        ChartLegend::new(first_id, "first".to_owned()),
-        ChartLegend::new(second_id, "second".to_owned()),
+        ChartLegend::new(LegendId(1), first_id, "first".to_owned()),
+        ChartLegend::new(LegendId(2), second_id, "second".to_owned()),
     ];
     let mut frame_data = HashMap::new();
     frame_data.insert(first_id, vec![(1.0, [1; 8]), (2.0, [2; 8])]);
@@ -42,7 +42,9 @@ fn log_writer_merges_fifo_batches_without_timestamp_scratch() {
 
     let mut output = Vec::new();
     let mut positions = Vec::new();
-    write_log_frame(&mut output, &mut positions, &legends, &pool, &frame_data);
+    let wrote_any =
+        write_log_frame(&mut output, &mut positions, &legends, &pool, &frame_data).unwrap();
+    assert!(wrote_any);
 
     assert_eq!(
         String::from_utf8(output).unwrap(),
@@ -54,11 +56,11 @@ fn log_writer_merges_fifo_batches_without_timestamp_scratch() {
 
 #[test]
 fn hidden_curves_do_not_affect_view_bounds() {
-    let mut visible = ChartLegend::new(0, "visible".to_owned());
+    let mut visible = ChartLegend::new(LegendId(1), 0, "visible".to_owned());
     visible.push_prepared(1.0, -2.0);
     visible.push_prepared(3.0, 4.0);
 
-    let mut hidden = ChartLegend::new(1, "hidden".to_owned());
+    let mut hidden = ChartLegend::new(LegendId(2), 1, "hidden".to_owned());
     hidden.push_prepared(-100.0, -1000.0);
     hidden.push_prepared(100.0, 1000.0);
     hidden.visible = false;
@@ -71,7 +73,7 @@ fn hidden_curves_do_not_affect_view_bounds() {
 
 #[test]
 fn point_markers_use_only_points_inside_the_current_plot_view() {
-    let mut legend = ChartLegend::new(0, "visible".to_owned());
+    let mut legend = ChartLegend::new(LegendId(1), 0, "visible".to_owned());
     for value in 0..10 {
         legend.push_prepared(value as f64, value as f64);
     }
@@ -85,6 +87,9 @@ fn point_markers_use_only_points_inside_the_current_plot_view() {
         vec![(3.0, 3.0), (4.0, 4.0), (5.0, 5.0), (6.0, 6.0)]
     );
     assert!(sparse_visible_points(&legend, [2.0, 7.0, 3.0, 6.0], 4).is_none());
+    // Reversed or NaN bounds must return None instead of panicking on slice indexing.
+    assert!(sparse_visible_points(&legend, [7.0, 2.0, 3.0, 6.0], 20).is_none());
+    assert!(sparse_visible_points(&legend, [f64::NAN, 7.0, 3.0, 6.0], 20).is_none());
 
     legend.visible = false;
     assert!(sparse_visible_points(&legend, [0.0, 9.0, 0.0, 9.0], 20).is_none());
@@ -325,7 +330,11 @@ fn legend_overlay_scrolls_without_zooming_plot_and_supports_row_clicks() {
     let ctx = egui::Context::default();
     let mut state = ChartPluginState::default();
     for i in 0..(LEGEND_MAX_VISIBLE_ROWS + 5) {
-        let mut legend = ChartLegend::new(i, format!("channel_{i}_very_long_signal_name"));
+        let mut legend = ChartLegend::new(
+            LegendId((i + 1) as u64),
+            i,
+            format!("channel_{i}_very_long_signal_name"),
+        );
         legend.push_prepared(0.0, i as f64);
         legend.push_prepared(1.0, (i + 1) as f64);
         state.legends.push(legend);
@@ -417,7 +426,7 @@ fn legend_overlay_scrolls_without_zooming_plot_and_supports_row_clicks() {
     let mut click_state = ChartPluginState::default();
     click_state
         .legends
-        .push(ChartLegend::new(0, "alpha".to_owned()));
+        .push(ChartLegend::new(LegendId(1), 0, "alpha".to_owned()));
     let plot_rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(400.0, 300.0));
     let expected_layout = legend_overlay_layout(plot_rect, 1).unwrap();
     let first_row_center = egui::pos2(
@@ -500,7 +509,131 @@ fn legend_overlay_scrolls_without_zooming_plot_and_supports_row_clicks() {
         );
     }
     assert!(click_state.show_line_dialog);
-    assert_eq!(click_state.editing_legend, Some(0));
+    assert_eq!(click_state.editing_legend, Some(LegendId(1)));
+}
+
+#[test]
+fn legend_id_survives_deleting_earlier_legends() {
+    let mut pool = VariablePool::default();
+    let a = add_u8(&mut pool, "a", 0x1000);
+    let b = add_u8(&mut pool, "b", 0x1001);
+    let mut state = ChartPluginState::default();
+    let id_a = state
+        .add_legend(a, None, &pool, "a".into(), egui::Color32::RED)
+        .unwrap();
+    let id_b = state
+        .add_legend(b, None, &pool, "b".into(), egui::Color32::BLUE)
+        .unwrap();
+    state.editing_legend = Some(id_b);
+    state.show_line_dialog = true;
+
+    assert!(state.remove_legend_by_id(id_a));
+    assert_eq!(state.editing_legend, Some(id_b));
+    assert!(state.show_line_dialog);
+    assert_eq!(state.legend_by_id(id_b).unwrap().curve_name, "b");
+
+    assert!(state.remove_legend_by_id(id_b));
+    assert_eq!(state.editing_legend, None);
+    assert!(!state.show_line_dialog);
+}
+
+#[test]
+fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
+    let mut pool = VariablePool::default();
+    let (var_id, binding_id) = pool.intern_and_bind(
+        &VariableSpec {
+            name: "v".into(),
+            address: 0x2000_0000,
+            scalar_type: ScalarType::U8,
+            size: 1,
+        },
+        true,
+        VariableReadClass::Stream,
+    );
+    let mut state = ChartPluginState::default();
+    state.add_legend(
+        var_id,
+        Some(binding_id),
+        &pool,
+        "sig, \"1\"".into(),
+        egui::Color32::WHITE,
+    );
+
+    let csv_path =
+        std::env::temp_dir().join(format!("memrw3_chart_pause_{}.csv", std::process::id()));
+    state.log_file = Some(csv_path.clone());
+
+    let mut frame_data = HashMap::new();
+    frame_data.insert(var_id, vec![(10.0, [5; 8]), (11.0, [6; 8])]);
+    update_chart_data(&mut state, &pool, &frame_data, true, true);
+    assert!(state.logging_active);
+    assert_eq!(state.legends[0].data_history.len(), 2);
+
+    // Pausing disables stream bindings and flushes/closes the CSV safely.
+    let pause_actions = state.on_enabled_changed(false);
+    assert!(!state.logging_active);
+    assert!(pause_actions.iter().any(|action| matches!(
+        action,
+        PluginAction::SetVariableEnabled {
+            binding_id: id,
+            enabled: false
+        } if *id == binding_id
+    )));
+    assert!(pause_actions.iter().any(|action| matches!(
+        action,
+        PluginAction::Toast {
+            level: ToastLevel::Success,
+            ..
+        }
+    )));
+
+    let csv_contents = std::fs::read_to_string(&csv_path).unwrap();
+    let _ = std::fs::remove_file(&csv_path);
+    assert!(csv_contents.starts_with("timestamp,\"sig, \"\"1\"\"\"\n"));
+    assert!(csv_contents.contains("10.000000,5.000000\n"));
+
+    // Resuming re-enables stream bindings; if timestamps restarted at 0.0, stale points clear.
+    let resume_actions = state.on_enabled_changed(true);
+    assert!(resume_actions.iter().any(|action| matches!(
+        action,
+        PluginAction::SetVariableEnabled {
+            binding_id: id,
+            enabled: true
+        } if *id == binding_id
+    )));
+
+    // Clear log_file so resuming does not recreate temp file.
+    state.log_file = None;
+    let mut restarted_frame = HashMap::new();
+    restarted_frame.insert(var_id, vec![(0.0, [1; 8]), (0.5, [2; 8])]);
+    update_chart_data(&mut state, &pool, &restarted_frame, true, true);
+    assert_eq!(state.legends[0].data_history.len(), 2);
+    assert_eq!(state.legends[0].data_history.front().unwrap().x, 0.0);
+    assert_eq!(state.legends[0].data_history.back().unwrap().x, 0.5);
+}
+
+#[test]
+fn visible_history_bounds_ignores_non_finite_points() {
+    let mut legend = ChartLegend::new(LegendId(1), 0, "sig".into());
+    legend.push_prepared(0.0, f64::NAN);
+    legend.push_prepared(1.0, 2.0);
+    legend.push_prepared(3.0, f64::INFINITY);
+    legend.push_prepared(4.0, -5.0);
+    assert_eq!(
+        visible_history_bounds(&[legend]),
+        Some((1.0, 4.0, -5.0, 2.0))
+    );
+}
+
+#[test]
+fn csv_escape_and_td_cursor_format_are_consistent() {
+    assert_eq!(csv_escape("plain"), "plain");
+    assert_eq!(csv_escape("a,b"), "\"a,b\"");
+    assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");
+    assert_eq!(
+        format_td_cursor_line("sig", 1.25, 3.5),
+        "sig: 3.500 @ 1.25s"
+    );
 }
 
 #[test]

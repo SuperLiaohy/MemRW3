@@ -4,7 +4,11 @@ use std::collections::VecDeque;
 
 use crate::model::BindingId;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LegendId(pub u64);
+
 pub struct ChartLegend {
+    pub id: LegendId,
     pub fft_cache: super::fft::FftCache,
     pub variable_id: usize,
     pub binding_id: Option<BindingId>,
@@ -14,11 +18,13 @@ pub struct ChartLegend {
     pub buffer_size: usize,
     pub data_history: VecDeque<PlotPoint>,
     pub plot_bridge: Option<[PlotPoint; 2]>,
+    pub mutation_seq: u64,
 }
 
 impl ChartLegend {
-    pub fn new(variable_id: usize, curve_name: String) -> Self {
+    pub fn new(id: LegendId, variable_id: usize, curve_name: String) -> Self {
         Self {
+            id,
             fft_cache: super::fft::FftCache::default(),
             variable_id,
             binding_id: None,
@@ -28,25 +34,56 @@ impl ChartLegend {
             buffer_size: 5000,
             data_history: VecDeque::with_capacity(5000),
             plot_bridge: None,
+            mutation_seq: 0,
         }
     }
 
-    pub fn with_binding(variable_id: usize, binding_id: BindingId, curve_name: String) -> Self {
-        let mut legend = Self::new(variable_id, curve_name);
+    pub fn with_binding(
+        id: LegendId,
+        variable_id: usize,
+        binding_id: BindingId,
+        curve_name: String,
+    ) -> Self {
+        let mut legend = Self::new(id, variable_id, curve_name);
         legend.binding_id = Some(binding_id);
         legend
+    }
+
+    pub fn clear_history(&mut self) {
+        if !self.data_history.is_empty() || self.plot_bridge.is_some() {
+            self.data_history.clear();
+            self.plot_bridge = None;
+            self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        }
+    }
+
+    pub fn resize_buffer(&mut self, new_size: usize) {
+        let new_size = new_size.max(1);
+        self.buffer_size = new_size;
+        if self.data_history.len() > new_size {
+            let overflow = self.data_history.len() - new_size;
+            drop(self.data_history.drain(..overflow));
+            self.refresh_plot_bridge();
+            self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        }
     }
 
     /// Make room for an incoming batch and return how many oldest incoming
     /// samples can be skipped because they would be evicted immediately.
     pub fn prepare_batch(&mut self, incoming_len: usize) -> usize {
         if self.buffer_size == 0 {
-            self.data_history.clear();
+            if !self.data_history.is_empty() {
+                self.data_history.clear();
+                self.mutation_seq = self.mutation_seq.wrapping_add(1);
+            }
             return incoming_len;
         }
 
         if incoming_len >= self.buffer_size {
-            self.data_history.clear();
+            if !self.data_history.is_empty() {
+                self.data_history.clear();
+                self.mutation_seq = self.mutation_seq.wrapping_add(1);
+            }
             return incoming_len - self.buffer_size;
         }
 
@@ -57,6 +94,7 @@ impl ChartLegend {
             .saturating_sub(self.buffer_size);
         if overflow > 0 {
             drop(self.data_history.drain(..overflow));
+            self.mutation_seq = self.mutation_seq.wrapping_add(1);
         }
         0
     }
@@ -64,6 +102,7 @@ impl ChartLegend {
     pub fn push_prepared(&mut self, time: f64, value: f64) {
         debug_assert!(self.data_history.len() < self.buffer_size);
         self.data_history.push_back(PlotPoint::new(time, value));
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
     }
 
     pub fn refresh_plot_bridge(&mut self) {
@@ -103,11 +142,11 @@ mod tests {
 
     use egui_plot::PlotPoint;
 
-    use super::ChartLegend;
+    use super::{ChartLegend, LegendId};
 
     #[test]
     fn prepares_space_for_a_batch_once() {
-        let mut legend = ChartLegend::new(0, "test".to_owned());
+        let mut legend = ChartLegend::new(LegendId(1), 0, "test".to_owned());
         legend.buffer_size = 4;
         legend.data_history.extend(
             [(1.0, 1.0), (2.0, 2.0), (3.0, 3.0)].map(|(x, y)| egui_plot::PlotPoint::new(x, y)),
@@ -129,7 +168,7 @@ mod tests {
 
     #[test]
     fn skips_samples_that_cannot_fit() {
-        let mut legend = ChartLegend::new(0, "test".to_owned());
+        let mut legend = ChartLegend::new(LegendId(1), 0, "test".to_owned());
         legend.buffer_size = 2;
         legend
             .data_history
@@ -151,7 +190,7 @@ mod tests {
 
     #[test]
     fn bridges_wrapped_plot_slices() {
-        let mut legend = ChartLegend::new(0, "test".to_owned());
+        let mut legend = ChartLegend::new(LegendId(1), 0, "test".to_owned());
         legend.buffer_size = 4;
         legend.data_history = VecDeque::with_capacity(4);
         for value in 0..4 {
@@ -168,5 +207,31 @@ mod tests {
             legend.plot_bridge,
             Some([PlotPoint::new(3.0, 3.0), PlotPoint::new(4.0, 4.0)])
         );
+    }
+
+    #[test]
+    fn resize_buffer_preserves_existing_history_and_trims_only_when_shrinking() {
+        let mut legend = ChartLegend::new(LegendId(1), 0, "test".to_owned());
+        legend.buffer_size = 5;
+        for i in 0..5 {
+            legend.push_prepared(i as f64, i as f64 * 2.0);
+        }
+        let seq_before_grow = legend.mutation_seq;
+        legend.resize_buffer(10);
+        assert_eq!(legend.buffer_size, 10);
+        assert_eq!(legend.data_history.len(), 5);
+        assert_eq!(legend.mutation_seq, seq_before_grow);
+
+        legend.resize_buffer(3);
+        assert_eq!(legend.buffer_size, 3);
+        assert_eq!(
+            legend
+                .data_history
+                .iter()
+                .map(|p| (p.x, p.y))
+                .collect::<Vec<_>>(),
+            vec![(2.0, 4.0), (3.0, 6.0), (4.0, 8.0)]
+        );
+        assert_ne!(legend.mutation_seq, seq_before_grow);
     }
 }

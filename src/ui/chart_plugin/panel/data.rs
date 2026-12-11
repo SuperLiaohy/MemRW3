@@ -1,5 +1,31 @@
 use super::*;
 
+pub(super) fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        let mut escaped = String::with_capacity(field.len() + 2);
+        escaped.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                escaped.push('"');
+            }
+            escaped.push(ch);
+        }
+        escaped.push('"');
+        escaped
+    } else {
+        field.to_owned()
+    }
+}
+
+fn write_csv_header(writer: &mut impl Write, legends: &[ChartLegend]) -> std::io::Result<()> {
+    write!(writer, "timestamp")?;
+    for legend in legends {
+        write!(writer, ",{}", csv_escape(&legend.curve_name))?;
+    }
+    writeln!(writer)?;
+    writer.flush()
+}
+
 pub(super) fn update_chart_data(
     state: &mut ChartPluginState,
     pool: &VariablePool,
@@ -9,67 +35,109 @@ pub(super) fn update_chart_data(
 ) {
     if acquisition_requested {
         if !state.was_running {
-            state.acq_frame_count = 0;
-            state.acq_last_reset = Instant::now();
             state.was_running = true;
             if let Some(log_file) = &state.log_file {
-                match std::fs::File::create(log_file) {
-                    Ok(file) => {
-                        let mut writer = BufWriter::new(file);
-                        let _ = write!(writer, "timestamp");
-                        for legend in &state.legends {
-                            let _ = write!(writer, ",{}", legend.curve_name);
-                        }
-                        let _ = writeln!(writer);
+                match std::fs::File::create(log_file).and_then(|file| {
+                    let mut writer = BufWriter::new(file);
+                    write_csv_header(&mut writer, &state.legends)?;
+                    Ok(writer)
+                }) {
+                    Ok(writer) => {
                         state.log_writer = Some(writer);
                         state.logging_active = true;
-                        state.log_started = true;
+                        state.pending_toasts.push((
+                            ToastLevel::Success,
+                            tr!("Log 开始", "Log started.").to_owned(),
+                        ));
                     }
-                    Err(_) => state.logging_active = false,
+                    Err(err) => {
+                        state.log_writer = None;
+                        state.logging_active = false;
+                        state.pending_toasts.push((
+                            ToastLevel::Error,
+                            tr!("CSV 日志创建失败: {}", "Failed to create CSV log: {}", err),
+                        ));
+                    }
                 }
             }
         }
         if running {
+            if state.needs_monotonic_check {
+                let mut saw_incoming = false;
+                let mut timestamp_reset = false;
+                for legend in &state.legends {
+                    if let Some(data) = frame_data.get(&legend.variable_id)
+                        && let Some(&(first_ts, _)) = data.first()
+                    {
+                        saw_incoming = true;
+                        if let Some(last) = legend.data_history.back()
+                            && first_ts < last.x
+                        {
+                            timestamp_reset = true;
+                            break;
+                        }
+                    }
+                }
+                if timestamp_reset {
+                    state.clear_history_only();
+                }
+                if saw_incoming {
+                    state.needs_monotonic_check = false;
+                }
+            }
+
             for legend in &mut state.legends {
                 if let Some(data) = frame_data.get(&legend.variable_id) {
+                    if data.is_empty() {
+                        continue;
+                    }
                     let Some(variable) = pool.get(legend.variable_id) else {
                         continue;
                     };
-                    let sample_count = data.len() as u64;
                     let skip = legend.prepare_batch(data.len());
                     for (timestamp, raw) in data.iter().skip(skip) {
                         let value = decode_value_f64(raw, &variable.ext_type);
                         legend.push_prepared(*timestamp, value);
                     }
-                    state.acq_frame_count += sample_count;
                 }
             }
         }
-        let elapsed = state.acq_last_reset.elapsed().as_secs_f64();
-        if elapsed >= 1.0 {
-            state.acq_hz = state.acq_frame_count as f64 / elapsed;
-            state.acq_frame_count = 0;
-            state.acq_last_reset = Instant::now();
-        }
     } else {
-        if state.logging_active {
-            state.log_writer = None;
-            state.logging_active = false;
-            state.log_stopped = true;
+        if let Some(toast) = state.stop_logging() {
+            state.pending_toasts.push(toast);
         }
         state.was_running = false;
     }
 
     if running && state.logging_active {
-        if let Some(writer) = &mut state.log_writer {
+        let write_result = if let Some(writer) = &mut state.log_writer {
             write_log_frame(
                 writer,
                 &mut state.log_positions,
                 &state.legends,
                 pool,
                 frame_data,
-            );
-            let _ = writer.flush();
+            )
+            .and_then(|wrote_any| {
+                if wrote_any {
+                    writer.flush()?;
+                }
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        if let Err(err) = write_result {
+            state.log_writer = None;
+            state.logging_active = false;
+            state.pending_toasts.push((
+                ToastLevel::Error,
+                tr!(
+                    "CSV 日志写入失败，已停止记录: {}",
+                    "CSV log write failed; logging stopped: {}",
+                    err
+                ),
+            ));
         }
     }
 }
@@ -80,9 +148,10 @@ pub(super) fn write_log_frame(
     legends: &[ChartLegend],
     pool: &VariablePool,
     frame_data: &HashMap<usize, Vec<(f64, [u8; 8])>>,
-) {
+) -> std::io::Result<bool> {
     positions.clear();
     positions.resize(legends.len(), 0);
+    let mut wrote_any = false;
 
     loop {
         let next_timestamp = legends
@@ -99,7 +168,8 @@ pub(super) fn write_log_frame(
             break;
         };
 
-        let _ = write!(writer, "{timestamp:.6}");
+        wrote_any = true;
+        write!(writer, "{timestamp:.6}")?;
         for (index, legend) in legends.iter().enumerate() {
             let sample = frame_data
                 .get(&legend.variable_id)
@@ -111,44 +181,23 @@ pub(super) fn write_log_frame(
                     positions[index] += 1;
                     if let Some(var) = pool.get(legend.variable_id) {
                         let value = decode_value_f64(raw, &var.ext_type);
-                        let _ = write!(writer, ",{value:.6}");
+                        write!(writer, ",{value:.6}")?;
                         continue;
                     }
                 }
             }
-            let _ = write!(writer, ",");
+            write!(writer, ",")?;
         }
-        let _ = writeln!(writer);
+        writeln!(writer)?;
     }
+    Ok(wrote_any)
 }
 
-pub(super) fn compute_scroll_zoom(
-    current: Option<(f64, f64, f64, f64)>,
+fn apply_scroll_zoom(
+    (x_min, x_max, y_min, y_max): (f64, f64, f64, f64),
     factor: f64,
     mode: FftScrollMode,
-    fft_series: &[FftSeries<'_>],
 ) -> (f64, f64, f64, f64) {
-    let (x_min, x_max, y_min, y_max) = current.unwrap_or_else(|| {
-        let x_min = fft_series
-            .iter()
-            .filter_map(|s| s.2.points.first().map(|point| point.x))
-            .fold(f64::MAX, f64::min);
-        let x_max = fft_series
-            .iter()
-            .filter_map(|s| s.2.points.last().map(|point| point.x))
-            .fold(0.0, f64::max);
-        let y_min = fft_series
-            .iter()
-            .flat_map(|s| s.2.points.iter().map(|point| point.y))
-            .fold(f64::MAX, f64::min);
-        let y_max = fft_series
-            .iter()
-            .flat_map(|s| s.2.points.iter().map(|point| point.y))
-            .fold(f64::NEG_INFINITY, f64::max);
-        let y_pad = ((y_max - y_min).max(0.001) * 0.1).max(0.001);
-        (x_min, x_max, y_min - y_pad, y_max + y_pad)
-    });
-
     match mode {
         FftScrollMode::Both => {
             let cx = (x_min + x_max) / 2.0;
@@ -170,6 +219,36 @@ pub(super) fn compute_scroll_zoom(
     }
 }
 
+pub(super) fn compute_scroll_zoom(
+    current: Option<(f64, f64, f64, f64)>,
+    factor: f64,
+    mode: FftScrollMode,
+    fft_series: &[FftSeries<'_>],
+) -> (f64, f64, f64, f64) {
+    let bounds = current.unwrap_or_else(|| {
+        let x_min = fft_series
+            .iter()
+            .filter_map(|s| s.3.points.first().map(|point| point.x))
+            .fold(f64::MAX, f64::min);
+        let x_max = fft_series
+            .iter()
+            .filter_map(|s| s.3.points.last().map(|point| point.x))
+            .fold(0.0, f64::max);
+        let y_min = fft_series
+            .iter()
+            .flat_map(|s| s.3.points.iter().map(|point| point.y))
+            .fold(f64::MAX, f64::min);
+        let y_max = fft_series
+            .iter()
+            .flat_map(|s| s.3.points.iter().map(|point| point.y))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let y_pad = ((y_max - y_min).max(0.001) * 0.1).max(0.001);
+        (x_min, x_max, y_min - y_pad, y_max + y_pad)
+    });
+
+    apply_scroll_zoom(bounds, factor, mode)
+}
+
 pub(super) fn visible_history_bounds(legends: &[ChartLegend]) -> Option<(f64, f64, f64, f64)> {
     let mut x_min = f64::INFINITY;
     let mut x_max = f64::NEG_INFINITY;
@@ -181,16 +260,16 @@ pub(super) fn visible_history_bounds(legends: &[ChartLegend]) -> Option<(f64, f6
         .iter()
         .filter(|legend| legend.visible && legend.data_history.len() >= 2)
     {
-        if let (Some(first), Some(last)) = (legend.data_history.front(), legend.data_history.back())
-        {
-            x_min = x_min.min(first.x);
-            x_max = x_max.max(last.x);
-        }
         for point in &legend.data_history {
+            if !point.x.is_finite() || !point.y.is_finite() {
+                continue;
+            }
+            x_min = x_min.min(point.x);
+            x_max = x_max.max(point.x);
             y_min = y_min.min(point.y);
             y_max = y_max.max(point.y);
+            found = true;
         }
-        found = true;
     }
 
     found.then_some((x_min, x_max, y_min, y_max))
@@ -204,7 +283,15 @@ pub(super) fn sparse_visible_points(
     [x_min, x_max, y_min, y_max]: [f64; 4],
     threshold: usize,
 ) -> Option<Vec<PlotPoint>> {
-    if !legend.visible || threshold < MIN_POINT_MARKER_THRESHOLD {
+    if !legend.visible
+        || threshold < MIN_POINT_MARKER_THRESHOLD
+        || !x_min.is_finite()
+        || !x_max.is_finite()
+        || !y_min.is_finite()
+        || !y_max.is_finite()
+        || x_min > x_max
+        || y_min > y_max
+    {
         return None;
     }
     let mut points = Vec::with_capacity(threshold.min(legend.data_history.len()));
@@ -212,6 +299,9 @@ pub(super) fn sparse_visible_points(
     for slice in [first, second] {
         let start = slice.partition_point(|point| point.x < x_min);
         let end = slice.partition_point(|point| point.x <= x_max);
+        if start >= end {
+            continue;
+        }
         for point in &slice[start..end] {
             if point.x.is_finite() && point.y.is_finite() && (y_min..=y_max).contains(&point.y) {
                 points.push(*point);
@@ -230,32 +320,14 @@ pub(super) fn compute_td_scroll_zoom(
     mode: FftScrollMode,
     state: &ChartPluginState,
 ) -> (f64, f64, f64, f64) {
-    let (x_min, x_max, y_min, y_max) = current.unwrap_or_else(|| {
+    let bounds = current.unwrap_or_else(|| {
         let (x_min, x_max, y_min, y_max) =
             visible_history_bounds(&state.legends).unwrap_or((0.0, 6.0, 0.0, 1.0));
         let y_pad = ((y_max - y_min).max(10.0) * 0.1).max(0.001);
         (x_min, x_max, y_min - y_pad, y_max + y_pad)
     });
 
-    match mode {
-        FftScrollMode::Both => {
-            let cx = (x_min + x_max) / 2.0;
-            let hx = (x_max - x_min) / 2.0 * factor;
-            let cy = (y_min + y_max) / 2.0;
-            let hy = (y_max - y_min) / 2.0 * factor;
-            (cx - hx, cx + hx, cy - hy, cy + hy)
-        }
-        FftScrollMode::X => {
-            let cx = (x_min + x_max) / 2.0;
-            let hx = (x_max - x_min) / 2.0 * factor;
-            (cx - hx, cx + hx, y_min, y_max)
-        }
-        FftScrollMode::Y => {
-            let cy = (y_min + y_max) / 2.0;
-            let hy = (y_max - y_min) / 2.0 * factor;
-            (x_min, x_max, cy - hy, cy + hy)
-        }
-    }
+    apply_scroll_zoom(bounds, factor, mode)
 }
 
 pub(super) fn nearest_mag(points: &[egui_plot::PlotPoint], target: f64) -> f64 {

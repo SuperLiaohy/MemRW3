@@ -132,12 +132,11 @@ pub struct FftResult {
     pub sample_rate: f64,
 }
 
-/// Reuse the spectrum while its input window is unchanged (for example while
-/// inspecting a paused chart). Compare the actual samples so clearing/reloading
-/// history or replacing a value with the same timestamp cannot leave stale FFTs.
+/// Reuse the spectrum while the legend's mutation sequence and FFT options are unchanged.
 #[derive(Default)]
 pub struct FftCache {
-    samples: Vec<PlotPoint>,
+    mutation_seq: Option<u64>,
+    sample_count: usize,
     window_type: Option<FftWindowType>,
     result: Option<Arc<FftResult>>,
 }
@@ -146,23 +145,19 @@ impl FftCache {
     pub fn get(
         &mut self,
         data: &VecDeque<PlotPoint>,
+        mutation_seq: u64,
         sample_count: usize,
         window_type: FftWindowType,
     ) -> Option<Arc<FftResult>> {
-        let take = sample_count.clamp(4, MAX_FFT_SIZE).min(data.len());
-        let offset = data.len() - take;
-        let unchanged = self.window_type == Some(window_type)
-            && self.samples.len() == take
-            && self
-                .samples
-                .iter()
-                .zip(data.iter().skip(offset))
-                .all(|(a, b)| a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits());
+        let clamped_count = sample_count.clamp(4, MAX_FFT_SIZE);
+        let unchanged = self.mutation_seq == Some(mutation_seq)
+            && self.sample_count == clamped_count
+            && self.window_type == Some(window_type);
         if !unchanged {
-            self.samples.clear();
-            self.samples.extend(data.iter().skip(offset).copied());
+            self.mutation_seq = Some(mutation_seq);
+            self.sample_count = clamped_count;
             self.window_type = Some(window_type);
-            self.result = compute_fft(data, sample_count, window_type).map(Arc::new);
+            self.result = compute_fft(data, clamped_count, window_type).map(Arc::new);
         }
         self.result.clone()
     }
@@ -228,27 +223,57 @@ fn recent_contiguous_samples(
     }
     let take = sample_count.clamp(4, MAX_FFT_SIZE).min(data.len());
     let offset = data.len() - take;
-    let mut samples = data.iter().skip(offset).copied().collect::<Vec<_>>();
-    if samples
+    let window = data.iter().skip(offset).copied().collect::<Vec<_>>();
+
+    // Walk backward on timestamps first so a pause, timer reset, or NaN in an
+    // earlier segment does not invalidate the latest continuous burst.
+    if !window.last()?.x.is_finite() {
+        return None;
+    }
+    let mut mono_start = window.len() - 1;
+    while mono_start > 0 {
+        let prev = window[mono_start - 1];
+        let next = window[mono_start];
+        if !prev.x.is_finite() {
+            break;
+        }
+        let delta = next.x - prev.x;
+        if !delta.is_finite() {
+            break;
+        }
+        if delta == 0.0 {
+            // A duplicate timestamp makes both endpoints ambiguous; keep only
+            // strictly monotonic points after the duplicate pair.
+            mono_start += 1;
+            break;
+        }
+        if delta < 0.0 {
+            // Timer reset / epoch jump: `mono_start` begins the new epoch.
+            break;
+        }
+        mono_start -= 1;
+    }
+    if window.len().saturating_sub(mono_start) < 4 {
+        return None;
+    }
+
+    let suffix = &window[mono_start..];
+    let deltas = suffix
+        .windows(2)
+        .map(|pair| pair[1].x - pair[0].x)
+        .collect::<Vec<_>>();
+    let segment_start = latest_segment_start(&deltas)?;
+    let segment = &suffix[segment_start..];
+    if segment.len() < 4 {
+        return None;
+    }
+    if segment
         .iter()
         .any(|point| !point.x.is_finite() || !point.y.is_finite())
     {
         return None;
     }
-
-    let deltas = samples
-        .windows(2)
-        .map(|pair| pair[1].x - pair[0].x)
-        .collect::<Vec<_>>();
-    if deltas
-        .iter()
-        .any(|delta| !delta.is_finite() || *delta <= 0.0)
-    {
-        return None;
-    }
-    let segment_start = latest_segment_start(&deltas)?;
-    samples.drain(..segment_start);
-    (samples.len() >= 4).then_some(samples)
+    Some(segment.to_vec())
 }
 
 fn latest_segment_start(deltas: &[f64]) -> Option<usize> {
@@ -329,21 +354,15 @@ mod tests {
     use super::{FftCache, FftWindowType, compute_fft};
 
     #[test]
-    fn reuses_spectrum_while_the_selected_input_window_is_unchanged() {
+    fn reuses_spectrum_while_mutation_seq_and_options_are_unchanged() {
         let mut history = sine_history(32, 32.0, 4.0, 1.0);
         let mut cache = FftCache::default();
-        let first = cache.get(&history, 16, FftWindowType::Hann).unwrap();
-        let again = cache.get(&history, 16, FftWindowType::Hann).unwrap();
+        let first = cache.get(&history, 1, 16, FftWindowType::Hann).unwrap();
+        let again = cache.get(&history, 1, 16, FftWindowType::Hann).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &again));
 
-        // Older points outside the requested FFT window cannot affect it.
-        history[0].y = 100.0;
-        let unchanged = cache.get(&history, 16, FftWindowType::Hann).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&first, &unchanged));
-
-        // Even an in-place value replacement with the same timestamp invalidates it.
         history[20].y += 10.0;
-        let changed = cache.get(&history, 16, FftWindowType::Hann).unwrap();
+        let changed = cache.get(&history, 2, 16, FftWindowType::Hann).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&first, &changed));
         assert_ne!(first.points, changed.points);
     }
@@ -352,20 +371,51 @@ mod tests {
     fn invalidates_cached_spectrum_for_options_and_history_reset() {
         let mut history = sine_history(32, 32.0, 4.0, 1.0);
         let mut cache = FftCache::default();
-        let first = cache.get(&history, 16, FftWindowType::Hann).unwrap();
-        let resized = cache.get(&history, 32, FftWindowType::Hann).unwrap();
+        let first = cache.get(&history, 1, 16, FftWindowType::Hann).unwrap();
+        let resized = cache.get(&history, 1, 32, FftWindowType::Hann).unwrap();
         assert_ne!(first.points.len(), resized.points.len());
-        let window = cache.get(&history, 32, FftWindowType::Blackman).unwrap();
+        let window = cache.get(&history, 1, 32, FftWindowType::Blackman).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&resized, &window));
 
         history[20].y = f64::NAN;
-        assert!(cache.get(&history, 32, FftWindowType::Blackman).is_none());
+        assert!(
+            cache
+                .get(&history, 2, 32, FftWindowType::Blackman)
+                .is_none()
+        );
         history.clear();
-        assert!(cache.get(&history, 32, FftWindowType::Blackman).is_none());
+        assert!(
+            cache
+                .get(&history, 3, 32, FftWindowType::Blackman)
+                .is_none()
+        );
         history = sine_history(32, 64.0, 4.0, 2.0);
-        let reloaded = cache.get(&history, 32, FftWindowType::Blackman).unwrap();
+        let reloaded = cache.get(&history, 4, 32, FftWindowType::Blackman).unwrap();
         assert_eq!(reloaded.sample_rate, 64.0);
         assert!(!std::sync::Arc::ptr_eq(&window, &reloaded));
+    }
+
+    #[test]
+    fn ignores_non_finite_and_epoch_reset_in_earlier_segments() {
+        let mut history = sine_history(16, 1000.0, 100.0, 1.0);
+        history[3].y = f64::NAN;
+        // Pause followed by a clean 16-point segment at 2000 Hz.
+        history.extend((0..16).map(|index| {
+            let time = 2.0 + index as f64 / 2000.0;
+            PlotPoint::new(time, (2.0 * PI * 250.0 * time).sin())
+        }));
+        let result = compute_fft(&history, 32, FftWindowType::Rectangular).unwrap();
+        assert!((result.sample_rate - 2000.0).abs() < 1e-9);
+        assert!((peak(&result).x - 250.0).abs() < 1e-6);
+
+        // Timer reset back to t=0 after an old segment with higher timestamps.
+        let mut reset_history = (0..8)
+            .map(|i| PlotPoint::new(10.0 + i as f64 * 0.001, 1.0))
+            .collect::<VecDeque<_>>();
+        reset_history.extend(sine_history(16, 1000.0, 125.0, 2.0));
+        let reset_result = compute_fft(&reset_history, 24, FftWindowType::Rectangular).unwrap();
+        assert!((reset_result.sample_rate - 1000.0).abs() < 1e-9);
+        assert!((peak(&reset_result).x - 125.0).abs() < 1e-6);
     }
 
     fn sine_history(

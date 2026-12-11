@@ -50,7 +50,7 @@ impl MemRW3App {
                         if !enabled
                             && let Some(var_id) = var_id
                             && let Some(variable) = self.session.config.pool.get(var_id)
-                            && variable.active_readers() == 0
+                            && variable.stream_readers() == 0
                         {
                             variable.incoming.discard_all();
                         }
@@ -113,11 +113,6 @@ impl MemRW3App {
                         kind: WriteKind::Register,
                     }) {
                         self.show_plugin_toast(ToastLevel::Error, error);
-                    }
-                }
-                PluginAction::ResetTimer => {
-                    if !self.is_flashing() {
-                        self.clear_all_buffers();
                     }
                 }
                 PluginAction::RebuildSlots => {
