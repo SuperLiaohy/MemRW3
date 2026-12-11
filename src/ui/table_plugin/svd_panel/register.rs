@@ -105,9 +105,23 @@ pub(super) fn min_duration(current: Option<Duration>, candidate: Duration) -> Op
 
 pub(super) fn register_value_text(runtime: &RegisterRuntime) -> String {
     match &runtime.value {
-        Some(Ok(value)) => format!("= 0x{value:X}"),
-        Some(Err(_)) => tr!("= 读取失败", "= read failed").to_owned(),
-        None => "= —".to_owned(),
+        Some(Ok(value)) => format!("0x{value:X}"),
+        Some(Err(_)) => tr!("读取失败", "read failed").to_owned(),
+        None => "—".to_owned(),
+    }
+}
+
+pub(super) fn extract_field_value(reg_value: u64, bit_offset: u32, bit_width: u32) -> Option<u64> {
+    if bit_width == 0 || bit_offset >= 64 {
+        return None;
+    }
+    let shifted = reg_value >> bit_offset;
+    let effective_width = bit_width.min(64 - bit_offset);
+    if effective_width >= 64 {
+        Some(shifted)
+    } else {
+        let mask = (1u64 << effective_width) - 1;
+        Some(shifted & mask)
     }
 }
 

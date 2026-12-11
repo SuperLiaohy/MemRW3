@@ -7,8 +7,9 @@ use crate::ui::plugin::PluginAction;
 use crate::ui::table_plugin::svd::{SvdAccess, SvdPeripheral, SvdRegister, SvdTree};
 
 use super::{
-    DEFAULT_REGISTER_HZ, SvdPanelState, parse_register_value, peripheral_matches,
-    register_is_readable, register_is_writable, register_runtimes, register_width,
+    DEFAULT_REGISTER_HZ, SvdPanelState, extract_field_value, parse_register_value,
+    peripheral_matches, register_is_readable, register_is_writable, register_matches,
+    register_runtimes, register_width,
 };
 
 fn register(name: &str, address: u64, access: Option<SvdAccess>) -> SvdRegister {
@@ -24,17 +25,33 @@ fn register(name: &str, address: u64, access: Option<SvdAccess>) -> SvdRegister 
 }
 
 #[test]
-fn search_matches_only_top_level_peripheral_names() {
+fn search_matches_peripheral_and_register_names() {
     let peripheral = SvdPeripheral {
         name: "GPIOA".to_owned(),
         description: Some("General purpose IO".to_owned()),
         base_address: 0,
-        registers: vec![register("TIMER_MATCH", 0, None)],
+        registers: vec![register("MODER", 0, None), register("ODR", 0x14, None)],
     };
 
     assert!(peripheral_matches(&peripheral, "gpio"));
-    assert!(!peripheral_matches(&peripheral, "timer"));
+    assert!(peripheral_matches(&peripheral, "moder"));
+    assert!(register_matches(&peripheral.registers[0], "moder"));
+    assert!(!register_matches(&peripheral.registers[1], "moder"));
     assert!(!peripheral_matches(&peripheral, "general"));
+    assert!(!peripheral_matches(&peripheral, "timer"));
+}
+
+#[test]
+fn extracts_single_multi_and_boundary_bitfield_values() {
+    let value = 0xDEAD_BEEF_1234_5678_u64;
+    assert_eq!(extract_field_value(value, 0, 1), Some(0));
+    assert_eq!(extract_field_value(value, 3, 1), Some(1));
+    assert_eq!(extract_field_value(value, 0, 8), Some(0x78));
+    assert_eq!(extract_field_value(value, 16, 16), Some(0x1234));
+    assert_eq!(extract_field_value(value, 32, 32), Some(0xDEAD_BEEF));
+    assert_eq!(extract_field_value(value, 0, 64), Some(value));
+    assert_eq!(extract_field_value(value, 0, 0), None);
+    assert_eq!(extract_field_value(value, 64, 1), None);
 }
 
 #[test]

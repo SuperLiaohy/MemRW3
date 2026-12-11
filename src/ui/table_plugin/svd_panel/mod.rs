@@ -16,10 +16,12 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-use register::*;
 #[cfg(test)]
-use render::peripheral_matches;
+use register::extract_field_value;
+use register::*;
 pub(crate) use render::render_svd_panel;
+#[cfg(test)]
+use render::{peripheral_matches, register_matches};
 
 const DEFAULT_REGISTER_HZ: u32 = 5;
 const MIN_REGISTER_HZ: u32 = 1;
@@ -102,6 +104,14 @@ impl Default for SvdPanelState {
 }
 
 impl SvdPanelState {
+    pub fn has_tree(&self) -> bool {
+        self.tree.is_some()
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected_register_count()
+    }
+
     pub fn path(&self) -> Option<&std::path::Path> {
         self.path.as_deref().or(self.pending_load_path.as_deref())
     }

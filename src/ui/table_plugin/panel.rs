@@ -13,8 +13,50 @@ use crate::ui::plugin::{
     VariableCandidate, temp_text_value,
 };
 use crate::ui::theme;
+use crate::ui::widgets::{
+    PaneIcon, TOOLBAR_BUTTON_HEIGHT, chevron_button, left_truncated_label, pane_toggle_button,
+    relative_drag_value, toolbar_divider,
+};
 
-const REFRESH_COL_WIDTH: f32 = 92.0;
+const TABLE_SPLITTER_WIDTH: f32 = 5.0;
+const DEFAULT_SVD_SPLIT_RATIO: f32 = 0.56;
+const VALUE_COL_WIDTH: f32 = 128.0;
+const REFRESH_COL_WIDTH: f32 = 76.0;
+const WRITE_INPUT_WIDTH: f32 = 68.0;
+const WRITE_BTN_WIDTH: f32 = 34.0;
+const WRITE_COL_WIDTH: f32 = WRITE_INPUT_WIDTH + WRITE_BTN_WIDTH + 4.0;
+const DELETE_COL_WIDTH: f32 = 48.0;
+const COL_GAP: f32 = 6.0;
+const MIN_NAME_COL_WIDTH: f32 = 170.0;
+
+#[derive(Debug, Clone, Copy)]
+struct TableColumns {
+    name_w: f32,
+    value_w: f32,
+    refresh_w: f32,
+    write_w: f32,
+    delete_w: f32,
+    total_w: f32,
+}
+
+impl TableColumns {
+    fn compute(available_width: f32) -> Self {
+        let fixed = VALUE_COL_WIDTH
+            + REFRESH_COL_WIDTH
+            + WRITE_COL_WIDTH
+            + DELETE_COL_WIDTH
+            + COL_GAP * 4.0;
+        let name_w = (available_width - fixed).max(MIN_NAME_COL_WIDTH);
+        Self {
+            name_w,
+            value_w: VALUE_COL_WIDTH,
+            refresh_w: REFRESH_COL_WIDTH,
+            write_w: WRITE_COL_WIDTH,
+            delete_w: DELETE_COL_WIDTH,
+            total_w: name_w + fixed,
+        }
+    }
+}
 
 pub struct TablePluginState {
     roots: Vec<TableNode>,
@@ -25,6 +67,8 @@ pub struct TablePluginState {
     pending_svd_actions: Vec<PluginAction>,
     errors: Vec<String>,
     svd: SvdPanelState,
+    show_svd_panel: bool,
+    svd_split_ratio: f32,
 }
 
 impl Default for TablePluginState {
@@ -38,6 +82,8 @@ impl Default for TablePluginState {
             pending_svd_actions: Vec::new(),
             errors: Vec::new(),
             svd: SvdPanelState::default(),
+            show_svd_panel: false,
+            svd_split_ratio: DEFAULT_SVD_SPLIT_RATIO,
         }
     }
 }
@@ -49,6 +95,14 @@ struct SavedTableConfigV2 {
     svd_path: Option<String>,
     #[serde(default)]
     svd_registers: Vec<SavedSvdRegister>,
+    #[serde(default)]
+    show_svd_panel: Option<bool>,
+    #[serde(default = "default_svd_split_ratio")]
+    svd_split_ratio: f32,
+}
+
+fn default_svd_split_ratio() -> f32 {
+    DEFAULT_SVD_SPLIT_RATIO
 }
 
 impl MemRWPlugin for TablePluginState {
@@ -62,6 +116,10 @@ impl MemRWPlugin for TablePluginState {
 
     fn icon(&self) -> &'static str {
         "📋"
+    }
+
+    fn short_label(&self) -> &'static str {
+        tr!("表格", "Table")
     }
 
     fn native_window_title(&self) -> &'static str {
@@ -114,6 +172,64 @@ impl MemRWPlugin for TablePluginState {
             root.reset_values();
         }
         self.svd.reset_values();
+    }
+
+    fn render_header(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
+        let mut actions = Vec::new();
+        let colors = theme::palette(ui);
+
+        ui.label(
+            RichText::new(format!("📋 {}", self.title()))
+                .strong()
+                .size(13.0)
+                .color(colors.text),
+        );
+        if ui
+            .add(
+                egui::Button::new(RichText::new(tr!("+ 添加变量", "+ Add variable")).size(11.5))
+                    .min_size(egui::vec2(0.0, TOOLBAR_BUTTON_HEIGHT)),
+            )
+            .on_hover_text(tr!(
+                "打开变量树添加静态变量、结构体或数组",
+                "Open variable tree to add variables, structs, or arrays"
+            ))
+            .clicked()
+        {
+            actions.push(PluginAction::OpenVariableTree {
+                plugin_id: self.id().to_owned(),
+                viewport_id: ctx.viewport_id,
+            });
+        }
+        let leaf_count = self.roots.iter().map(TableNode::leaf_count).sum::<usize>();
+        ui.label(
+            RichText::new(tr!(
+                "{} 组 · {} 变量",
+                "{} groups · {} vars",
+                self.roots.len(),
+                leaf_count
+            ))
+            .size(11.0)
+            .color(colors.text_muted),
+        );
+
+        toolbar_divider(ui);
+
+        let svd_label = if self.svd.has_tree() {
+            tr!("SVD ({})", "SVD ({})", self.svd.selected_count())
+        } else {
+            tr!("SVD 面板", "SVD panel").to_owned()
+        };
+        if pane_toggle_button(ui, PaneIcon::Right, self.show_svd_panel, Some(&svd_label))
+            .on_hover_text(tr!(
+                "展开或收起右侧 CMSIS-SVD 外设寄存器面板",
+                "Show or hide the right CMSIS-SVD peripheral registers panel"
+            ))
+            .clicked()
+        {
+            self.show_svd_panel = !self.show_svd_panel;
+        }
+
+        actions
     }
 
     fn render(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
@@ -171,28 +287,72 @@ impl MemRWPlugin for TablePluginState {
             return Ok(false);
         }
         let candidate = candidate()?;
-        if self
-            .roots
-            .iter()
-            .any(|root| root.matches_root(&candidate, pool))
-        {
-            return Err(tr!(
-                "{} 已添加到 Table",
-                "{} is already added to Table.",
-                candidate.name
-            ));
-        }
+        self.add_candidate_root(display_name, candidate, pool)
+    }
 
-        match TableNode::from_candidate(&candidate, display_name, pool, &mut self.next_node_id) {
-            Ok(root) => {
-                self.roots.push(root);
-                Ok(true)
-            }
-            Err(error) => Err(error),
-        }
+    fn quick_add_scalar(
+        &mut self,
+        candidate: VariableCandidate,
+        pool: &mut VariablePool,
+    ) -> Result<bool, String> {
+        let display_name = candidate.name.clone();
+        self.add_candidate_root(display_name, candidate, pool)
     }
 
     fn add_composite_candidate(
+        &mut self,
+        display_name: String,
+        candidate: VariableCandidate,
+        pool: &mut VariablePool,
+    ) -> Result<bool, String> {
+        self.add_candidate_root(display_name, candidate, pool)
+    }
+
+    fn save_config(&self, pool: &VariablePool) -> serde_json::Value {
+        let config = SavedTableConfigV2 {
+            roots: self.roots.iter().map(|root| root.to_saved(pool)).collect(),
+            svd_path: self.svd.path().map(|path| path.display().to_string()),
+            svd_registers: self.svd.saved_registers(),
+            show_svd_panel: Some(self.show_svd_panel),
+            svd_split_ratio: self.svd_split_ratio,
+        };
+        serde_json::to_value(config).unwrap_or(serde_json::Value::Null)
+    }
+
+    fn load_config(
+        &mut self,
+        payload: &serde_json::Value,
+        pool: &mut VariablePool,
+    ) -> Result<(), String> {
+        let config: SavedTableConfigV2 =
+            serde_json::from_value(payload.clone()).map_err(|error| error.to_string())?;
+
+        self.roots.clear();
+        self.next_node_id = 1;
+        for saved in config.roots {
+            self.roots
+                .push(TableNode::from_saved(saved, pool, &mut self.next_node_id)?);
+        }
+        self.svd.set_saved_registers(config.svd_registers);
+        let has_svd_path = config
+            .svd_path
+            .as_deref()
+            .is_some_and(|path| !path.is_empty());
+        if let Some(path) = config.svd_path.filter(|path| !path.is_empty()) {
+            self.svd.queue_load_path(PathBuf::from(path));
+        }
+        self.show_svd_panel = config.show_svd_panel.unwrap_or(has_svd_path);
+        self.svd_split_ratio = if config.svd_split_ratio.is_finite() {
+            config.svd_split_ratio.clamp(0.25, 0.78)
+        } else {
+            DEFAULT_SVD_SPLIT_RATIO
+        };
+        Ok(())
+    }
+}
+
+impl TablePluginState {
+    fn add_candidate_root(
         &mut self,
         display_name: String,
         candidate: VariableCandidate,
@@ -217,105 +377,167 @@ impl MemRWPlugin for TablePluginState {
             Err(error) => Err(error),
         }
     }
-
-    fn save_config(&self, pool: &VariablePool) -> serde_json::Value {
-        let config = SavedTableConfigV2 {
-            roots: self.roots.iter().map(|root| root.to_saved(pool)).collect(),
-            svd_path: self.svd.path().map(|path| path.display().to_string()),
-            svd_registers: self.svd.saved_registers(),
-        };
-        serde_json::to_value(config).unwrap_or(serde_json::Value::Null)
-    }
-
-    fn load_config(
-        &mut self,
-        payload: &serde_json::Value,
-        pool: &mut VariablePool,
-    ) -> Result<(), String> {
-        let config: SavedTableConfigV2 =
-            serde_json::from_value(payload.clone()).map_err(|error| error.to_string())?;
-
-        self.roots.clear();
-        self.next_node_id = 1;
-        for saved in config.roots {
-            self.roots
-                .push(TableNode::from_saved(saved, pool, &mut self.next_node_id)?);
-        }
-        self.svd.set_saved_registers(config.svd_registers);
-        if let Some(path) = config.svd_path.filter(|path| !path.is_empty()) {
-            self.svd.queue_load_path(PathBuf::from(path));
-        }
-        Ok(())
-    }
 }
 
 fn table_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &VariablePool) -> bool {
-    let mut open_tree = false;
-    egui::Panel::left("table_variable_panel")
-        .resizable(true)
-        .default_size((ui.available_width() * 0.56).max(380.0))
-        .size_range(340.0..=760.0)
-        .show_inside(ui, |ui| {
-            open_tree = render_variable_panel(ui, state, pool);
+    let total_size = ui.available_size().max(egui::vec2(1.0, 1.0));
+    let (total_rect, _) = ui.allocate_exact_size(total_size, egui::Sense::hover());
+
+    if !state.show_svd_panel {
+        let mut left_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("table_vars_only", ui.ctx().viewport_id()))
+                .max_rect(total_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        left_ui.set_clip_rect(total_rect);
+        return render_variable_panel(&mut left_ui, state, pool);
+    }
+
+    let content_w = (total_rect.width() - TABLE_SPLITTER_WIDTH).max(1.0);
+    let min_side = 260.0_f32.min(content_w * 0.45);
+    let ratio = state.svd_split_ratio.clamp(0.25, 0.78);
+    let left_w = (content_w * ratio).clamp(min_side, (content_w - min_side).max(min_side));
+    let split_x = total_rect.left() + left_w;
+    let right_x = (split_x + TABLE_SPLITTER_WIDTH).min(total_rect.right());
+
+    let left_rect =
+        egui::Rect::from_min_max(total_rect.min, egui::pos2(split_x, total_rect.bottom()));
+    let splitter_rect = egui::Rect::from_min_max(
+        egui::pos2(split_x, total_rect.top()),
+        egui::pos2(right_x, total_rect.bottom()),
+    );
+    let right_rect =
+        egui::Rect::from_min_max(egui::pos2(right_x, total_rect.top()), total_rect.max);
+
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("table_vars_split", ui.ctx().viewport_id()))
+            .max_rect(left_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    left_ui.set_clip_rect(left_rect);
+    let open_tree = render_variable_panel(&mut left_ui, state, pool);
+
+    let splitter_id = ui.make_persistent_id(("table_svd_splitter", ui.ctx().viewport_id()));
+    let splitter = ui
+        .interact(
+            splitter_rect.expand2(egui::vec2(2.0, 0.0)),
+            splitter_id,
+            egui::Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    if content_w > 1.0 {
+        let min_ratio = (min_side / content_w).clamp(0.25, 0.78);
+        let max_ratio = (1.0 - min_side / content_w).clamp(min_ratio, 0.78);
+        let effective_ratio = (left_w / content_w).clamp(min_ratio, max_ratio);
+        if let Some(target_ratio) = relative_drag_value(
+            ui,
+            splitter_id,
+            &splitter,
+            |pos| pos.x,
+            effective_ratio,
+            1.0 / content_w,
+        ) {
+            state.svd_split_ratio = target_ratio.clamp(min_ratio, max_ratio);
+        }
+    }
+    let colors = theme::palette(ui);
+    let active = splitter.dragged() || splitter.hovered();
+    ui.painter().line_segment(
+        [
+            egui::pos2(splitter_rect.center().x, splitter_rect.top()),
+            egui::pos2(splitter_rect.center().x, splitter_rect.bottom()),
+        ],
+        egui::Stroke::new(
+            if active { 2.0_f32 } else { 1.0_f32 },
+            if active { colors.accent } else { colors.border },
+        ),
+    );
+
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("table_svd_split", ui.ctx().viewport_id()))
+            .max_rect(right_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    right_ui.set_clip_rect(right_rect);
+    egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: 6,
+            right: 0,
+            top: 0,
+            bottom: 0,
+        })
+        .show(&mut right_ui, |ui| {
+            state
+                .pending_svd_actions
+                .extend(render_svd_panel(ui, &mut state.svd));
         });
-    egui::CentralPanel::default().show_inside(ui, |ui| {
-        state
-            .pending_svd_actions
-            .extend(render_svd_panel(ui, &mut state.svd));
-    });
+
     open_tree
 }
 
 fn render_variable_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &VariablePool) -> bool {
     let mut open_tree = false;
-    ui.horizontal(|ui| {
-        ui.heading(RichText::new(tr!("变量监控", "Variables")).size(15.0));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(tr!("打开变量树", "Open Variable Tree")).clicked() {
-                open_tree = true;
-            }
-            let leaf_count = state.roots.iter().map(TableNode::leaf_count).sum::<usize>();
-            ui.label(
-                RichText::new(tr!(
-                    "{} 组 / {} 个变量",
-                    "{} groups / {} variables",
-                    state.roots.len(),
-                    leaf_count
-                ))
-                .size(10.5)
-                .color(theme::muted_text(ui)),
-            );
+    let colors = theme::palette(ui);
+    let cols = TableColumns::compute((ui.available_width() - 12.0).max(1.0));
+
+    // Fixed, pixel-aligned column header (left-aligned)
+    egui::Frame::NONE
+        .fill(colors.surface_bg)
+        .inner_margin(egui::Margin::symmetric(4, 3))
+        .show(ui, |ui| {
+            ui.set_min_width(cols.total_w.max(ui.available_width()));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = COL_GAP;
+                left_truncated_label(
+                    ui,
+                    egui::vec2(cols.name_w, 18.0),
+                    RichText::new(tr!("名称", "Name")).strong().size(11.5),
+                );
+                left_truncated_label(
+                    ui,
+                    egui::vec2(cols.value_w, 18.0),
+                    RichText::new(tr!("当前值", "Current Value"))
+                        .strong()
+                        .size(11.5),
+                );
+                left_truncated_label(
+                    ui,
+                    egui::vec2(cols.refresh_w, 18.0),
+                    RichText::new(tr!("刷新率", "Rate")).strong().size(11.5),
+                );
+                left_truncated_label(
+                    ui,
+                    egui::vec2(cols.write_w, 18.0),
+                    RichText::new(tr!("写入", "Write")).strong().size(11.5),
+                );
+                left_truncated_label(
+                    ui,
+                    egui::vec2(cols.delete_w, 18.0),
+                    RichText::new(tr!("操作", "Action")).strong().size(11.5),
+                );
+            });
         });
-    });
-    ui.horizontal(|ui| {
-        ui.add_space(38.0);
-        ui.add_sized(
-            [180.0, 18.0],
-            egui::Label::new(RichText::new(tr!("名称", "Name")).strong()),
-        );
-        ui.add_sized(
-            [135.0, 18.0],
-            egui::Label::new(RichText::new(tr!("当前值", "Current Value")).strong()),
-        );
-        ui.add_sized(
-            [REFRESH_COL_WIDTH, 18.0],
-            egui::Label::new(RichText::new(tr!("刷新频率", "Refresh Rate")).strong()),
-        );
-        ui.label(RichText::new(tr!("写入", "Write")).strong());
-    });
     ui.separator();
 
     if state.roots.is_empty() {
         ui.vertical_centered(|ui| {
-            ui.add_space(45.0);
+            ui.add_space(48.0);
             ui.label(
                 RichText::new(tr!(
-                    "暂无变量、结构体或数组",
-                    "No variables, structs, or arrays"
+                    "暂无监控变量、结构体或数组",
+                    "No variables, structs, or arrays yet"
                 ))
+                .size(12.5)
                 .color(theme::muted_text(ui)),
             );
-            if ui.button(tr!("打开变量树", "Open Variable Tree")).clicked() {
+            ui.add_space(6.0);
+            if ui
+                .button(tr!("📋 打开变量树添加变量", "📋 Open Variable Tree"))
+                .clicked()
+            {
                 open_tree = true;
             }
         });
@@ -323,16 +545,23 @@ fn render_variable_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &Varia
     }
 
     let mut remove_root = None;
+    let avail = ui.available_size().max(egui::vec2(1.0, 1.0));
+    let mut row_counter = 0usize;
     egui::ScrollArea::both()
         .id_salt("table_variable_tree_scroll")
         .auto_shrink([false, false])
+        .max_width(avail.x)
+        .max_height(avail.y)
         .show(ui, |ui| {
+            ui.set_min_width(cols.total_w.max(ui.available_width()));
             for (index, root) in state.roots.iter_mut().enumerate() {
                 if render_node(
                     ui,
                     root,
                     0,
                     true,
+                    cols,
+                    &mut row_counter,
                     pool,
                     &mut state.pending_enabled,
                     &mut state.pending_writes,
@@ -355,117 +584,212 @@ fn render_node(
     node: &mut TableNode,
     depth: usize,
     is_root: bool,
+    cols: TableColumns,
+    row_counter: &mut usize,
     pool: &VariablePool,
     enabled_changes: &mut Vec<(BindingId, bool)>,
     pending_writes: &mut Vec<(usize, u64)>,
     errors: &mut Vec<String>,
 ) -> bool {
     let mut remove = false;
+    let row_index = *row_counter;
+    *row_counter += 1;
+
     ui.push_id(node.id, |ui| {
-        ui.horizontal(|ui| {
-            ui.add_space(depth as f32 * 16.0);
-            if node.children.is_empty() {
-                ui.add_space(20.0);
-            } else if ui
-                .small_button(if node.expanded { "▼" } else { "▶" })
-                .clicked()
-            {
-                node.expanded = !node.expanded;
-            }
+        let bg = if row_index % 2 == 1 {
+            theme::palette(ui).surface_bg.gamma_multiply(0.55)
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        egui::Frame::NONE
+            .fill(bg)
+            .inner_margin(egui::Margin::symmetric(4, 1))
+            .show(ui, |ui| {
+                ui.set_min_width(cols.total_w.max(ui.available_width()));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = COL_GAP;
 
-            if let Some(leaf) = &mut node.leaf {
-                let response = ui.checkbox(&mut leaf.enabled, "");
-                if response.changed() {
-                    enabled_changes.push((leaf.binding_id, leaf.enabled));
-                }
-            } else {
-                let (symbol, enabled) = match node.check_state() {
-                    CheckState::All => ("☑", true),
-                    CheckState::Partial => ("▣", true),
-                    CheckState::None => ("☐", true),
-                    CheckState::Unavailable => ("—", false),
-                };
-                if ui
-                    .add_enabled(enabled, egui::Button::new(symbol).frame(false))
-                    .clicked()
-                {
-                    let target = node.check_state() != CheckState::All;
-                    node.set_enabled_recursive(target, enabled_changes);
-                }
-            }
+                    // Column 1: fixed-width Name cell that absorbs ALL tree indentation internally
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(cols.name_w, 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_size(egui::vec2(cols.name_w, 22.0));
+                            ui.set_max_size(egui::vec2(cols.name_w, 22.0));
+                            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let indent = (depth as f32 * 14.0).min((cols.name_w - 80.0).max(0.0));
+                            if indent > 0.0 {
+                                ui.add_space(indent);
+                            }
+                            if node.children.is_empty() {
+                                ui.allocate_space(egui::vec2(16.0, 16.0));
+                            } else if chevron_button(ui, node.expanded).clicked() {
+                                node.expanded = !node.expanded;
+                            }
 
-            let hover_text = if let Some(leaf) = &node.leaf
-                && let Some(variable) = pool.get(leaf.variable_id)
-            {
-                format!(
-                    "{} ({}) @ 0x{:X}",
-                    variable.name,
-                    variable.ext_type.label(),
-                    variable.address
-                )
-            } else {
-                format!("{} @ 0x{:X}", node.live_name(pool), node.live_address(pool))
-            };
-            let name_response = ui.add_sized(
-                [180.0 - (depth as f32 * 8.0).min(80.0), 20.0],
-                egui::Label::new(&node.label).truncate(),
-            );
-            name_response.on_hover_text(hover_text);
+                            // Unified native checkbox for both leaves and parent composite groups
+                            if let Some(leaf) = &mut node.leaf {
+                                if ui
+                                    .add(egui::Checkbox::without_text(&mut leaf.enabled))
+                                    .changed()
+                                {
+                                    enabled_changes.push((leaf.binding_id, leaf.enabled));
+                                }
+                            } else {
+                                let state = node.check_state();
+                                let mut checked = state == CheckState::All;
+                                let cb = egui::Checkbox::without_text(&mut checked)
+                                    .indeterminate(state == CheckState::Partial);
+                                if ui
+                                    .add_enabled(state != CheckState::Unavailable, cb)
+                                    .changed()
+                                {
+                                    let target = state != CheckState::All;
+                                    node.set_enabled_recursive(target, enabled_changes);
+                                }
+                            }
 
-            if let Some(leaf) = &mut node.leaf {
-                ui.add_sized(
-                    [135.0, 20.0],
-                    egui::Label::new(RichText::new(&leaf.current_value).monospace().size(11.0))
-                        .truncate(),
-                );
-                ui.add_sized(
-                    [REFRESH_COL_WIDTH, 20.0],
-                    egui::DragValue::new(&mut leaf.refresh_hz)
-                        .range(1..=60)
-                        .speed(1)
-                        .suffix(" Hz"),
-                )
-                .on_hover_text(tr!(
-                    "仅控制 Table 当前值文本的刷新频率，不改变底层采集率",
-                    "Only controls how often the Table current-value text refreshes; it does not change the underlying acquisition rate."
-                ));
-                let edit_response = ui.add(
-                    egui::TextEdit::singleline(&mut leaf.edit_buffer)
-                        .id(egui::Id::new(("table_write", node.id)))
-                        .desired_width(72.0)
-                        .font(egui::TextStyle::Monospace),
-                );
-                let submit = ui.small_button(tr!("写", "Write")).clicked()
-                    || (edit_response.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-                if submit {
-                    if let Some(variable) = pool.get(leaf.variable_id) {
-                        match validate_write(&leaf.edit_buffer, &variable.ext_type) {
-                            Ok(value) => pending_writes.push((leaf.variable_id, value)),
-                            Err(error) => errors.push(error),
-                        }
+                            let hover_text = if let Some(leaf) = &node.leaf
+                                && let Some(variable) = pool.get(leaf.variable_id)
+                            {
+                                format!(
+                                    "{} ({}) @ 0x{:X}",
+                                    variable.name,
+                                    variable.ext_type.label(),
+                                    variable.address
+                                )
+                            } else {
+                                format!(
+                                    "{} @ 0x{:X}",
+                                    node.live_name(pool),
+                                    node.live_address(pool)
+                                )
+                            };
+                            let remaining_name_w = ui.available_width().max(24.0);
+                            left_truncated_label(
+                                ui,
+                                egui::vec2(remaining_name_w, 20.0),
+                                RichText::new(&node.label).size(12.0),
+                            )
+                            .on_hover_text(hover_text);
+                        },
+                    );
+
+                    // Columns 2..4: strictly aligned Value / Refresh Rate / Write
+                    if let Some(leaf) = &mut node.leaf {
+                        left_truncated_label(
+                            ui,
+                            egui::vec2(cols.value_w, 22.0),
+                            RichText::new(&leaf.current_value)
+                                .monospace()
+                                .size(11.5)
+                                .color(if leaf.enabled {
+                                    theme::palette(ui).text
+                                } else {
+                                    theme::muted_text(ui)
+                                }),
+                        );
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(cols.refresh_w, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_size(egui::vec2(cols.refresh_w, 22.0));
+                                ui.set_max_size(egui::vec2(cols.refresh_w, 22.0));
+                                ui.add_sized(
+                                    [cols.refresh_w, 20.0],
+                                    egui::DragValue::new(&mut leaf.refresh_hz)
+                                        .range(1..=60)
+                                        .speed(1)
+                                        .suffix(" Hz"),
+                                )
+                                .on_hover_text(tr!(
+                                    "仅控制 Table 当前值文本的刷新频率，不改变底层采集率",
+                                    "Only controls how often the Table current-value text refreshes; it does not change the underlying acquisition rate."
+                                ));
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(cols.write_w, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_size(egui::vec2(cols.write_w, 22.0));
+                                ui.set_max_size(egui::vec2(cols.write_w, 22.0));
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let edit_response = ui.add_sized(
+                                    [WRITE_INPUT_WIDTH, 20.0],
+                                    egui::TextEdit::singleline(&mut leaf.edit_buffer)
+                                        .id(egui::Id::new(("table_write", node.id)))
+                                        .font(egui::TextStyle::Monospace),
+                                );
+                                let submit = ui
+                                    .add_sized(
+                                        [WRITE_BTN_WIDTH, 20.0],
+                                        egui::Button::new(
+                                            RichText::new(tr!("写", "Set")).size(11.0),
+                                        ),
+                                    )
+                                    .on_hover_text(tr!(
+                                        "写入变量值（支持十进制或 0x 十六进制，按 Enter 也可写入）",
+                                        "Write variable value (decimal or 0x hex; Enter also submits)"
+                                    ))
+                                    .clicked()
+                                    || (edit_response.lost_focus()
+                                        && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                                if submit
+                                    && let Some(variable) = pool.get(leaf.variable_id)
+                                {
+                                    match validate_write(&leaf.edit_buffer, &variable.ext_type) {
+                                        Ok(value) => pending_writes.push((leaf.variable_id, value)),
+                                        Err(error) => errors.push(error),
+                                    }
+                                }
+                            },
+                        );
+                    } else {
+                        left_truncated_label(
+                            ui,
+                            egui::vec2(cols.value_w, 22.0),
+                            RichText::new(tr!("{} 个变量", "{} vars", node.leaf_count()))
+                                .size(11.0)
+                                .color(theme::muted_text(ui)),
+                        );
+                        ui.allocate_space(egui::vec2(cols.refresh_w, 22.0));
+                        ui.allocate_space(egui::vec2(cols.write_w, 22.0));
                     }
-                }
-            } else {
-                ui.add_sized(
-                    [135.0, 20.0],
-                    egui::Label::new(
-                        RichText::new(tr!("{} 个变量", "{} variables", node.leaf_count()))
-                            .size(10.5)
-                            .color(theme::muted_text(ui)),
-                    ),
-                );
-                ui.add_space(REFRESH_COL_WIDTH);
-            }
 
-            if is_root
-                && ui
-                    .small_button(RichText::new(tr!("删除", "Delete")).color(theme::danger_text(ui)))
-                    .clicked()
-            {
-                remove = true;
-            }
-        });
+                    // Column 5: clearly visible framed delete button on roots only
+                    if is_root {
+                        let colors = theme::palette(ui);
+                        let del_fill = colors.danger.gamma_multiply(if ui.visuals().dark_mode {
+                            0.18
+                        } else {
+                            0.10
+                        });
+                        let del_stroke =
+                            egui::Stroke::new(1.0_f32, colors.danger.gamma_multiply(0.55));
+                        if ui
+                            .add_sized(
+                                [cols.delete_w, 20.0],
+                                egui::Button::new(
+                                    RichText::new(tr!("删除", "Del"))
+                                        .size(11.5)
+                                        .color(colors.danger),
+                                )
+                                .fill(del_fill)
+                                .stroke(del_stroke),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tr!("从 Table 移除该变量组", "Remove from Table"))
+                            .clicked()
+                        {
+                            remove = true;
+                        }
+                    } else {
+                        ui.allocate_space(egui::vec2(cols.delete_w, 20.0));
+                    }
+                });
+            });
     });
 
     if node.expanded {
@@ -475,6 +799,8 @@ fn render_node(
                 child,
                 depth + 1,
                 false,
+                cols,
+                row_counter,
                 pool,
                 enabled_changes,
                 pending_writes,
@@ -582,10 +908,22 @@ fn format_value_into(data: &[u8], ext_type: &ExtendType, output: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{TablePluginState, validate_write};
+    use super::{TableColumns, TablePluginState, validate_write};
     use crate::dwarf::types::ExtendType;
     use crate::model::{VariablePool, VariableSpec};
     use crate::ui::plugin::{MemRWPlugin, PluginAction, VariableCandidate};
+
+    #[test]
+    fn table_columns_always_preserve_minimum_name_and_fixed_right_columns() {
+        let wide = TableColumns::compute(900.0);
+        let narrow = TableColumns::compute(300.0);
+        assert!(wide.name_w > narrow.name_w);
+        assert_eq!(wide.value_w, narrow.value_w);
+        assert_eq!(wide.refresh_w, narrow.refresh_w);
+        assert_eq!(wide.write_w, narrow.write_w);
+        assert_eq!(wide.delete_w, narrow.delete_w);
+        assert!(narrow.name_w >= 170.0);
+    }
 
     #[test]
     fn validates_integer_write_ranges_and_hex_inputs() {
