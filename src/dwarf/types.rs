@@ -1,40 +1,8 @@
 use egui_ltreeview::TreeViewState;
-use gimli::{UnitOffset, UnitSectionOffset};
 use std::cell::RefCell;
 use std::collections::HashSet;
 
 pub use crate::model::ScalarType as ExtendType;
-
-#[derive(Debug, Clone)]
-pub struct TypeRef {
-    pub name: Option<String>,
-    pub size: Option<u64>,
-    pub kind: TypeKind,
-    pub unit_offset: UnitOffset,
-    pub unit_header_offset: UnitSectionOffset,
-    pub element_type: Option<Box<TypeRef>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TypeKind {
-    Struct,
-    Union,
-    Class,
-    Other,
-}
-
-#[derive(Debug, Clone)]
-pub struct FieldInfo {
-    pub name: Option<String>,
-    pub offset: u64,
-    pub type_ref: TypeRef,
-}
-
-pub struct TypeDefInfo {
-    pub unit_header_offset: UnitSectionOffset,
-    pub unit_offset: UnitOffset,
-    pub byte_size: u64,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BasicType {
@@ -103,8 +71,6 @@ pub struct CuInfo {
     pub variables: Vec<TreeNode>,
     pub dir_id: usize,
 }
-
-pub type VisitedKey = (UnitSectionOffset, UnitOffset);
 
 pub struct DwarfState {
     pub cus: Vec<CuInfo>,

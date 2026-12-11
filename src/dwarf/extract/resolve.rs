@@ -1,408 +1,495 @@
-use super::*;
+use std::collections::HashSet;
 
-use super::cus::*;
-use super::fields::*;
-pub(super) fn resolve_type(
-    dwarf: &Dwarf<EndianSlice<RunTimeEndian>>,
-    unit: &Unit<EndianSlice<RunTimeEndian>>,
-    offset: UnitOffset,
-    unit_header_offset: UnitSectionOffset,
-    type_defs: &HashMap<String, TypeDefInfo>,
-) -> Result<TypeRef> {
-    resolve_type_impl(dwarf, unit, offset, unit_header_offset, None, type_defs)
+use anyhow::Result;
+use gimli::AttributeValue;
+
+use super::fields::{attr_to_string, attr_value_to_i64, attr_value_to_u64, is_declaration};
+use super::{DieKey, DwarfContext, ResolvedKind, ResolvedType, TypeDefTag};
+use crate::model::ScalarType;
+
+const MAX_TYPE_RESOLVE_DEPTH: usize = 128;
+
+pub(super) fn resolve_type(ctx: &mut DwarfContext<'_>, key: DieKey) -> Result<ResolvedType> {
+    if let Some(cached) = ctx.resolved_type_cache.get(&key) {
+        return Ok(cached.clone());
+    }
+    let mut resolving = HashSet::new();
+    let (resolved, cycle_hit) = resolve_type_impl(ctx, key, &mut resolving, 0)?;
+    if !cycle_hit {
+        ctx.resolved_type_cache.insert(key, resolved.clone());
+    }
+    Ok(resolved)
 }
 
-pub(super) fn resolve_type_impl(
-    dwarf: &Dwarf<EndianSlice<RunTimeEndian>>,
-    unit: &Unit<EndianSlice<RunTimeEndian>>,
-    offset: UnitOffset,
-    unit_header_offset: UnitSectionOffset,
-    outer_name: Option<String>,
-    type_defs: &HashMap<String, TypeDefInfo>,
-) -> Result<TypeRef> {
-    let entry = unit.entry(offset)?;
+fn resolve_type_impl(
+    ctx: &mut DwarfContext<'_>,
+    key: DieKey,
+    resolving: &mut HashSet<DieKey>,
+    depth: usize,
+) -> Result<(ResolvedType, bool)> {
+    if let Some(cached) = ctx.resolved_type_cache.get(&key) {
+        return Ok((cached.clone(), false));
+    }
+    if depth >= MAX_TYPE_RESOLVE_DEPTH || !resolving.insert(key) {
+        return Ok((ResolvedType::opaque(None, None), true));
+    }
 
-    match entry.tag() {
-        // Follow typedef: preserve the alias name, recurse for size/kind
+    let result = resolve_type_uncached(ctx, key, resolving, depth);
+    resolving.remove(&key);
+    let (resolved, cycle_hit) = result?;
+    if !cycle_hit {
+        ctx.resolved_type_cache.insert(key, resolved.clone());
+    }
+    Ok((resolved, cycle_hit))
+}
+
+fn resolve_type_uncached(
+    ctx: &mut DwarfContext<'_>,
+    key: DieKey,
+    resolving: &mut HashSet<DieKey>,
+    depth: usize,
+) -> Result<(ResolvedType, bool)> {
+    let (uho, offset) = key;
+    let Some(unit) = ctx.unit(uho) else {
+        return Ok((ResolvedType::opaque(None, None), false));
+    };
+    let entry = unit.entry(offset)?;
+    let tag = entry.tag();
+    let address_size = u64::from(unit.header.address_size());
+
+    match tag {
+        // Typedef: bottom-up resolution ensures the outermost typedef name wins.
         gimli::DW_TAG_typedef => {
             let typedef_name = match entry.attr_value(gimli::DW_AT_name)? {
-                Some(attr) => attr_to_string(dwarf, unit, attr)?,
+                Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
                 None => None,
             };
-            // Prefer the outermost typedef name
-            let effective_name = typedef_name.or(outer_name);
-            if let Some(attr) = entry.attr_value(gimli::DW_AT_type)? {
-                if let Some((next, uho, pre)) = follow_type_attr_or_resolve(
-                    dwarf,
-                    unit,
-                    unit_header_offset,
-                    attr,
-                    effective_name.clone(),
-                    type_defs,
-                )? {
-                    if let Some(typeref) = pre {
-                        return Ok(typeref);
-                    }
-                    return resolve_type_impl(dwarf, unit, next, uho, effective_name, type_defs);
-                }
+            let next_key = entry
+                .attr_value(gimli::DW_AT_type)?
+                .and_then(|attr| ctx.follow_die_ref(uho, attr));
+            if let Some(next_key) = next_key {
+                let (mut inner, cycle_hit) =
+                    resolve_type_impl(ctx, next_key, resolving, depth + 1)?;
+                inner.name = typedef_name.or(inner.name);
+                return Ok((inner, cycle_hit));
             }
-            Ok(TypeRef {
-                name: effective_name.or_else(|| Some("<unnamed-typedef>".to_string())),
-                size: None,
-                kind: TypeKind::Other,
-                unit_offset: offset,
-                unit_header_offset,
-                element_type: None,
-            })
+            Ok((
+                ResolvedType::opaque(typedef_name.or_else(|| Some("void".to_owned())), None),
+                false,
+            ))
         }
 
-        // Pointer type: "element_type *"
-        gimli::DW_TAG_pointer_type => {
+        // Type qualifiers: transparent pass-through.
+        gimli::DW_TAG_const_type
+        | gimli::DW_TAG_volatile_type
+        | gimli::DW_TAG_restrict_type
+        | gimli::DW_TAG_atomic_type => {
+            let next_key = entry
+                .attr_value(gimli::DW_AT_type)?
+                .and_then(|attr| ctx.follow_die_ref(uho, attr));
+            if let Some(next_key) = next_key {
+                return resolve_type_impl(ctx, next_key, resolving, depth + 1);
+            }
+            Ok((ResolvedType::opaque(Some("void".to_owned()), None), false))
+        }
+
+        // Pointer & C++ reference types: pointer-sized scalar, NEVER inheriting inner composite kind.
+        gimli::DW_TAG_pointer_type
+        | gimli::DW_TAG_reference_type
+        | gimli::DW_TAG_rvalue_reference_type => {
             let size = entry
                 .attr_value(gimli::DW_AT_byte_size)?
-                .and_then(|a| attr_value_to_u64(a))
-                .or(Some(u64::from(unit.header.address_size())));
-            let pointed_name = if let Some(attr) = entry.attr_value(gimli::DW_AT_type)? {
-                if let Some((next, uho, pre)) = follow_type_attr_or_resolve(
-                    dwarf,
-                    unit,
-                    unit_header_offset,
-                    attr,
-                    None,
-                    type_defs,
-                )? {
-                    let inner = if let Some(typeref) = pre {
-                        typeref
-                    } else {
-                        resolve_type_impl(dwarf, unit, next, uho, None, type_defs)?
-                    };
-                    inner.name.unwrap_or_else(|| "<unnamed>".to_string())
-                } else {
-                    "<unnamed>".to_string()
-                }
+                .and_then(attr_value_to_u64)
+                .unwrap_or(address_size);
+            let next_key = entry
+                .attr_value(gimli::DW_AT_type)?
+                .and_then(|attr| ctx.follow_die_ref(uho, attr));
+            let (pointee_desc, cycle_hit) = if let Some(next_key) = next_key {
+                let (inner, hit) = resolve_type_impl(ctx, next_key, resolving, depth + 1)?;
+                (inner.name.unwrap_or_else(|| "<unnamed>".to_owned()), hit)
             } else {
-                "void".to_string()
+                ("void".to_owned(), false)
             };
-            Ok(TypeRef {
-                name: Some(format!("{} *", pointed_name)),
-                size: size.or(Some(u64::from(unit.header.address_size()))),
-                kind: TypeKind::Other,
-                unit_offset: offset,
-                unit_header_offset,
-                element_type: None,
-            })
-        }
-
-        // Const / volatile: transparent pass-through
-        gimli::DW_TAG_const_type | gimli::DW_TAG_volatile_type => {
-            if let Some(attr) = entry.attr_value(gimli::DW_AT_type)? {
-                if let Some((next, uho, pre)) = follow_type_attr_or_resolve(
-                    dwarf,
-                    unit,
-                    unit_header_offset,
-                    attr,
-                    outer_name.clone(),
-                    type_defs,
-                )? {
-                    if let Some(typeref) = pre {
-                        return Ok(typeref);
-                    }
-                    return resolve_type_impl(dwarf, unit, next, uho, outer_name, type_defs);
-                }
-            }
-            Ok(TypeRef {
-                name: outer_name.or_else(|| Some("<unnamed>".to_string())),
-                size: None,
-                kind: TypeKind::Other,
-                unit_offset: offset,
-                unit_header_offset,
-                element_type: None,
-            })
-        }
-
-        // Reference type: "T &"
-        gimli::DW_TAG_reference_type => {
-            let inner = if let Some(attr) = entry.attr_value(gimli::DW_AT_type)? {
-                if let Some((next, uho, pre)) = follow_type_attr_or_resolve(
-                    dwarf,
-                    unit,
-                    unit_header_offset,
-                    attr,
-                    outer_name.clone(),
-                    type_defs,
-                )? {
-                    if let Some(typeref) = pre {
-                        typeref
-                    } else {
-                        resolve_type_impl(dwarf, unit, next, uho, outer_name, type_defs)?
-                    }
-                } else {
-                    TypeRef {
-                        name: outer_name.or_else(|| Some("<unnamed>".to_string())),
-                        size: None,
-                        kind: TypeKind::Other,
-                        unit_offset: offset,
-                        unit_header_offset,
-                        element_type: None,
-                    }
-                }
-            } else {
-                TypeRef {
-                    name: outer_name.or_else(|| Some("<unnamed>".to_string())),
-                    size: None,
-                    kind: TypeKind::Other,
-                    unit_offset: offset,
-                    unit_header_offset,
-                    element_type: None,
-                }
+            let suffix = match tag {
+                gimli::DW_TAG_pointer_type => "*",
+                gimli::DW_TAG_reference_type => "&",
+                _ => "&&",
             };
-            let inner_name = inner
-                .name
-                .clone()
-                .unwrap_or_else(|| "<unnamed>".to_string());
-            Ok(TypeRef {
-                name: Some(format!("{} &", inner_name)),
-                size: Some(u64::from(unit.header.address_size())),
-                kind: inner.kind,
-                unit_offset: offset,
-                unit_header_offset,
-                element_type: None,
-            })
+            let scalar_type = pointer_scalar_type(size);
+            Ok((
+                ResolvedType {
+                    name: Some(format!("{pointee_desc} {suffix}")),
+                    size: Some(size),
+                    kind: ResolvedKind::Pointer {
+                        pointee_desc,
+                        scalar_type,
+                    },
+                },
+                cycle_hit,
+            ))
         }
 
-        // Rvalue reference type: "T &&"
-        gimli::DW_TAG_rvalue_reference_type => {
-            let inner = if let Some(attr) = entry.attr_value(gimli::DW_AT_type)? {
-                if let Some((next, uho, pre)) = follow_type_attr_or_resolve(
-                    dwarf,
-                    unit,
-                    unit_header_offset,
-                    attr,
-                    outer_name.clone(),
-                    type_defs,
-                )? {
-                    if let Some(typeref) = pre {
-                        typeref
-                    } else {
-                        resolve_type_impl(dwarf, unit, next, uho, outer_name, type_defs)?
-                    }
-                } else {
-                    TypeRef {
-                        name: outer_name.or_else(|| Some("<unnamed>".to_string())),
-                        size: None,
-                        kind: TypeKind::Other,
-                        unit_offset: offset,
-                        unit_header_offset,
-                        element_type: None,
-                    }
-                }
-            } else {
-                TypeRef {
-                    name: outer_name.or_else(|| Some("<unnamed>".to_string())),
-                    size: None,
-                    kind: TypeKind::Other,
-                    unit_offset: offset,
-                    unit_header_offset,
-                    element_type: None,
-                }
-            };
-            let inner_name = inner
-                .name
-                .clone()
-                .unwrap_or_else(|| "<unnamed>".to_string());
-            Ok(TypeRef {
-                name: Some(format!("{} &&", inner_name)),
-                size: Some(u64::from(unit.header.address_size())),
-                kind: inner.kind,
-                unit_offset: offset,
-                unit_header_offset,
-                element_type: None,
-            })
-        }
-
-        // Array type: construct "uint8_t[N]" name
+        // Array type: preserves outer-to-inner dimension order and handles flexible/zero-length arrays.
         gimli::DW_TAG_array_type => {
-            let (element_type_ref, elem_name, elem_size) =
-                if let Some(attr) = entry.attr_value(gimli::DW_AT_type)? {
-                    if let Some((next, uho, pre)) = follow_type_attr_or_resolve(
-                        dwarf,
-                        unit,
-                        unit_header_offset,
-                        attr,
-                        None,
-                        type_defs,
-                    )? {
-                        let inner = if let Some(typeref) = pre {
-                            typeref
-                        } else {
-                            resolve_type_impl(dwarf, unit, next, uho, None, type_defs)?
-                        };
-                        let elem_name = inner
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| "<unnamed>".to_string());
-                        let elem_size = inner.size;
-                        (Some(inner), elem_name, elem_size)
-                    } else {
-                        (None, "<unnamed>".to_string(), None)
-                    }
-                } else {
-                    (None, "<unnamed>".to_string(), None)
-                };
+            let next_key = entry
+                .attr_value(gimli::DW_AT_type)?
+                .and_then(|attr| ctx.follow_die_ref(uho, attr));
+            let explicit_stride = entry
+                .attr_value(gimli::DW_AT_byte_stride)?
+                .and_then(attr_value_to_u64);
 
-            // Read subrange children for array dimensions
-            let mut dims = Vec::new();
-            let mut total_size = elem_size.unwrap_or(0);
-            // Use a ref instead of moving offset
-            let array_offset = offset;
-            let mut tree = unit.entries_tree(Some(array_offset))?;
+            // Read subrange children before recursing (borrows `unit` only locally).
+            let mut dims: Vec<Option<u64>> = Vec::new();
+            let mut tree = unit.entries_tree(Some(offset))?;
             let root = tree.root()?;
             let mut children = root.children();
             while let Some(child_node) = children.next()? {
                 let child = child_node.entry();
                 if child.tag() == gimli::DW_TAG_subrange_type {
-                    let count = match child.attr_value(gimli::DW_AT_upper_bound)? {
-                        Some(attr) => attr_value_to_u64(attr).map(|v| v + 1),
-                        None => child
-                            .attr_value(gimli::DW_AT_count)?
-                            .and_then(|a| attr_value_to_u64(a)),
-                    };
-                    if let Some(c) = count {
-                        dims.push(c);
-                        total_size *= c;
-                    }
+                    let count = subrange_count(child)?;
+                    dims.push(count);
                 }
             }
 
-            // Build nested TypeRefs for multi-dimensional arrays.
-            // dims are ordered outer→inner; we wrap from inner→outer.
-            let array_type = if let Some(inner) = element_type_ref {
-                let mut current = inner;
-                for &count in dims.iter().rev() {
-                    let elem_name = current
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| "<unnamed>".to_string());
-                    let elem_size = current.size.unwrap_or(0);
-                    current = TypeRef {
-                        name: Some(format!("{}[{}]", elem_name, count)),
-                        size: Some(elem_size * count),
-                        kind: TypeKind::Other,
-                        unit_offset: offset,
-                        unit_header_offset,
-                        element_type: Some(Box::new(current)),
-                    };
-                }
-                current
+            let (elem_opt, cycle_hit) = if let Some(next_key) = next_key {
+                let (inner, hit) = resolve_type_impl(ctx, next_key, resolving, depth + 1)?;
+                (Some(inner), hit)
             } else {
-                let array_name = if dims.is_empty() {
-                    format!("{}[]", elem_name)
-                } else {
-                    let dims_str = dims
-                        .iter()
-                        .map(|d| d.to_string())
-                        .collect::<Vec<_>>()
-                        .join("][");
-                    format!("{}[{}]", elem_name, dims_str)
-                };
-                TypeRef {
-                    name: Some(array_name),
-                    size: Some(total_size),
-                    kind: TypeKind::Other,
-                    unit_offset: offset,
-                    unit_header_offset,
-                    element_type: None,
-                }
+                (None, false)
             };
-            Ok(array_type)
+
+            let base_name = elem_opt
+                .as_ref()
+                .and_then(|e| e.name.clone())
+                .unwrap_or_else(|| "<unnamed>".to_owned());
+
+            // Flexible (`T[]`), empty (`T[0]`), or unknown-element arrays never collapse to a scalar.
+            let has_unknown_or_zero =
+                dims.is_empty() || dims.iter().any(|d| matches!(d, None | Some(0)));
+            if has_unknown_or_zero || elem_opt.is_none() {
+                let dim_suffix = if dims.is_empty() {
+                    "[]".to_owned()
+                } else {
+                    dims.iter()
+                        .map(|d| match d {
+                            Some(n) => format!("[{n}]"),
+                            None => "[]".to_owned(),
+                        })
+                        .collect::<String>()
+                };
+                let zero_sized = dims.contains(&Some(0));
+                return Ok((
+                    ResolvedType {
+                        name: Some(format!("{base_name}{dim_suffix}")),
+                        size: zero_sized.then_some(0),
+                        kind: ResolvedKind::UnsizedArray,
+                    },
+                    cycle_hit,
+                ));
+            }
+
+            let concrete_dims: Vec<u64> = dims.into_iter().map(|d| d.unwrap()).collect();
+            let mut current = elem_opt.unwrap();
+            for i in (0..concrete_dims.len()).rev() {
+                let count = concrete_dims[i];
+                let stride = if i + 1 == concrete_dims.len() {
+                    explicit_stride.or(current.size)
+                } else {
+                    current.size
+                };
+                let dim_suffix: String = concrete_dims[i..]
+                    .iter()
+                    .map(|d| format!("[{d}]"))
+                    .collect();
+                let layer_name = format!("{base_name}{dim_suffix}");
+                let Some(stride) = stride.filter(|&s| s > 0) else {
+                    return Ok((
+                        ResolvedType {
+                            name: Some(layer_name),
+                            size: None,
+                            kind: ResolvedKind::UnsizedArray,
+                        },
+                        cycle_hit,
+                    ));
+                };
+                let Some(total_size) = stride.checked_mul(count) else {
+                    return Ok((
+                        ResolvedType {
+                            name: Some(layer_name),
+                            size: None,
+                            kind: ResolvedKind::UnsizedArray,
+                        },
+                        cycle_hit,
+                    ));
+                };
+                current = ResolvedType {
+                    name: Some(layer_name),
+                    size: Some(total_size),
+                    kind: ResolvedKind::Array {
+                        element: Box::new(current),
+                        count,
+                        stride,
+                    },
+                };
+            }
+            Ok((current, cycle_hit))
         }
 
-        // Struct / union / class: read name, size, kind. Use outer typedef name if inner is unnamed.
-        gimli::DW_TAG_structure_type
-        | gimli::DW_TAG_union_type
-        | gimli::DW_TAG_class_type
-        | gimli::DW_TAG_enumeration_type => {
-            let is_decl = matches!(
-                entry.attr_value(gimli::DW_AT_declaration)?,
-                Some(AttributeValue::Flag(true))
-            );
-            if is_decl {
-                let inner_name = match entry.attr_value(gimli::DW_AT_name)? {
-                    Some(attr) => attr_to_string(dwarf, unit, attr)?,
-                    None => None,
-                };
-                if let Some(def_name) = &inner_name {
-                    if let Some(def) = type_defs.get(def_name) {
-                        let name = inner_name.or(outer_name);
-                        return Ok(TypeRef {
-                            name,
-                            size: Some(def.byte_size),
-                            kind: match entry.tag() {
-                                gimli::DW_TAG_structure_type => TypeKind::Struct,
-                                gimli::DW_TAG_union_type => TypeKind::Union,
-                                gimli::DW_TAG_class_type => TypeKind::Class,
-                                _ => TypeKind::Other,
-                            },
-                            unit_offset: def.unit_offset,
-                            unit_header_offset: def.unit_header_offset,
-                            element_type: None,
-                        });
-                    }
-                }
-            }
-            let inner_name = match entry.attr_value(gimli::DW_AT_name)? {
-                Some(attr) => attr_to_string(dwarf, unit, attr)?,
+        // Struct / Union / Class: resolves forward declarations using scoped TypeDefIndex.
+        gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type | gimli::DW_TAG_class_type => {
+            let def_tag = TypeDefTag::from_dw_tag(tag).expect("composite tag");
+            let composite_kind = def_tag.to_composite_kind().expect("composite kind");
+            let name = match entry.attr_value(gimli::DW_AT_name)? {
+                Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
                 None => None,
             };
-            let name = inner_name.or(outer_name);
-
-            let size = {
-                let attr = entry.attr_value(gimli::DW_AT_byte_size)?;
-                attr.and_then(attr_value_to_u64)
-            };
-            let kind = match entry.tag() {
-                gimli::DW_TAG_structure_type => TypeKind::Struct,
-                gimli::DW_TAG_union_type => TypeKind::Union,
-                gimli::DW_TAG_class_type => TypeKind::Class,
-                _ => TypeKind::Other,
-            };
-            Ok(TypeRef {
-                name,
-                size,
-                kind,
-                unit_offset: offset,
-                unit_header_offset,
-                element_type: None,
-            })
+            if is_declaration(&entry)?
+                && let Some(ref decl_name) = name
+            {
+                let scope = ctx.die_scope(key).to_owned();
+                if let Some(def) = ctx.type_defs.get(&scope, def_tag, decl_name) {
+                    return Ok((
+                        ResolvedType {
+                            name,
+                            size: Some(def.byte_size),
+                            kind: ResolvedKind::Composite {
+                                kind: composite_kind,
+                                def_unit_header_offset: def.unit_header_offset,
+                                def_unit_offset: def.unit_offset,
+                            },
+                        },
+                        false,
+                    ));
+                }
+            }
+            let size = entry
+                .attr_value(gimli::DW_AT_byte_size)?
+                .and_then(attr_value_to_u64);
+            Ok((
+                ResolvedType {
+                    name,
+                    size,
+                    kind: ResolvedKind::Composite {
+                        kind: composite_kind,
+                        def_unit_header_offset: uho,
+                        def_unit_offset: offset,
+                    },
+                },
+                false,
+            ))
         }
 
-        // Base type (int, float, char, ...) or anything else
+        // Enumeration: resolves forward decls, underlying DW_AT_type, DW_AT_encoding, or signed enumerators.
+        gimli::DW_TAG_enumeration_type => {
+            let name = match entry.attr_value(gimli::DW_AT_name)? {
+                Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
+                None => None,
+            };
+            if is_declaration(&entry)?
+                && let Some(ref decl_name) = name
+            {
+                let scope = ctx.die_scope(key).to_owned();
+                if let Some(def) = ctx.type_defs.get(&scope, TypeDefTag::Enum, decl_name) {
+                    let def_key = (def.unit_header_offset, def.unit_offset);
+                    if def_key != key {
+                        let (mut resolved, hit) =
+                            resolve_type_impl(ctx, def_key, resolving, depth + 1)?;
+                        if resolved.name.is_none() {
+                            resolved.name = name;
+                        }
+                        return Ok((resolved, hit));
+                    }
+                }
+            }
+
+            let own_size = entry
+                .attr_value(gimli::DW_AT_byte_size)?
+                .and_then(attr_value_to_u64);
+            let own_encoding = match entry.attr_value(gimli::DW_AT_encoding)? {
+                Some(AttributeValue::Encoding(enc)) => Some(enc),
+                _ => None,
+            };
+            let underlying_key = entry
+                .attr_value(gimli::DW_AT_type)?
+                .and_then(|attr| ctx.follow_die_ref(uho, attr));
+
+            let has_negative_enumerator = if underlying_key.is_none() && own_encoding.is_none() {
+                let mut neg = false;
+                let mut tree = unit.entries_tree(Some(offset))?;
+                let root = tree.root()?;
+                let mut children = root.children();
+                while let Some(child_node) = children.next()? {
+                    let child = child_node.entry();
+                    if child.tag() == gimli::DW_TAG_enumerator
+                        && let Some(AttributeValue::Sdata(v)) =
+                            child.attr_value(gimli::DW_AT_const_value)?
+                        && v < 0
+                    {
+                        neg = true;
+                        break;
+                    }
+                }
+                neg
+            } else {
+                false
+            };
+
+            let (scalar_type, final_size, cycle_hit) = if let Some(u_key) = underlying_key {
+                let (underlying, hit) = resolve_type_impl(ctx, u_key, resolving, depth + 1)?;
+                let st = match underlying.kind {
+                    ResolvedKind::Scalar(st) => st,
+                    _ => own_size
+                        .map(|sz| unsigned_scalar_for_size(sz))
+                        .unwrap_or(ScalarType::Other),
+                };
+                (st, own_size.or(underlying.size), hit)
+            } else if let Some(enc) = own_encoding {
+                (
+                    base_type_encoding_to_scalar(enc, own_size.unwrap_or(0)),
+                    own_size,
+                    false,
+                )
+            } else {
+                let sz = own_size.unwrap_or(0);
+                let st = if has_negative_enumerator {
+                    signed_scalar_for_size(sz)
+                } else {
+                    unsigned_scalar_for_size(sz)
+                };
+                (st, own_size, false)
+            };
+
+            Ok((
+                ResolvedType {
+                    name,
+                    size: final_size,
+                    kind: ResolvedKind::Scalar(scalar_type),
+                },
+                cycle_hit,
+            ))
+        }
+
+        // Base type: driven strictly by DW_AT_encoding + DW_AT_byte_size (zero string heuristics).
+        gimli::DW_TAG_base_type => {
+            let name = match entry.attr_value(gimli::DW_AT_name)? {
+                Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
+                None => None,
+            };
+            let size = entry
+                .attr_value(gimli::DW_AT_byte_size)?
+                .and_then(attr_value_to_u64);
+            let encoding = match entry.attr_value(gimli::DW_AT_encoding)? {
+                Some(AttributeValue::Encoding(enc)) => Some(enc),
+                _ => None,
+            };
+            let scalar_type = match (encoding, size) {
+                (Some(enc), Some(sz)) => base_type_encoding_to_scalar(enc, sz),
+                _ => ScalarType::Other,
+            };
+            Ok((
+                ResolvedType {
+                    name,
+                    size,
+                    kind: ResolvedKind::Scalar(scalar_type),
+                },
+                false,
+            ))
+        }
+
+        // Subroutines, ptr-to-member, unspecified types, etc.
         _ => {
             let name = entry
                 .attr_value(gimli::DW_AT_name)
                 .ok()
                 .flatten()
-                .and_then(|attr| attr_to_string(dwarf, unit, attr).ok().flatten())
-                .or(outer_name);
+                .and_then(|attr| attr_to_string(ctx.dwarf, unit, attr).ok().flatten());
             let size = entry
                 .attr_value(gimli::DW_AT_byte_size)
                 .ok()
                 .flatten()
                 .and_then(attr_value_to_u64);
-            let kind = match entry.tag() {
-                gimli::DW_TAG_structure_type => TypeKind::Struct,
-                gimli::DW_TAG_union_type => TypeKind::Union,
-                gimli::DW_TAG_class_type => TypeKind::Class,
-                _ => TypeKind::Other,
-            };
-            Ok(TypeRef {
-                name,
-                size,
-                kind,
-                unit_offset: offset,
-                unit_header_offset,
-                element_type: None,
-            })
+            Ok((ResolvedType::opaque(name, size), false))
         }
     }
+}
+
+fn subrange_count(
+    entry: &gimli::DebuggingInformationEntry<gimli::EndianSlice<gimli::RunTimeEndian>>,
+) -> Result<Option<u64>> {
+    if let Some(attr) = entry.attr_value(gimli::DW_AT_count)? {
+        if let Some(v) = attr_value_to_i64(attr) {
+            return Ok(Some(if v < 0 { 0 } else { v as u64 }));
+        }
+        return Ok(attr_value_to_u64(attr));
+    }
+
+    let Some(upper_attr) = entry.attr_value(gimli::DW_AT_upper_bound)? else {
+        return Ok(None);
+    };
+    let lower = entry
+        .attr_value(gimli::DW_AT_lower_bound)?
+        .and_then(attr_value_to_i64)
+        .unwrap_or(0);
+
+    if let AttributeValue::Sdata(upper) = upper_attr {
+        if upper < lower {
+            return Ok(Some(0));
+        }
+        let span = (upper as i128) - (lower as i128) + 1;
+        return Ok(u64::try_from(span).ok());
+    }
+
+    let Some(upper) = attr_value_to_u64(upper_attr) else {
+        return Ok(None);
+    };
+    if lower <= 0 {
+        let shift = lower.unsigned_abs();
+        return Ok(upper.checked_add(shift).and_then(|v| v.checked_add(1)));
+    }
+    let lower_u = lower as u64;
+    if upper < lower_u {
+        return Ok(Some(0));
+    }
+    Ok(upper.checked_sub(lower_u).and_then(|v| v.checked_add(1)))
+}
+
+pub(super) fn base_type_encoding_to_scalar(encoding: gimli::DwAte, byte_size: u64) -> ScalarType {
+    match encoding {
+        gimli::DW_ATE_signed | gimli::DW_ATE_signed_char => signed_scalar_for_size(byte_size),
+        gimli::DW_ATE_unsigned
+        | gimli::DW_ATE_unsigned_char
+        | gimli::DW_ATE_boolean
+        | gimli::DW_ATE_UTF
+        | gimli::DW_ATE_address => unsigned_scalar_for_size(byte_size),
+        gimli::DW_ATE_float => match byte_size {
+            4 => ScalarType::Float,
+            8 => ScalarType::Double,
+            _ => ScalarType::Other,
+        },
+        _ => ScalarType::Other,
+    }
+}
+
+fn signed_scalar_for_size(byte_size: u64) -> ScalarType {
+    match byte_size {
+        1 => ScalarType::I8,
+        2 => ScalarType::I16,
+        4 => ScalarType::I32,
+        8 => ScalarType::I64,
+        _ => ScalarType::Other,
+    }
+}
+
+fn unsigned_scalar_for_size(byte_size: u64) -> ScalarType {
+    match byte_size {
+        1 => ScalarType::U8,
+        2 => ScalarType::U16,
+        4 => ScalarType::U32,
+        8 => ScalarType::U64,
+        _ => ScalarType::Other,
+    }
+}
+
+pub(super) fn pointer_scalar_type(byte_size: u64) -> ScalarType {
+    unsigned_scalar_for_size(byte_size)
 }

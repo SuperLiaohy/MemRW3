@@ -1,18 +1,41 @@
-use super::*;
+use std::collections::HashSet;
 
-use super::cus::*;
-use super::resolve::*;
+use anyhow::Result;
+use gimli::{
+    AttributeValue, DebuggingInformationEntry, Dwarf, EndianSlice, RunTimeEndian, Unit, UnitOffset,
+    UnitSectionOffset,
+};
+
+use super::resolve::resolve_type;
+use super::{DieKey, DwarfContext, FieldInfo, ResolvedKind, ResolvedType};
+
 pub(super) fn attr_value_to_u64(attr: AttributeValue<EndianSlice<RunTimeEndian>>) -> Option<u64> {
     match attr {
         AttributeValue::Udata(v) => Some(v),
-        AttributeValue::Data1(v) => Some(v as u64),
-        AttributeValue::Data2(v) => Some(v as u64),
-        AttributeValue::Data4(v) => Some(v as u64),
+        AttributeValue::Data1(v) => Some(u64::from(v)),
+        AttributeValue::Data2(v) => Some(u64::from(v)),
+        AttributeValue::Data4(v) => Some(u64::from(v)),
         AttributeValue::Data8(v) => Some(v),
+        AttributeValue::Sdata(v) if v >= 0 => Some(v as u64),
         _ => None,
     }
 }
 
+pub(super) fn attr_value_to_i64(attr: AttributeValue<EndianSlice<RunTimeEndian>>) -> Option<i64> {
+    match attr {
+        AttributeValue::Sdata(v) => Some(v),
+        AttributeValue::Udata(v) => i64::try_from(v).ok(),
+        AttributeValue::Data1(v) => Some(i64::from(v)),
+        AttributeValue::Data2(v) => Some(i64::from(v)),
+        AttributeValue::Data4(v) => Some(i64::from(v)),
+        AttributeValue::Data8(v) => i64::try_from(v).ok(),
+        _ => None,
+    }
+}
+
+/// Extract a static memory address from `DW_AT_location`.
+/// Supports `Exprloc`, DWARF 2/3 `Block`, and single-entry `LocationListsRef`,
+/// allowing `DW_OP_addr` / `DW_OP_addrx` optionally followed by `DW_OP_plus_uconst`.
 pub(super) fn location_address(
     dwarf: &Dwarf<EndianSlice<RunTimeEndian>>,
     unit: &Unit<EndianSlice<RunTimeEndian>>,
@@ -23,267 +46,336 @@ pub(super) fn location_address(
     };
     let expr = match attr {
         AttributeValue::Exprloc(expr) => expr,
+        AttributeValue::Block(data) => gimli::Expression(data),
         AttributeValue::LocationListsRef(offset) => {
             let mut locs = dwarf.locations(unit, offset)?;
-            match locs.next()? {
-                Some(loc) => loc.data,
-                None => return Ok(None),
+            let Some(first) = locs.next()? else {
+                return Ok(None);
+            };
+            if locs.next()?.is_some() {
+                // Multi-range location list is not a single static address.
+                return Ok(None);
+            }
+            first.data
+        }
+        _ => return Ok(None),
+    };
+
+    evaluate_static_location_expr(dwarf, unit, expr)
+}
+
+fn evaluate_static_location_expr(
+    dwarf: &Dwarf<EndianSlice<RunTimeEndian>>,
+    unit: &Unit<EndianSlice<RunTimeEndian>>,
+    expr: gimli::Expression<EndianSlice<RunTimeEndian>>,
+) -> Result<Option<u64>> {
+    let mut ops = expr.operations(unit.encoding());
+    let Some(first) = ops.next()? else {
+        return Ok(None);
+    };
+    let base = match first {
+        gimli::Operation::Address { address } => address,
+        gimli::Operation::AddressIndex { index } => {
+            match dwarf
+                .debug_addr
+                .get_address(unit.encoding().address_size, unit.addr_base, index)
+            {
+                Ok(address) => address,
+                Err(_) => return Ok(None),
             }
         }
         _ => return Ok(None),
     };
 
-    let mut ops = expr.operations(unit.encoding());
-    let Some(op) = ops.next()? else {
-        return Ok(None);
-    };
-    let address = match op {
-        gimli::Operation::Address { address } => Some(address),
-        gimli::Operation::AddressIndex { index } => dwarf
-            .debug_addr
-            .get_address(unit.encoding().address_size, unit.addr_base, index)
-            .ok(),
-        _ => None,
-    };
-
-    if ops.next()?.is_some() {
-        return Ok(None);
+    match ops.next()? {
+        None => Ok(Some(base)),
+        Some(gimli::Operation::PlusConstant { value }) => {
+            if ops.next()?.is_some() {
+                return Ok(None);
+            }
+            Ok(base.checked_add(value))
+        }
+        Some(_) => Ok(None),
     }
-
-    Ok(address)
 }
 
 pub(super) fn is_declaration(
     entry: &DebuggingInformationEntry<EndianSlice<RunTimeEndian>>,
 ) -> Result<bool> {
-    match entry.attr_value(gimli::DW_AT_declaration)? {
-        Some(AttributeValue::Flag(true)) => Ok(true),
-        _ => Ok(false),
-    }
+    Ok(matches!(
+        entry.attr_value(gimli::DW_AT_declaration)?,
+        Some(AttributeValue::Flag(true))
+    ))
 }
 
+pub(super) fn is_external(
+    entry: &DebuggingInformationEntry<EndianSlice<RunTimeEndian>>,
+) -> Result<bool> {
+    Ok(matches!(
+        entry.attr_value(gimli::DW_AT_external)?,
+        Some(AttributeValue::Flag(true))
+    ))
+}
+
+/// Collect and cache all non-static members (including inherited fields) of a struct/union/class.
+/// Uses `visited` to break cyclic `DW_TAG_inheritance` graphs safely.
 pub(super) fn struct_fields(
-    dwarf: &Dwarf<EndianSlice<RunTimeEndian>>,
-    type_ref: &TypeRef,
-    type_defs: &HashMap<String, TypeDefInfo>,
+    ctx: &mut DwarfContext<'_>,
+    def_uho: UnitSectionOffset,
+    def_uo: UnitOffset,
+    visited: &mut HashSet<DieKey>,
 ) -> Result<Vec<FieldInfo>> {
-    let mut units = dwarf.units();
-    while let Some(unit_header) = units.next()? {
-        let unit = dwarf.unit(unit_header)?;
-        if unit.header.offset() != type_ref.unit_header_offset {
-            continue;
-        }
-        let mut tree = unit.entries_tree(Some(type_ref.unit_offset))?;
-        let root = tree.root()?;
-        return collect_fields(dwarf, &unit, root, type_defs);
+    let key = (def_uho, def_uo);
+    if let Some(cached) = ctx.fields_cache.get(&key) {
+        return Ok(cached.clone());
     }
-    Ok(Vec::new())
+    if !visited.insert(key) {
+        return Ok(Vec::new());
+    }
+
+    let result = collect_fields_uncached(ctx, def_uho, def_uo, visited);
+    visited.remove(&key);
+    let fields = result?;
+    // Only cache when at top-level or non-cyclic traversal completes cleanly.
+    if !visited.contains(&key) {
+        ctx.fields_cache.insert(key, fields.clone());
+    }
+    Ok(fields)
 }
 
-pub(super) fn collect_fields(
-    dwarf: &Dwarf<EndianSlice<RunTimeEndian>>,
-    unit: &Unit<EndianSlice<RunTimeEndian>>,
-    node: EntriesTreeNode<EndianSlice<RunTimeEndian>>,
-    type_defs: &HashMap<String, TypeDefInfo>,
+enum RawMemberItem {
+    Member {
+        name: Option<String>,
+        offset: u64,
+        bitfield: Option<(u64, u64)>,
+        type_key: Option<DieKey>,
+    },
+    Inheritance {
+        base_offset: u64,
+        type_key: DieKey,
+    },
+}
+
+fn collect_fields_uncached(
+    ctx: &mut DwarfContext<'_>,
+    def_uho: UnitSectionOffset,
+    def_uo: UnitOffset,
+    visited: &mut HashSet<DieKey>,
 ) -> Result<Vec<FieldInfo>> {
+    // First pass over the immediate DIE children while borrowing `ctx.unit(def_uho)` immutably.
+    let raw_items = {
+        let Some(unit) = ctx.unit(def_uho) else {
+            return Ok(Vec::new());
+        };
+        let mut tree = unit.entries_tree(Some(def_uo))?;
+        let root = tree.root()?;
+        let container_tag = root.entry().tag();
+        let mut items = Vec::new();
+        let mut children = root.children();
+        while let Some(child) = children.next()? {
+            let entry = child.entry();
+            match entry.tag() {
+                gimli::DW_TAG_member => {
+                    // C++ static class members are declarations/external symbols, not instance fields.
+                    if is_declaration(entry)? || is_external(entry)? {
+                        continue;
+                    }
+                    let name = match entry.attr_value(gimli::DW_AT_name)? {
+                        Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
+                        None => None,
+                    };
+                    let Some((offset, bitfield)) = member_layout(unit, entry, container_tag)?
+                    else {
+                        continue;
+                    };
+                    let type_key = entry
+                        .attr_value(gimli::DW_AT_type)?
+                        .and_then(|attr| ctx.follow_die_ref(def_uho, attr));
+                    items.push(RawMemberItem::Member {
+                        name,
+                        offset,
+                        bitfield,
+                        type_key,
+                    });
+                }
+                gimli::DW_TAG_inheritance => {
+                    // Skip virtual base classes whose offset requires runtime vtable lookup.
+                    if let Some(AttributeValue::Virtuality(v)) =
+                        entry.attr_value(gimli::DW_AT_virtuality)?
+                        && v != gimli::DW_VIRTUALITY_none
+                    {
+                        continue;
+                    }
+                    let Some(base_offset) = member_offset(unit, entry, container_tag)? else {
+                        continue;
+                    };
+                    let Some(type_key) = entry
+                        .attr_value(gimli::DW_AT_type)?
+                        .and_then(|attr| ctx.follow_die_ref(def_uho, attr))
+                    else {
+                        continue;
+                    };
+                    items.push(RawMemberItem::Inheritance {
+                        base_offset,
+                        type_key,
+                    });
+                }
+                _ => {}
+            }
+        }
+        items
+    };
+
     let mut fields = Vec::new();
-    let mut children = node.children();
-    while let Some(child) = children.next()? {
-        let entry = child.entry();
-        match entry.tag() {
-            gimli::DW_TAG_member => {
-                let name = match entry.attr_value(gimli::DW_AT_name)? {
-                    Some(attr) => attr_to_string(dwarf, unit, attr)?,
-                    None => None,
-                };
-                let offset = member_offset(unit, entry)?;
-                let type_ref = if let Some(attr) = entry.attr_value(gimli::DW_AT_type)? {
-                    match attr {
-                        AttributeValue::UnitRef(unit_offset) => {
-                            resolve_type(dwarf, unit, unit_offset, unit.header.offset(), type_defs)?
-                        }
-                        AttributeValue::DebugInfoRef(di_offset) => {
-                            match find_unit_for_debug_info_ref(dwarf, di_offset)? {
-                                Some((target_unit, uo)) => resolve_type(
-                                    dwarf,
-                                    &target_unit,
-                                    uo,
-                                    target_unit.header.offset(),
-                                    type_defs,
-                                )
-                                .unwrap_or_else(|_| TypeRef {
-                                    name: None,
-                                    size: None,
-                                    kind: TypeKind::Other,
-                                    unit_offset: entry.offset(),
-                                    unit_header_offset: unit.header.offset(),
-                                    element_type: None,
-                                }),
-                                None => TypeRef {
-                                    name: None,
-                                    size: None,
-                                    kind: TypeKind::Other,
-                                    unit_offset: entry.offset(),
-                                    unit_header_offset: unit.header.offset(),
-                                    element_type: None,
-                                },
-                            }
-                        }
-                        _ => TypeRef {
-                            name: None,
-                            size: None,
-                            kind: TypeKind::Other,
-                            unit_offset: entry.offset(),
-                            unit_header_offset: unit.header.offset(),
-                            element_type: None,
-                        },
-                    }
-                } else {
-                    TypeRef {
-                        name: None,
-                        size: None,
-                        kind: TypeKind::Other,
-                        unit_offset: entry.offset(),
-                        unit_header_offset: unit.header.offset(),
-                        element_type: None,
-                    }
+    for item in raw_items {
+        match item {
+            RawMemberItem::Member {
+                name,
+                offset,
+                bitfield,
+                type_key,
+            } => {
+                let type_ref = match type_key {
+                    Some(tk) => resolve_type(ctx, tk)?,
+                    None => ResolvedType::opaque(None, None),
                 };
                 fields.push(FieldInfo {
                     name,
                     offset,
+                    bitfield,
                     type_ref,
                 });
             }
-            gimli::DW_TAG_inheritance => {
-                let base_offset = member_offset(unit, entry)?;
-                let Some(attr) = entry.attr_value(gimli::DW_AT_type)? else {
-                    continue;
-                };
-                let base_type = match attr {
-                    AttributeValue::UnitRef(unit_offset) => {
-                        resolve_type(dwarf, unit, unit_offset, unit.header.offset(), type_defs)?
-                    }
-                    AttributeValue::DebugInfoRef(di_offset) => {
-                        match find_unit_for_debug_info_ref(dwarf, di_offset)? {
-                            Some((target_unit, uo)) => resolve_type(
-                                dwarf,
-                                &target_unit,
-                                uo,
-                                target_unit.header.offset(),
-                                type_defs,
-                            )?,
-
-                            None => continue,
+            RawMemberItem::Inheritance {
+                base_offset,
+                type_key,
+            } => {
+                let base_type = resolve_type(ctx, type_key)?;
+                if let ResolvedKind::Composite {
+                    def_unit_header_offset,
+                    def_unit_offset,
+                    ..
+                } = base_type.kind
+                {
+                    let base_fields =
+                        struct_fields(ctx, def_unit_header_offset, def_unit_offset, visited)?;
+                    let base_bit_offset = base_offset.checked_mul(8);
+                    for mut field in base_fields {
+                        let Some(new_offset) = field.offset.checked_add(base_offset) else {
+                            continue;
+                        };
+                        field.offset = new_offset;
+                        if let Some((bo, bs)) = field.bitfield {
+                            let Some(new_bo) = base_bit_offset.and_then(|bb| bo.checked_add(bb))
+                            else {
+                                continue;
+                            };
+                            field.bitfield = Some((new_bo, bs));
                         }
+                        fields.push(field);
                     }
-                    _ => continue,
-                };
-
-                let mut base_fields = struct_fields(dwarf, &base_type, type_defs)?;
-
-                for field in &mut base_fields {
-                    field.offset += base_offset;
                 }
-
-                fields.extend(base_fields);
             }
-            _ => {}
         }
     }
-    fields.sort_by_key(|field| field.offset);
+
+    fields.sort_by_key(|field| (field.offset, field.bitfield.map(|(bo, _)| bo).unwrap_or(0)));
     Ok(fields)
+}
+
+/// Returns `Some((byte_offset, Option<(bit_offset, bit_size)>))`, or `None` if the member's
+/// offset cannot be statically resolved (e.g., complex expression or missing non-union offset).
+fn member_layout(
+    unit: &Unit<EndianSlice<RunTimeEndian>>,
+    entry: &DebuggingInformationEntry<EndianSlice<RunTimeEndian>>,
+    container_tag: gimli::DwTag,
+) -> Result<Option<(u64, Option<(u64, u64)>)>> {
+    let data_bit_offset = entry
+        .attr_value(gimli::DW_AT_data_bit_offset)?
+        .and_then(attr_value_to_u64);
+    let bit_size = entry
+        .attr_value(gimli::DW_AT_bit_size)?
+        .and_then(attr_value_to_u64);
+    let legacy_bit_offset = entry
+        .attr_value(gimli::DW_AT_bit_offset)?
+        .and_then(attr_value_to_u64);
+
+    // DWARF 4/5 bitfield with DW_AT_data_bit_offset
+    if let Some(bit_offset) = data_bit_offset {
+        let byte_offset = bit_offset / 8;
+        let bit_size = bit_size.unwrap_or(0);
+        return Ok(Some((byte_offset, Some((bit_offset, bit_size)))));
+    }
+
+    let Some(byte_offset) = member_offset(unit, entry, container_tag)? else {
+        return Ok(None);
+    };
+
+    // DWARF 2/3 bitfield with DW_AT_bit_size (and optional DW_AT_bit_offset)
+    if let Some(bit_size) = bit_size {
+        let bit_offset = byte_offset
+            .checked_mul(8)
+            .and_then(|b| b.checked_add(legacy_bit_offset.unwrap_or(0)))
+            .unwrap_or(0);
+        return Ok(Some((byte_offset, Some((bit_offset, bit_size)))));
+    }
+
+    Ok(Some((byte_offset, None)))
 }
 
 pub(super) fn member_offset(
     unit: &Unit<EndianSlice<RunTimeEndian>>,
     entry: &DebuggingInformationEntry<EndianSlice<RunTimeEndian>>,
-) -> Result<u64> {
+    container_tag: gimli::DwTag,
+) -> Result<Option<u64>> {
     match entry.attr_value(gimli::DW_AT_data_member_location)? {
-        Some(AttributeValue::Udata(value)) => Ok(value),
-        Some(AttributeValue::Data1(value)) => Ok(value as u64),
-        Some(AttributeValue::Data2(value)) => Ok(value as u64),
-        Some(AttributeValue::Data4(value)) => Ok(value as u64),
-        Some(AttributeValue::Data8(value)) => Ok(value),
+        Some(AttributeValue::Udata(value)) => Ok(Some(value)),
+        Some(AttributeValue::Data1(value)) => Ok(Some(u64::from(value))),
+        Some(AttributeValue::Data2(value)) => Ok(Some(u64::from(value))),
+        Some(AttributeValue::Data4(value)) => Ok(Some(u64::from(value))),
+        Some(AttributeValue::Data8(value)) => Ok(Some(value)),
+        Some(AttributeValue::Sdata(value)) if value >= 0 => Ok(Some(value as u64)),
         Some(AttributeValue::Exprloc(expr)) => {
             parse_data_member_expr(expr.operations(unit.encoding()))
         }
         Some(AttributeValue::Block(data)) => {
-            // DWARF3: DW_FORM_block{1,2,4} with DW_OP_plus_uconst
+            // DWARF 2/3: DW_FORM_block{1,2,4} with DW_OP_plus_uconst
             let expr = gimli::Expression(data);
             parse_data_member_expr(expr.operations(unit.encoding()))
         }
-        _ => Ok(0),
+        Some(_) => Ok(None),
+        None => {
+            // Union members legitimately omit DW_AT_data_member_location and sit at offset 0.
+            if container_tag == gimli::DW_TAG_union_type {
+                Ok(Some(0))
+            } else {
+                Ok(None)
+            }
+        }
     }
 }
 
+/// Parse only constant member-offset expressions. Complex runtime expressions (e.g., virtual
+/// base `DW_OP_deref` / vtable arithmetic) return `Ok(None)` instead of silently returning `0`.
 pub(super) fn parse_data_member_expr<R: gimli::Reader>(
     mut ops: gimli::OperationIter<R>,
-) -> Result<u64> {
-    let Some(op) = ops.next()? else {
-        return Ok(0);
+) -> Result<Option<u64>> {
+    let Some(first) = ops.next()? else {
+        return Ok(None);
     };
-    match op {
-        gimli::Operation::UnsignedConstant { value } => Ok(value),
-        gimli::Operation::PlusConstant { value } => Ok(value),
-        _ => Ok(0),
-    }
-}
-
-pub(super) fn type_name_to_basic_type(name: &str, size: u64, kind: TypeKind) -> BasicType {
-    // Pointer types have '*' in their name
-    if name.contains('*') || name.contains(" *") {
-        return BasicType::Pointer(size as u8);
-    }
-
-    // Struct/Union/Class types
-    if matches!(kind, TypeKind::Struct | TypeKind::Union | TypeKind::Class) {
-        return BasicType::Struct(name.to_string());
-    }
-
-    let lower = name.to_lowercase();
-    match lower.as_str() {
-        // Unsigned 8-bit
-        "unsigned char" | "u8" | "uint8_t" | "uint8" | "byte" | "unsigned __int8" => BasicType::U8,
-        // Unsigned 16-bit
-        "unsigned short" | "u16" | "uint16_t" | "uint16" | "short unsigned int"
-        | "unsigned short int" => BasicType::U16,
-        // Unsigned 32-bit
-        "unsigned int" | "u32" | "uint32_t" | "uint32" | "unsigned" | "unsigned long" | "dword" => {
-            BasicType::U32
+    match first {
+        gimli::Operation::PlusConstant { value } => {
+            if ops.next()?.is_some() {
+                return Ok(None);
+            }
+            Ok(Some(value))
         }
-        // Unsigned 64-bit
-        "unsigned long long" | "u64" | "uint64_t" | "uint64" | "unsigned __int64" | "qword" => {
-            BasicType::U64
-        }
-        // Signed 8-bit
-        "signed char" | "i8" | "int8_t" | "int8" | "__int8" => BasicType::I8,
-        // Signed 16-bit
-        "short" | "short int" | "i16" | "int16_t" | "int16" | "signed short"
-        | "signed short int" => BasicType::I16,
-        // Signed 32-bit
-        "int" | "signed int" | "i32" | "int32_t" | "int32" | "long" | "signed long" => {
-            BasicType::I32
-        }
-        // Signed 64-bit
-        "long long" | "signed long long" | "i64" | "int64_t" | "int64" | "__int64" => {
-            BasicType::I64
-        }
-        // Float
-        "float" | "f32" => BasicType::Float,
-        // Double
-        "double" | "long double" | "f64" => BasicType::Double,
-        // Char
-        "char" => BasicType::I8,
-        // Bool
-        "bool" | "_Bool" | "boolean" => BasicType::U8,
-        // Fallback by size
-        _ => match size {
-            1 => BasicType::U8,
-            2 => BasicType::U16,
-            4 => BasicType::U32,
-            8 => BasicType::U64,
-            _ => BasicType::Other(name.to_string()),
+        gimli::Operation::UnsignedConstant { value } => match ops.next()? {
+            None => Ok(Some(value)),
+            Some(gimli::Operation::Plus) if ops.next()?.is_none() => Ok(Some(value)),
+            Some(_) => Ok(None),
         },
+        _ => Ok(None),
     }
 }
 
@@ -292,12 +384,9 @@ pub(super) fn attr_to_string(
     unit: &Unit<EndianSlice<RunTimeEndian>>,
     attr: AttributeValue<EndianSlice<RunTimeEndian>>,
 ) -> Result<Option<String>> {
-    // extract.attr_string() handles all DWARF versions: DW_FORM_strp, DW_FORM_strx*, DW_FORM_string
+    // dwarf.attr_string() handles all DWARF versions: DW_FORM_strp, DW_FORM_strx*, DW_FORM_string
     match dwarf.attr_string(unit, attr) {
-        Ok(s) => {
-            let cow = s.to_string_lossy();
-            Ok(Some(cow.into_owned()))
-        }
+        Ok(s) => Ok(Some(s.to_string_lossy().into_owned())),
         Err(_) => Ok(None),
     }
 }
