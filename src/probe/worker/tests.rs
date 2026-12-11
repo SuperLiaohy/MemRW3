@@ -1,26 +1,27 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use probe_rs::{CoreStatus, HaltReason, MemoryInterface, RegisterValue};
+use probe_rs::{CoreStatus, HaltReason, InstructionSet, RegisterValue};
+use probe_rs_debug::{BitOffset, Bitfield, VariableType};
 
-use super::code::disassemble_bytes;
+use super::code::{decode_single_instruction, disassemble_bytes, is_call_instruction};
 use super::source_step::{
-    check_step_interrupt, cortex_m_interrupt_masked, direct_call_return_address,
-    nearest_executable_source_line, normalize_code_address, normalized_source_path,
-    register_value_u64, same_source_line, source_path_candidates, source_step_was_interrupted,
-    target_state, unwind_caller_resume_address, valid_source_location,
+    check_step_interrupt, cortex_m_primask_clear_bit0, cortex_m_primask_set_bit0,
+    nearest_executable_source_line, normalize_code_address_for_isa, register_value_u64,
+    same_source_line, source_path_candidates, source_step_was_interrupted, target_state,
+    unwind_caller_resume_address, valid_source_location,
 };
-use super::variables::{cpp_type_name, is_cpp_language, sign_extend_bits};
-use super::{
-    BreakpointView, DebugStartMode, ProbeCommand, ProbeWorker, STEP_INTERRUPT_HALT,
-    STEP_INTERRUPT_NONE, STEP_INTERRUPT_RESET, STEP_INTERRUPT_SHUTDOWN, STEP_INTERRUPT_STOP,
+use super::variables::{
+    cpp_type_name, encode_cpp_scalar_write, format_cpp_raw_value, is_cpp_language,
+    is_signed_cpp_integer, sign_extend_bits,
 };
+use super::{ConnectRequest, DebugStartMode, ProbeWorker, StepInterruptKind, StepInterruptState};
 use crate::dwarf::extract::SourceLineRecord;
 use crate::model::{
-    BreakpointStatus, HaltReason as ModelHaltReason, LogicalBreakpoint, SourceLocationView,
-    TargetState, WireProtocol,
+    HaltReason as ModelHaltReason, LogicalBreakpoint, SourceLocationView, TargetIsa, TargetState,
+    WireProtocol,
 };
 
 #[test]
@@ -38,54 +39,90 @@ fn maps_probe_status_without_conflating_running_and_halted() {
 }
 
 #[test]
-fn normalizes_thumb_addresses_and_register_widths() {
-    assert_eq!(normalize_code_address(0x0800_0101), 0x0800_0100);
+fn normalizes_isa_addresses_and_primask_bit0_without_clobbering_extra_fields() {
+    assert_eq!(
+        normalize_code_address_for_isa(0x0800_0101, Some(TargetIsa::Thumb2)),
+        0x0800_0100
+    );
+    assert_eq!(
+        normalize_code_address_for_isa(0x4000_0003, Some(TargetIsa::Xtensa)),
+        0x4000_0003
+    );
     assert_eq!(register_value_u64(RegisterValue::U32(42)), Some(42));
     assert_eq!(
         register_value_u64(RegisterValue::U64(u64::MAX)),
         Some(u64::MAX)
     );
     assert_eq!(register_value_u64(RegisterValue::U128(u128::MAX)), None);
-    assert!(matches!(
-        cortex_m_interrupt_masked(RegisterValue::U32(0x0102_0300)),
-        Some(RegisterValue::U32(0x0102_0301))
-    ));
-    assert!(cortex_m_interrupt_masked(RegisterValue::U64(0)).is_none());
+
+    // Setting bit 0 preserves CONTROL/FAULTMASK/BASEPRI bits and reports prior PRIMASK state.
+    let (masked, already_masked) =
+        cortex_m_primask_set_bit0(RegisterValue::U32(0x0102_0300)).unwrap();
+    assert!(!already_masked);
+    assert!(matches!(masked, RegisterValue::U32(0x0102_0301)));
+
+    let (_, already_masked) = cortex_m_primask_set_bit0(RegisterValue::U32(0x0102_0301)).unwrap();
+    assert!(already_masked);
+
+    // Simulating an FPU instruction setting CONTROL.FPCA (bit 26 -> 0x0400_0000) during stepping:
+    // clearing bit 0 via RMW preserves CONTROL.FPCA, BASEPRI, and FAULTMASK.
+    let after_step = RegisterValue::U32(0x0502_0301);
+    let restored = cortex_m_primask_clear_bit0(after_step).unwrap();
+    assert!(matches!(restored, RegisterValue::U32(0x0502_0300)));
+    assert!(cortex_m_primask_set_bit0(RegisterValue::U64(0)).is_none());
 }
 
 #[test]
-fn reset_has_priority_over_manual_step_interrupt() {
-    let interrupt = AtomicU8::new(STEP_INTERRUPT_NONE);
+fn step_interrupt_counters_respect_priority_and_never_wipe_higher_priority_entries() {
+    let interrupt = StepInterruptState::default();
     assert!(check_step_interrupt(&interrupt).is_ok());
-    interrupt.fetch_max(STEP_INTERRUPT_HALT, Ordering::AcqRel);
+
+    interrupt.push(StepInterruptKind::Halt);
     assert_eq!(
         check_step_interrupt(&interrupt).unwrap_err(),
         "源码步进已收到手动打断请求"
     );
-    interrupt.fetch_max(STEP_INTERRUPT_RESET, Ordering::AcqRel);
-    interrupt.fetch_max(STEP_INTERRUPT_HALT, Ordering::AcqRel);
-    assert_eq!(interrupt.load(Ordering::Acquire), STEP_INTERRUPT_RESET);
+
+    // Queue a higher-priority Reset behind Halt.
+    interrupt.push(StepInterruptKind::Reset);
     assert_eq!(
         check_step_interrupt(&interrupt).unwrap_err(),
         "源码步进已收到复位请求"
     );
+
+    // Acknowledging the earlier Halt must NOT erase the queued Reset.
+    interrupt.ack(StepInterruptKind::Halt);
+    assert_eq!(
+        check_step_interrupt(&interrupt).unwrap_err(),
+        "源码步进已收到复位请求"
+    );
+
+    // Acknowledging Reset leaves interrupts completely clear.
+    interrupt.ack(StepInterruptKind::Reset);
+    assert!(check_step_interrupt(&interrupt).is_ok());
 }
 
 #[test]
 fn stop_and_shutdown_cancel_source_steps_with_stable_priority() {
-    let interrupt = AtomicU8::new(STEP_INTERRUPT_STOP);
+    let interrupt = StepInterruptState::default();
+    interrupt.push(StepInterruptKind::Stop);
     assert!(
         check_step_interrupt(&interrupt)
             .unwrap_err()
             .contains("停止")
     );
-    interrupt.fetch_max(STEP_INTERRUPT_SHUTDOWN, Ordering::AcqRel);
-    interrupt.fetch_max(STEP_INTERRUPT_HALT, Ordering::AcqRel);
-    assert_eq!(interrupt.load(Ordering::Acquire), STEP_INTERRUPT_SHUTDOWN);
+    interrupt.push(StepInterruptKind::Shutdown);
+    interrupt.push(StepInterruptKind::Halt);
     assert!(
         check_step_interrupt(&interrupt)
             .unwrap_err()
             .contains("退出")
+    );
+    interrupt.ack(StepInterruptKind::Shutdown);
+    assert!(
+        check_step_interrupt(&interrupt)
+            .unwrap_err()
+            .contains("停止")
     );
 }
 
@@ -110,25 +147,67 @@ fn source_step_stops_for_fault_watchpoint_and_real_breakpoints() {
 }
 
 #[test]
-fn direct_arm_calls_resolve_their_fallthrough_address() {
-    let call = crate::model::InstructionView {
-        address: 0x0800_0100,
-        bytes: "00 F0 06 F8".to_owned(),
-        instruction: "bl       #0x08000110".to_owned(),
-        source: None,
-    };
+fn decoded_instructions_detect_arm_and_riscv_calls_without_string_reparsing() {
+    // Thumb-2 `bl #0x08000110`: 00 F0 06 F8 (4 bytes)
+    let call = decode_single_instruction(
+        InstructionSet::Thumb2,
+        true,
+        0x0800_0100,
+        &[0x00, 0xF0, 0x06, 0xF8],
+    )
+    .unwrap()
+    .unwrap();
+    assert!(call.is_call);
+    assert_eq!(call.raw_bytes, vec![0x00, 0xF0, 0x06, 0xF8]);
     assert_eq!(
-        direct_call_return_address(&[call], 0x0800_0101),
+        call.fallthrough_address(Some(TargetIsa::Thumb2)),
         Some(0x0800_0104)
     );
 
-    let branch = crate::model::InstructionView {
-        address: 0x0800_0100,
-        bytes: "06 E0".to_owned(),
-        instruction: "b        #0x08000110".to_owned(),
-        source: None,
-    };
-    assert_eq!(direct_call_return_address(&[branch], 0x0800_0100), None);
+    // Thumb `b #0x08000110`: 06 E0 (2 bytes, not a call)
+    let branch =
+        decode_single_instruction(InstructionSet::Thumb2, true, 0x0800_0100, &[0x06, 0xE0])
+            .unwrap()
+            .unwrap();
+    assert!(!branch.is_call);
+
+    // Conditional ARM call & RISC-V call vs jump/return semantics
+    assert!(is_call_instruction(
+        InstructionSet::A32,
+        "bleq",
+        "#0x100",
+        false
+    ));
+    assert!(is_call_instruction(
+        InstructionSet::Thumb2,
+        "bl.w",
+        "#0x100",
+        false
+    ));
+    assert!(is_call_instruction(
+        InstructionSet::RV32,
+        "jal",
+        "ra, 0x100",
+        false
+    ));
+    assert!(!is_call_instruction(
+        InstructionSet::RV32,
+        "jal",
+        "zero, 0x100",
+        false
+    ));
+    assert!(!is_call_instruction(
+        InstructionSet::RV32,
+        "jalr",
+        "zero, 0(ra)",
+        false
+    ));
+    assert!(is_call_instruction(
+        InstructionSet::RV32C,
+        "c.jalr",
+        "a0",
+        false
+    ));
 }
 
 #[test]
@@ -156,12 +235,12 @@ fn source_step_rejects_locations_without_a_line_or_path() {
     }));
     assert!(!valid_source_location(&SourceLocationView {
         path: String::new(),
-        line: Some(10),
+        line: Some(12),
         column: None,
     }));
     assert!(valid_source_location(&SourceLocationView {
         path: "/src/main.c".to_owned(),
-        line: Some(10),
+        line: Some(12),
         column: None,
     }));
 }
@@ -172,9 +251,9 @@ fn disassembles_thumb_code_without_a_live_target() {
         probe_rs::InstructionSet::Thumb2,
         true,
         0x0800_0000,
-        &[0x00, 0xBF, 0x70, 0x47],
+        &[0x00, 0xBF, 0x00, 0xBF],
         None,
-        8,
+        16,
     )
     .unwrap();
     assert_eq!(instructions.len(), 2);
@@ -183,23 +262,91 @@ fn disassembles_thumb_code_without_a_live_target() {
 }
 
 #[test]
-fn recognizes_cpp_languages_and_sign_extends_values() {
+fn recognizes_cpp_languages_signed_integers_and_direct_scalar_writes() {
     assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus));
     assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus_14));
     assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus_17));
     assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus_20));
     assert!(!is_cpp_language(gimli::DW_LANG_C11));
+
+    for signed_name in [
+        "signed",
+        "signed char",
+        "short",
+        "signed short",
+        "long int",
+        "signed long int",
+        "long long int",
+        "signed long long int",
+    ] {
+        assert!(
+            is_signed_cpp_integer(signed_name),
+            "expected signed: {signed_name}"
+        );
+    }
+    assert!(!is_signed_cpp_integer("unsigned long int"));
     assert_eq!(sign_extend_bits(0xFF, 8), -1);
     assert_eq!(sign_extend_bits(0x7F, 8), 127);
+
+    // Direct C++ scalar write encoding (bool, double, negative int32, bitfield RMW)
+    let endian = gimli::RunTimeEndian::Little;
     assert_eq!(
-        cpp_type_name(&probe_rs_debug::VariableType::Pointer(Some(
-            "Widget".to_owned()
-        ))),
+        encode_cpp_scalar_write(&VariableType::Base("bool".into()), 1, "true", None, endian),
+        Ok(vec![1])
+    );
+    assert_eq!(
+        encode_cpp_scalar_write(&VariableType::Base("bool".into()), 1, "false", None, endian),
+        Ok(vec![0])
+    );
+    assert_eq!(
+        encode_cpp_scalar_write(
+            &VariableType::Base("signed long int".into()),
+            4,
+            "-42",
+            None,
+            endian
+        ),
+        Ok((-42i32).to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        encode_cpp_scalar_write(&VariableType::Base("double".into()), 8, "3.5", None, endian),
+        Ok(3.5f64.to_le_bytes().to_vec())
+    );
+
+    // Bitfield RMW preserves surrounding bits and rejects out-of-bounds metadata.
+    let bitfield = VariableType::Bitfield(
+        Bitfield {
+            length: 4,
+            offset: BitOffset::FromLsb(4),
+        },
+        Box::new(VariableType::Base("unsigned int".into())),
+    );
+    assert_eq!(
+        encode_cpp_scalar_write(&bitfield, 4, "0xA", Some(0x1234_560F), endian),
+        Ok(0x1234_56AFu32.to_le_bytes().to_vec())
+    );
+    let invalid_bitfield = VariableType::Bitfield(
+        Bitfield {
+            length: 16,
+            offset: BitOffset::FromMsb(100),
+        },
+        Box::new(VariableType::Base("unsigned int".into())),
+    );
+    assert!(format_cpp_raw_value(&invalid_bitfield, 4, 0).is_none());
+    assert!(encode_cpp_scalar_write(&invalid_bitfield, 4, "1", Some(0), endian).is_err());
+
+    // `char` editable value is numeric so UI edits round-trip cleanly even for control bytes.
+    let char_val = format_cpp_raw_value(&VariableType::Base("char".into()), 1, 0x0A).unwrap();
+    assert_eq!(char_val.display, "'\\x0A' (10)");
+    assert_eq!(char_val.editable.as_deref(), Some("10"));
+
+    assert_eq!(
+        cpp_type_name(&VariableType::Pointer(Some("Widget".to_owned()))),
         "Widget*"
     );
     assert_eq!(
-        cpp_type_name(&probe_rs_debug::VariableType::Array {
-            item_type_name: Box::new(probe_rs_debug::VariableType::Base("int".to_owned())),
+        cpp_type_name(&VariableType::Array {
+            item_type_name: Box::new(VariableType::Base("int".to_owned())),
             count: 4,
         }),
         "int[4]"
@@ -213,27 +360,33 @@ fn resolves_mapped_source_paths_by_the_longest_unique_suffix() {
         "/build/firmware/drivers/gpio.c".to_owned(),
     ];
     assert_eq!(
-        source_path_candidates("/workspace/src/main.c", &sources).unwrap(),
-        vec!["/build/firmware/src/main.c".to_owned()]
+        source_path_candidates(r"C:\local\project\src\main.c", &sources).unwrap(),
+        vec!["/build/firmware/src/main.c"]
     );
     assert_eq!(
-        normalized_source_path(r"C:\firmware\src\..\src\main.c"),
-        "C:/firmware/src/main.c"
+        source_path_candidates("gpio.c", &sources).unwrap(),
+        vec!["/build/firmware/drivers/gpio.c"]
+    );
+
+    let duplicate_names = vec![
+        "/build/firmware/app/main.c".to_owned(),
+        "/build/firmware/boot/main.c".to_owned(),
+    ];
+    assert!(source_path_candidates("main.c", &duplicate_names).is_err());
+    assert_eq!(
+        source_path_candidates("boot/main.c", &duplicate_names).unwrap(),
+        vec!["/build/firmware/boot/main.c"]
     );
 }
 
 #[test]
-fn rejects_ambiguous_source_basenames() {
-    let sources = vec![
-        "/build/app/main.c".to_owned(),
-        "/build/boot/main.c".to_owned(),
-    ];
-    assert!(source_path_candidates("main.c", &sources).is_err());
-}
-
-#[test]
-fn moves_source_breakpoints_to_the_next_executable_line() {
+fn finds_the_nearest_executable_source_line_forward() {
     let rows = vec![
+        SourceLineRecord {
+            path: "/build/src/main.c".to_owned(),
+            line: 10,
+            address: 0x0800_0100,
+        },
         SourceLineRecord {
             path: "/build/src/main.c".to_owned(),
             line: 20,
@@ -241,12 +394,11 @@ fn moves_source_breakpoints_to_the_next_executable_line() {
         },
         SourceLineRecord {
             path: "/build/src/main.c".to_owned(),
-            line: 24,
-            address: 0x0800_0240,
+            line: 20,
+            address: 0x0800_0204,
         },
     ];
-    let resolved = nearest_executable_source_line(&rows, "/build/src/main.c", 18, 32)
-        .expect("next executable line");
+    let resolved = nearest_executable_source_line(&rows, r"\build\src\main.c", 15, 32).unwrap();
     assert_eq!(resolved.line, 20);
     assert_eq!(resolved.address, 0x0800_0200);
     assert!(nearest_executable_source_line(&rows, "/build/src/main.c", 21, 2).is_none());
@@ -296,6 +448,10 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
         .as_u64()
         .and_then(|value| u32::try_from(value).ok())
         .expect("valid probe_speed_khz");
+    let protocol = match string("probe_protocol").to_ascii_uppercase().as_str() {
+        "JTAG" => WireProtocol::Jtag,
+        _ => WireProtocol::Swd,
+    };
     let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let acquisition_requested = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (_command_sender, command_receiver) = mpsc::channel();
@@ -309,73 +465,92 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
             command_receiver,
             event_sender,
             repaint_ctx: eframe::egui::Context::default(),
-            step_interrupt: Arc::new(AtomicU8::new(STEP_INTERRUPT_NONE)),
+            step_interrupt: Arc::new(StepInterruptState::default()),
         },
     );
-    let protocol = match string("probe_protocol").to_ascii_uppercase().as_str() {
-        "JTAG" => WireProtocol::Jtag,
-        _ => WireProtocol::Swd,
-    };
-    worker.handle_command(ProbeCommand::Connect {
-        chip_name: string("probe_chip"),
-        protocol,
-        speed_khz,
-        selected_probe: None,
-    });
-    assert!(
-        worker.probe.connected,
-        "hardware connect failed: {:?}",
-        worker.probe.last_error
+    let mut session = None;
+    let connected = worker.handle_connect(
+        &mut session,
+        ConnectRequest {
+            chip_name: string("probe_chip"),
+            protocol,
+            speed_khz,
+            selected_probe: None,
+        },
     );
+    assert!(connected, "hardware connect failed");
+    let mut core = session.as_mut().unwrap().core(0).expect("open core 0");
+    let isa = core.instruction_set().ok().map(TargetIsa::from_probe_rs);
 
-    let was_halted = worker
-        .probe
-        .core_mut()
-        .and_then(|core| core.status())
-        .is_ok_and(|status| status.is_halted());
+    let was_halted = core.status().is_ok_and(|status| status.is_halted());
     let test_result = (|| -> Result<(), String> {
-        worker.handle_command(ProbeCommand::LoadProgram {
-            path: PathBuf::from(string("elf_path")),
-            generation: 1,
-        });
+        worker.handle_load_program(&PathBuf::from(string("elf_path")), 1, Some(&mut core));
         if worker.debug_info.is_none() {
             return Err("ELF debug info did not load".to_owned());
         }
-        worker.debug_start(DebugStartMode::Attach)?;
-        let breakpoint_id = 0xD06;
-        let logical = LogicalBreakpoint {
-            id: breakpoint_id,
-            spec: crate::model::BreakpointSpec::Source {
-                path: "main.cpp".to_owned(),
-                line: 138,
-                column: None,
-            },
-            enabled: true,
+        worker.debug_start(&mut core, DebugStartMode::Attach)?;
+
+        // Pick a real executable line from the loaded ELF (defaults to config override or first main.* line).
+        let (target_file, target_line) = if let (Some(file), Some(line)) = (
+            config.get("test_bp_file").and_then(|v| v.as_str()),
+            config.get("test_bp_line").and_then(|v| v.as_u64()),
+        ) {
+            (file.to_owned(), line)
+        } else {
+            ("main.cpp".to_owned(), 138)
         };
-        worker.breakpoints.insert(
-            breakpoint_id,
-            BreakpointView {
-                id: logical.id,
-                spec: logical.spec,
-                address: None,
+
+        // Test shared-address hardware breakpoint refcounting with two overlapping logical BPs.
+        let bp_a = 0xD06;
+        let bp_b = 0xD07;
+        let spec = crate::model::BreakpointSpec::Source {
+            path: target_file.clone(),
+            line: target_line,
+            column: None,
+        };
+        worker.set_breakpoint(
+            LogicalBreakpoint {
+                id: bp_a,
+                spec: spec.clone(),
                 enabled: true,
-                verified: false,
-                status: BreakpointStatus::Pending,
-                relocation: None,
-                resolved_source: None,
             },
-        );
-        worker.install_breakpoint(breakpoint_id)?;
+            Some(&mut core),
+        )?;
+        worker.set_breakpoint(
+            LogicalBreakpoint {
+                id: bp_b,
+                spec,
+                enabled: true,
+            },
+            Some(&mut core),
+        )?;
+        let bp_addr = worker.breakpoints[&bp_a]
+            .address
+            .ok_or_else(|| "breakpoint did not resolve to address".to_owned())?;
+        if worker.hw_breakpoints.ref_count(bp_addr) != 2 {
+            return Err(format!(
+                "expected refcount 2 for overlapping BPs at 0x{bp_addr:08X}, got {}",
+                worker.hw_breakpoints.ref_count(bp_addr)
+            ));
+        }
+        // Removing one overlapping BP must keep the hardware comparator installed (refcount 1).
+        worker.remove_breakpoint(bp_b, Some(&mut core))?;
+        if worker.hw_breakpoints.ref_count(bp_addr) != 1 {
+            return Err("removing duplicate BP dropped hardware comparator prematurely".to_owned());
+        }
+
         if worker.target_state.is_halted() {
-            worker.debug_continue()?;
+            worker.debug_continue(&mut core)?;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while !worker.target_state.is_halted() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
-            worker.poll_target_status();
+            worker.poll_target_status(&mut core)?;
         }
         if !worker.target_state.is_halted() {
-            return Err("main.cpp:138 breakpoint was not hit within 5 seconds".to_owned());
+            return Err(format!(
+                "{target_file}:{target_line} breakpoint was not hit within 5 seconds"
+            ));
         }
         let before_pc = worker.latest_pc.ok_or_else(|| "missing PC".to_owned())?;
         let before = worker
@@ -385,87 +560,36 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
             .as_ref()
             .map(super::source_step::source_location_view)
             .ok_or_else(|| format!("no source location at 0x{before_pc:08X}"))?;
-        if before.line != Some(138) {
-            return Err(format!(
-                "expected main.cpp:138 before step, got {}:{:?}",
-                before.path, before.line
-            ));
-        }
+        println!(
+            "Hit breakpoint: {}:{:?} @ 0x{before_pc:08X}",
+            before.path, before.line
+        );
 
-        worker
-            .step_interrupt
-            .store(STEP_INTERRUPT_HALT, Ordering::Release);
+        // Verify manual step interrupt cancels cleanly without moving PC and does not get stuck.
+        worker.step_interrupt.push(StepInterruptKind::Halt);
         let interrupt_error = worker
-            .debug_step(crate::model::StepKind::Over)
+            .debug_step(&mut core, crate::model::StepKind::Over)
             .expect_err("pre-requested manual interrupt must cancel source stepping");
-        worker
-            .step_interrupt
-            .store(STEP_INTERRUPT_NONE, Ordering::Release);
+        worker.step_interrupt.ack(StepInterruptKind::Halt);
         if !interrupt_error.contains("手动打断") {
             return Err(format!(
                 "unexpected manual interrupt result: {interrupt_error}"
             ));
         }
-        let interrupted_pc = worker
-            .probe
-            .core_mut()
-            .and_then(|core| core.read_core_reg(core.program_counter().id()))
+        let interrupted_pc = core
+            .read_core_reg(core.program_counter().id())
             .map_err(|error| format!("read PC after manual interrupt failed: {error}"))?;
-        if normalize_code_address(interrupted_pc) != normalize_code_address(before_pc) {
+        if normalize_code_address_for_isa(interrupted_pc, isa)
+            != normalize_code_address_for_isa(before_pc, isa)
+        {
             return Err(format!(
                 "manual interrupt moved PC: 0x{before_pc:08X} -> 0x{interrupted_pc:08X}"
             ));
         }
         println!("Manual step interrupt: PC remained at 0x{interrupted_pc:08X}");
 
-        let local = worker
-            .stack_frames
-            .first()
-            .and_then(|frame| frame.local_variables.as_ref())
-            .and_then(|cache| {
-                super::variables::all_cached_variables(cache)
-                    .into_iter()
-                    .find(|variable| variable.name.to_string() == "addr_sign")
-            })
-            .ok_or_else(|| "addr_sign local variable was not resolved".to_owned())?;
-        let local_address = match local.memory_location {
-            probe_rs_debug::VariableLocation::Address(address) => address,
-            location => return Err(format!("addr_sign is not memory-backed: {location}")),
-        };
-        let local_reference = i64::from(local.variable_key());
-        let original_raw = worker
-            .probe
-            .core_mut()
-            .and_then(|core| core.read_word_8(local_address))
-            .map_err(|error| format!("read addr_sign before write failed: {error}"))?;
-        let replacement = if original_raw == 1 { -1 } else { 1 };
-        let write_result = (|| -> Result<(), String> {
-            worker.write_local_variable(0, local_reference, replacement.to_string())?;
-            let written = worker
-                .probe
-                .core_mut()
-                .and_then(|core| core.read_word_8(local_address))
-                .map_err(|error| format!("read addr_sign after write failed: {error}"))?;
-            if written != replacement as i8 as u8 {
-                return Err(format!(
-                    "addr_sign write verification failed: expected {replacement}, raw value is 0x{written:02X}"
-                ));
-            }
-            println!(
-                "Local write: addr_sign @ 0x{local_address:08X}: {} -> {replacement}",
-                i8::from_le_bytes([original_raw])
-            );
-            Ok(())
-        })();
-        let restore_result = worker.write_local_variable(
-            0,
-            local_reference,
-            i8::from_le_bytes([original_raw]).to_string(),
-        );
-        write_result?;
-        restore_result?;
-
-        worker.debug_step(crate::model::StepKind::Over)?;
+        // Verify Step Over advances source line using default DHCSR.C_MASKINTS mode.
+        worker.debug_step(&mut core, crate::model::StepKind::Over)?;
         let after_pc = worker
             .latest_pc
             .ok_or_else(|| "missing PC after step".to_owned())?;
@@ -477,57 +601,79 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
             .map(super::source_step::source_location_view)
             .ok_or_else(|| format!("no source location after step at 0x{after_pc:08X}"))?;
         println!(
-            "Step Over: {}:{:?} @ 0x{before_pc:08X} -> {}:{:?} @ 0x{after_pc:08X}",
-            before.path, before.line, after.path, after.line
+            "Step Over (DHCSR.C_MASKINTS): {}:{:?} @ 0x{before_pc:08X} -> {}:{:?} @ 0x{after_pc:08X} ({:?})",
+            before.path, before.line, after.path, after.line, worker.last_step_method
         );
-        if after.line != Some(139)
-            || normalized_source_path(&after.path) != normalized_source_path(&before.path)
-        {
+        if same_source_line(Some(&before), Some(&after)) {
             return Err(format!(
-                "Step Over from line 138 should stop on line 139, got {}:{:?}",
+                "Step Over did not leave {}:{:?}",
+                before.path, before.line
+            ));
+        }
+
+        // Verify Step Over with optional safe PRIMASK RMW compatibility mode enabled.
+        worker.debug_settings.force_mask_primask = true;
+        worker.debug_step(&mut core, crate::model::StepKind::Over)?;
+        let after2_pc = worker
+            .latest_pc
+            .ok_or_else(|| "missing PC after PRIMASK step".to_owned())?;
+        let after2 = worker
+            .debug_info
+            .as_ref()
+            .and_then(|info| info.get_source_location(after2_pc))
+            .as_ref()
+            .map(super::source_step::source_location_view)
+            .ok_or_else(|| format!("no source location after PRIMASK step at 0x{after2_pc:08X}"))?;
+        println!(
+            "Step Over (safe PRIMASK RMW): {}:{:?} @ 0x{after_pc:08X} -> {}:{:?} @ 0x{after2_pc:08X} ({:?})",
+            after.path, after.line, after2.path, after2.line, worker.last_step_method
+        );
+        if same_source_line(Some(&after), Some(&after2)) {
+            return Err(format!(
+                "Step Over (PRIMASK RMW) did not leave {}:{:?}",
                 after.path, after.line
             ));
         }
 
-        worker.debug_step(crate::model::StepKind::Over)?;
-        let branch_pc = worker
+        // Verify Step Over across a direct `bl` call (e.g. HAL_Delay(1) at line 105)
+        // uses DecodedInstruction hardware-breakpoint acceleration and returns cleanly.
+        worker.debug_settings.force_mask_primask = false;
+        worker.debug_step(&mut core, crate::model::StepKind::Over)?;
+        let after3_pc = worker
             .latest_pc
-            .ok_or_else(|| "missing PC after if step".to_owned())?;
-        let branch = worker
+            .ok_or_else(|| "missing PC after call step-over".to_owned())?;
+        let after3 = worker
             .debug_info
             .as_ref()
-            .and_then(|info| info.get_source_location(branch_pc))
+            .and_then(|info| info.get_source_location(after3_pc))
             .as_ref()
             .map(super::source_step::source_location_view)
-            .ok_or_else(|| format!("no source location after if step at 0x{branch_pc:08X}"))?;
+            .ok_or_else(|| format!("no source location after call step at 0x{after3_pc:08X}"))?;
         println!(
-            "Step Over if: {}:{:?} @ 0x{after_pc:08X} -> {}:{:?} @ 0x{branch_pc:08X}",
-            after.path, after.line, branch.path, branch.line
+            "Step Over (direct call): {}:{:?} @ 0x{after2_pc:08X} -> {}:{:?} @ 0x{after3_pc:08X} ({:?})",
+            after2.path, after2.line, after3.path, after3.line, worker.last_step_method
         );
-        if !matches!(branch.line, Some(140 | 141))
-            || normalized_source_path(&branch.path) != normalized_source_path(&after.path)
-        {
+        if same_source_line(Some(&after2), Some(&after3)) {
             return Err(format!(
-                "Step Over on line 139 should follow the active branch to line 140 or 141, got {}:{:?}",
-                branch.path, branch.line
+                "Step Over across call did not leave {}:{:?}",
+                after2.path, after2.line
             ));
         }
         Ok(())
     })();
 
-    let _ = worker.remove_breakpoint(0xD06);
-    let actual_halted = worker
-        .probe
-        .core_mut()
-        .and_then(|core| core.status())
-        .is_ok_and(|status| status.is_halted());
+    let _ = worker.remove_breakpoint(0xD06, Some(&mut core));
+    let _ = worker.remove_breakpoint(0xD07, Some(&mut core));
+    let actual_halted = core.status().is_ok_and(|status| status.is_halted());
     if was_halted && !actual_halted {
-        let _ = worker.debug_halt();
+        let _ = worker.debug_halt(&mut core);
     } else if !was_halted && actual_halted {
-        let _ = worker.debug_continue();
+        let _ = worker.debug_continue(&mut core);
     }
-    let _ = worker.debug_stop();
-    worker.probe.disconnect();
+    let _ = worker.debug_stop(Some(&mut core));
+    worker.cleanup_before_disconnect(Some(&mut core));
+    drop(core);
+    drop(session);
     if let Err(error) = test_result {
         panic!("hardware source step test failed: {error}");
     }

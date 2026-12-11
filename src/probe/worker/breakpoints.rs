@@ -1,9 +1,91 @@
+use std::collections::{BTreeSet, HashMap};
+
 use super::*;
 
 use super::source_step::*;
 
+/// Reference-counted hardware breakpoint comparator table.
+///
+/// Multiple logical breakpoints (e.g. adjacent source lines resolving to the
+/// same instruction) or a temporary `RunTo` breakpoint may share one hardware
+/// address. We install the hardware comparator on `0 -> 1` and clear it only
+/// on `1 -> 0` so removing one holder never silently disarms another.
+#[derive(Default)]
+pub(super) struct HwBreakpointTable {
+    ref_counts: HashMap<u64, usize>,
+}
+
+impl HwBreakpointTable {
+    pub(super) fn acquire(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+        address: u64,
+    ) -> Result<(), probe_rs::Error> {
+        if let Some(count) = self.ref_counts.get_mut(&address) {
+            *count += 1;
+            return Ok(());
+        }
+        core.set_hw_breakpoint(address)?;
+        self.ref_counts.insert(address, 1);
+        Ok(())
+    }
+
+    pub(super) fn release(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+        address: u64,
+    ) -> Result<(), probe_rs::Error> {
+        match self.ref_counts.get_mut(&address) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                Ok(())
+            }
+            Some(_) => {
+                core.clear_hw_breakpoint(address)?;
+                self.ref_counts.remove(&address);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn unique_addresses(&self) -> Vec<u64> {
+        self.ref_counts
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub(super) fn release_all_best_effort(&mut self, core: &mut probe_rs::Core<'_>) {
+        let addresses = self.unique_addresses();
+        for address in addresses {
+            let _ = core.clear_hw_breakpoint(address);
+        }
+        self.ref_counts.clear();
+    }
+
+    pub(super) fn clear_offline(&mut self) {
+        self.ref_counts.clear();
+    }
+
+    pub(super) fn remove_address_tracking(&mut self, address: u64) {
+        self.ref_counts.remove(&address);
+    }
+
+    #[cfg(test)]
+    pub(super) fn ref_count(&self, address: u64) -> usize {
+        self.ref_counts.get(&address).copied().unwrap_or(0)
+    }
+}
+
 impl ProbeWorker {
-    pub(super) fn install_breakpoint(&mut self, id: u64) -> Result<(), String> {
+    pub(super) fn install_breakpoint(
+        &mut self,
+        id: u64,
+        core: Option<&mut probe_rs::Core<'_>>,
+    ) -> Result<(), String> {
         let Some(view) = self.breakpoints.get(&id) else {
             return Err("断点不存在".to_owned());
         };
@@ -39,7 +121,7 @@ impl ProbeWorker {
             }
             return Ok(());
         }
-        if !self.probe.connected {
+        let Some(core) = core else {
             if let Some(view) = self.breakpoints.get_mut(&id) {
                 view.address = Some(address);
                 view.verified = false;
@@ -48,8 +130,8 @@ impl ProbeWorker {
                 view.status = BreakpointStatus::PendingConnect;
             }
             return Ok(());
-        }
-        let result = self.probe.set_hw_breakpoint(address);
+        };
+        let result = self.hw_breakpoints.acquire(core, address);
         let view = self.breakpoints.get_mut(&id).expect("breakpoint exists");
         view.address = Some(address);
         view.resolved_source = resolution.source;
@@ -68,47 +150,104 @@ impl ProbeWorker {
         }
     }
 
-    pub(super) fn remove_breakpoint(&mut self, id: u64) -> Result<(), String> {
-        let Some(view) = self.breakpoints.remove(&id) else {
+    pub(super) fn set_breakpoint(
+        &mut self,
+        logical: crate::model::LogicalBreakpoint,
+        mut core: Option<&mut probe_rs::Core<'_>>,
+    ) -> Result<(), String> {
+        if let Some(existing) = self.breakpoints.get(&logical.id)
+            && existing.verified
+            && let Some(old_address) = existing.address
+            && let Some(active_core) = core.as_deref_mut()
+        {
+            self.hw_breakpoints
+                .release(active_core, old_address)
+                .map_err(|error| format!("替换前清除旧断点失败: {error}"))?;
+        }
+        self.breakpoints.insert(
+            logical.id,
+            BreakpointView {
+                id: logical.id,
+                spec: logical.spec,
+                address: None,
+                enabled: logical.enabled,
+                verified: false,
+                status: if logical.enabled {
+                    BreakpointStatus::Pending
+                } else {
+                    BreakpointStatus::Disabled
+                },
+                relocation: None,
+                resolved_source: None,
+            },
+        );
+        self.install_breakpoint(logical.id, core)
+    }
+
+    pub(super) fn remove_breakpoint(
+        &mut self,
+        id: u64,
+        core: Option<&mut probe_rs::Core<'_>>,
+    ) -> Result<(), String> {
+        let Some((verified, address)) = self
+            .breakpoints
+            .get(&id)
+            .map(|view| (view.verified, view.address))
+        else {
             return Err("断点不存在".to_owned());
         };
-        if view.verified
-            && let Some(address) = view.address
-            && self.probe.connected
+        // Clear hardware comparator BEFORE mutating memory state so a transient
+        // probe failure never orphans an installed hardware breakpoint.
+        if verified
+            && let Some(address) = address
+            && let Some(core) = core
         {
-            self.probe
-                .clear_hw_breakpoint(address)
+            self.hw_breakpoints
+                .release(core, address)
                 .map_err(|error| format!("清除断点失败: {error}"))?;
         }
+        self.breakpoints.remove(&id);
         Ok(())
     }
 
-    pub(super) fn set_breakpoint_enabled(&mut self, id: u64, enabled: bool) -> Result<(), String> {
-        let (was_verified, address) = {
-            let view = self
-                .breakpoints
-                .get_mut(&id)
-                .ok_or_else(|| "断点不存在".to_owned())?;
-            let old = (view.verified, view.address);
-            view.enabled = enabled;
-            view.verified = false;
-            if !enabled {
-                view.status = BreakpointStatus::Disabled;
-            }
-            old
+    pub(super) fn set_breakpoint_enabled(
+        &mut self,
+        id: u64,
+        enabled: bool,
+        mut core: Option<&mut probe_rs::Core<'_>>,
+    ) -> Result<(), String> {
+        let Some((was_enabled, was_verified, address)) = self
+            .breakpoints
+            .get(&id)
+            .map(|view| (view.enabled, view.verified, view.address))
+        else {
+            return Err("断点不存在".to_owned());
         };
-        if enabled {
-            self.install_breakpoint(id)
-        } else if was_verified && self.probe.connected {
-            if let Some(address) = address {
-                self.probe
-                    .clear_hw_breakpoint(address)
+        if !enabled {
+            if was_verified
+                && let Some(address) = address
+                && let Some(active_core) = core.as_deref_mut()
+            {
+                self.hw_breakpoints
+                    .release(active_core, address)
                     .map_err(|error| format!("禁用断点失败: {error}"))?;
             }
-            Ok(())
-        } else {
-            Ok(())
+            if let Some(view) = self.breakpoints.get_mut(&id) {
+                view.enabled = false;
+                view.verified = false;
+                view.status = BreakpointStatus::Disabled;
+            }
+            return Ok(());
         }
+        if was_enabled && was_verified {
+            return Ok(());
+        }
+        if let Some(view) = self.breakpoints.get_mut(&id) {
+            view.enabled = true;
+            view.verified = false;
+            view.status = BreakpointStatus::Pending;
+        }
+        self.install_breakpoint(id, core)
     }
 
     pub(super) fn resolve_breakpoint(
@@ -124,16 +263,20 @@ impl ProbeWorker {
         location: &CodeLocation,
         for_breakpoint: bool,
     ) -> Result<BreakpointResolution, String> {
+        let isa = self.instruction_set;
         match location {
-            CodeLocation::Instruction { address } => Ok(BreakpointResolution {
-                address: normalize_code_address(*address),
-                source: self
-                    .debug_info
-                    .as_ref()
-                    .and_then(|debug_info| debug_info.get_source_location(*address))
-                    .as_ref()
-                    .map(source_location_view),
-            }),
+            CodeLocation::Instruction { address } => {
+                let normalized = normalize_code_address_for_isa(*address, isa);
+                Ok(BreakpointResolution {
+                    address: normalized,
+                    source: self
+                        .debug_info
+                        .as_ref()
+                        .and_then(|debug_info| debug_info.get_source_location(normalized))
+                        .as_ref()
+                        .map(source_location_view),
+                })
+            }
             CodeLocation::Source { path, line, column } => {
                 let debug_info = self
                     .debug_info
@@ -149,7 +292,7 @@ impl ProbeWorker {
                         *column,
                     ) {
                         Ok(verified) => Some(BreakpointResolution {
-                            address: normalize_code_address(verified.address),
+                            address: normalize_code_address_for_isa(verified.address, isa),
                             source: Some(source_location_view(&verified.source_location)),
                         }),
                         Err(error) => {
@@ -161,7 +304,7 @@ impl ProbeWorker {
                                 32,
                             )
                             .map(|record| BreakpointResolution {
-                                address: normalize_code_address(record.address),
+                                address: normalize_code_address_for_isa(record.address, isa),
                                 source: Some(SourceLocationView {
                                     path: record.path.clone(),
                                     line: Some(record.line),
@@ -204,10 +347,13 @@ impl ProbeWorker {
         }
     }
 
-    pub(super) fn reconcile_breakpoints(&mut self) {
+    pub(super) fn reconcile_breakpoints(&mut self, mut core: Option<&mut probe_rs::Core<'_>>) {
         let ids: Vec<u64> = self.breakpoints.keys().copied().collect();
-        for id in ids {
-            if let Some(view) = self.breakpoints.get_mut(&id) {
+        // Release any previously verified logical breakpoint holders before re-resolving.
+        for id in &ids {
+            if let Some(view) = self.breakpoints.get_mut(id) {
+                let was_verified = view.verified;
+                let old_addr = view.address;
                 view.verified = false;
                 view.address = None;
                 view.status = if view.enabled {
@@ -217,61 +363,75 @@ impl ProbeWorker {
                 };
                 view.relocation = None;
                 view.resolved_source = None;
+                if was_verified
+                    && let Some(addr) = old_addr
+                    && let Some(active_core) = core.as_deref_mut()
+                {
+                    let _ = self.hw_breakpoints.release(active_core, addr);
+                }
             }
-            let _ = self.install_breakpoint(id);
+        }
+        for id in ids {
+            let _ = self.install_breakpoint(id, core.as_deref_mut());
         }
     }
 
-    pub(super) fn clear_installed_breakpoints(&mut self) {
-        let addresses: Vec<u64> = self
-            .breakpoints
-            .values()
-            .filter(|breakpoint| breakpoint.verified)
-            .filter_map(|breakpoint| breakpoint.address)
-            .collect();
-        if self.probe.connected {
-            for address in addresses {
-                let _ = self.probe.clear_hw_breakpoint(address);
-            }
-        }
+    pub(super) fn clear_installed_breakpoints(
+        &mut self,
+        mut core: Option<&mut probe_rs::Core<'_>>,
+    ) {
         for breakpoint in self.breakpoints.values_mut() {
+            if breakpoint.verified
+                && let Some(address) = breakpoint.address
+                && let Some(active_core) = core.as_deref_mut()
+            {
+                let _ = self.hw_breakpoints.release(active_core, address);
+            }
             breakpoint.verified = false;
             breakpoint.address = None;
+            breakpoint.relocation = None;
             breakpoint.resolved_source = None;
+            breakpoint.status = if breakpoint.enabled {
+                BreakpointStatus::Pending
+            } else {
+                BreakpointStatus::Disabled
+            };
+        }
+        if core.is_none() {
+            self.hw_breakpoints.clear_offline();
         }
     }
 
     pub(super) fn replace_breakpoints(
         &mut self,
         breakpoints: Vec<crate::model::LogicalBreakpoint>,
+        mut core: Option<&mut probe_rs::Core<'_>>,
     ) -> Result<(), String> {
         let old_ids: Vec<u64> = self.breakpoints.keys().copied().collect();
         for id in old_ids {
-            let _ = self.remove_breakpoint(id);
+            let _ = self.remove_breakpoint(id, core.as_deref_mut());
         }
-        self.breakpoints = breakpoints
-            .into_iter()
-            .map(|logical| {
-                (
-                    logical.id,
-                    BreakpointView {
-                        id: logical.id,
-                        spec: logical.spec,
-                        address: None,
-                        enabled: logical.enabled,
-                        verified: false,
-                        status: if logical.enabled {
-                            BreakpointStatus::Pending
-                        } else {
-                            BreakpointStatus::Disabled
-                        },
-                        relocation: None,
-                        resolved_source: None,
+        self.breakpoints.clear();
+        for logical in breakpoints {
+            self.breakpoints.insert(
+                logical.id,
+                BreakpointView {
+                    id: logical.id,
+                    spec: logical.spec,
+                    address: None,
+                    enabled: logical.enabled,
+                    verified: false,
+                    status: if logical.enabled {
+                        BreakpointStatus::Pending
+                    } else {
+                        BreakpointStatus::Disabled
                     },
-                )
-            })
-            .collect();
-        self.reconcile_breakpoints();
+                    relocation: None,
+                    resolved_source: None,
+                },
+            );
+        }
+        self.reconcile_breakpoints(core);
         Ok(())
     }
 

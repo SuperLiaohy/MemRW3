@@ -1,5 +1,9 @@
 use super::*;
 
+use super::code::DecodedInstruction;
+
+const SOURCE_STEP_UNWIND_LIMIT: usize = 128;
+
 pub(super) fn normalized_source_path(path: &str) -> String {
     let replaced = path.replace('\\', "/");
     let absolute = replaced.starts_with('/');
@@ -97,32 +101,40 @@ pub(super) fn target_state(status: CoreStatus) -> TargetState {
     }
 }
 
-pub(super) fn normalize_code_address(address: u64) -> u64 {
-    address & !1
+pub(super) fn normalize_code_address_for_isa(address: u64, isa: Option<TargetIsa>) -> u64 {
+    match isa {
+        Some(isa) => isa.normalize_code_address(address),
+        None => address & !1,
+    }
 }
 
 pub(super) struct SourceStepPlan<'a> {
     pub(super) kind: StepKind,
     pub(super) origin_pc: u64,
-    pub(super) instructions: &'a [InstructionView],
+    pub(super) program_code: Option<&'a ProgramCode>,
     pub(super) step_out_target: Option<u64>,
+    pub(super) force_mask_primask: bool,
 }
 
 pub(super) fn single_step_source(
     core: &mut probe_rs::Core<'_>,
     debug_info: &DebugInfo,
-    step_interrupt: &AtomicU8,
+    step_interrupt: &StepInterruptState,
     plan: SourceStepPlan<'_>,
     step_method: &mut StepExecutionMethod,
 ) -> Result<(CoreStatus, u64), String> {
     let SourceStepPlan {
         kind,
         origin_pc,
-        instructions,
+        program_code,
         step_out_target,
+        force_mask_primask,
     } = plan;
+    let runtime_isa = core.instruction_set().ok();
+    let target_isa = runtime_isa.map(TargetIsa::from_probe_rs);
+    let normalized_origin_pc = normalize_code_address_for_isa(origin_pc, target_isa);
     let origin = debug_info
-        .get_source_location(origin_pc)
+        .get_source_location(normalized_origin_pc)
         .as_ref()
         .map(source_location_view)
         .ok_or_else(|| format!("PC 0x{origin_pc:08X} 没有 DWARF 源位置"))?;
@@ -135,31 +147,48 @@ pub(super) fn single_step_source(
         Some(current_stack_depth(core, debug_info)?)
     };
     let started = Instant::now();
-    let mut previous_pc = normalize_code_address(origin_pc);
+    let mut previous_pc = normalized_origin_pc;
     let mut last_location = Some(origin.clone());
-    let mut interrupt_mask = mask_interrupts_for_source_step(core)?;
-    let result = (|| {
-        // Step Out has a reliable unwind-derived return PC in the common case.
-        // Running to it avoids thousands of host-driven instruction steps.
-        if kind == StepKind::Out
-            && let Some(target) = step_out_target.filter(|target| *target != previous_pc)
-        {
-            restore_interrupt_mask(core, interrupt_mask.take())?;
-            if let Some((status, pc, reached_target)) =
-                run_to_step_target(core, target, step_interrupt, step_method)?
-            {
-                return Ok((
-                    if reached_target {
-                        CoreStatus::Halted(HaltReason::Request)
-                    } else {
-                        status
-                    },
-                    pc,
-                ));
-            }
-            interrupt_mask = mask_interrupts_for_source_step(core)?;
-        }
 
+    // Step Out has a reliable unwind-derived return PC in the common non-exception case.
+    // Run to it BEFORE masking PRIMASK so interrupts keep servicing RTOS/delays normally.
+    if kind == StepKind::Out
+        && let Some(target) = step_out_target.filter(|target| *target != previous_pc)
+        && let Some(expected_origin_depth) = origin_depth
+    {
+        if let Some((status, pc, reached_target)) = run_to_step_target(
+            core,
+            target,
+            target_isa,
+            step_interrupt,
+            step_method,
+            started,
+        )? {
+            if !reached_target {
+                return Ok((status, pc));
+            }
+            // Guard against recursive functions: only stop if stack depth actually
+            // shrank below the originating frame.
+            let depth = current_stack_depth(core, debug_info)?;
+            if depth < expected_origin_depth {
+                return Ok((CoreStatus::Halted(HaltReason::Request), pc));
+            }
+            previous_pc = normalize_code_address_for_isa(pc, target_isa);
+            last_location = debug_info
+                .get_source_location(previous_pc)
+                .as_ref()
+                .map(source_location_view)
+                .filter(valid_source_location);
+        }
+    }
+
+    let mut interrupt_mask = if force_mask_primask {
+        mask_interrupts_for_source_step(core)?
+    } else {
+        None
+    };
+
+    let result = (|| {
         for step_count in 1..=SOURCE_STEP_INSTRUCTION_LIMIT {
             if started.elapsed() >= SOURCE_STEP_TIME_LIMIT {
                 return Err(format!(
@@ -170,40 +199,56 @@ pub(super) fn single_step_source(
             check_step_interrupt(step_interrupt)?;
 
             // When Step Over reaches a direct call, run to its fall-through
-            // address. Interrupts are restored while the function runs so
+            // address. Interrupts are restored while the callee runs so
             // delay/RTOS code can make progress normally.
             if kind == StepKind::Over
-                && let Some(target) = direct_call_return_address(instructions, previous_pc)
-                && target_instruction_matches(core, instructions, previous_pc)
+                && let Some(decoded) = program_code
+                    .and_then(|code| code.decode_instruction_at(previous_pc, runtime_isa))
+                && decoded.is_call
+                && let Some(target) = decoded.fallthrough_address(target_isa)
+                && target_instruction_matches_decoded(core, &decoded, target_isa)
             {
                 restore_interrupt_mask(core, interrupt_mask.take())?;
-                if let Some((status, pc, reached_target)) =
-                    run_to_step_target(core, target, step_interrupt, step_method)?
-                {
+                if let Some((status, pc, reached_target)) = run_to_step_target(
+                    core,
+                    target,
+                    target_isa,
+                    step_interrupt,
+                    step_method,
+                    started,
+                )? {
                     if !reached_target {
                         return Ok((status, pc));
                     }
-                    previous_pc = normalize_code_address(pc);
+                    previous_pc = normalize_code_address_for_isa(pc, target_isa);
                     let current = debug_info
                         .get_source_location(previous_pc)
                         .as_ref()
                         .map(source_location_view)
                         .filter(valid_source_location);
-                    if current.is_some() && !same_source_line(current.as_ref(), Some(&origin)) {
+                    let depth = current_stack_depth(core, debug_info)?;
+                    if current.is_some()
+                        && !same_source_line(current.as_ref(), Some(&origin))
+                        && depth <= origin_depth.unwrap_or(1)
+                    {
                         return Ok((CoreStatus::Halted(HaltReason::Request), pc));
                     }
                     last_location = current;
-                    interrupt_mask = mask_interrupts_for_source_step(core)?;
+                    if force_mask_primask {
+                        interrupt_mask = mask_interrupts_for_source_step(core)?;
+                    }
                     continue;
                 }
-                interrupt_mask = mask_interrupts_for_source_step(core)?;
+                if force_mask_primask {
+                    interrupt_mask = mask_interrupts_for_source_step(core)?;
+                }
             }
 
             let information = core.step().map_err(|error| {
                 format!("源码{kind:?}的第 {step_count} 次指令步进失败: {error}")
             })?;
             check_step_interrupt(step_interrupt)?;
-            let pc = normalize_code_address(information.pc);
+            let pc = normalize_code_address_for_isa(information.pc, target_isa);
             if pc == previous_pc {
                 return Err(format!("源码{kind:?}没有前进，目标仍停在 0x{pc:08X}"));
             }
@@ -235,24 +280,20 @@ pub(super) fn single_step_source(
                     return Ok((status, information.pc));
                 }
                 StepKind::Over => {
+                    let expected_depth = origin_depth.unwrap_or(1);
                     let depth = (current.is_some() && left_origin)
                         .then(|| current_stack_depth(core, debug_info))
                         .transpose()?;
-                    if depth.is_some_and(|depth| depth <= origin_depth.unwrap_or(1)) {
+                    if depth.is_some_and(|depth| depth <= expected_depth) {
                         return Ok((status, information.pc));
                     }
-                    // A return can land on the same source line in a caller.
-                    // Check periodically even without a line change so Step Over
-                    // cannot escape the frame that initiated it.
-                    if step_count % 8 == 0
-                        && current_stack_depth(core, debug_info)? < origin_depth.unwrap_or(1)
+                    if step_count % 4 == 0
+                        && current_stack_depth(core, debug_info)? < expected_depth
                     {
                         return Ok((status, information.pc));
                     }
                 }
                 StepKind::Out => {
-                    // Check every instruction. Sampling the depth every N steps
-                    // can miss a brief return followed by another call.
                     if current_stack_depth(core, debug_info)? < origin_depth.unwrap_or(1) {
                         return Ok((status, information.pc));
                     }
@@ -292,20 +333,6 @@ pub(super) fn source_step_was_interrupted(status: CoreStatus) -> bool {
     )
 }
 
-pub(super) fn direct_call_return_address(instructions: &[InstructionView], pc: u64) -> Option<u64> {
-    let instruction = instructions.iter().find(|instruction| {
-        normalize_code_address(instruction.address) == normalize_code_address(pc)
-    })?;
-    let mnemonic = instruction.instruction.split_whitespace().next()?;
-    if !matches!(mnemonic, "bl" | "blx" | "blr") {
-        return None;
-    }
-    let size = instruction.bytes.split_whitespace().count() as u64;
-    (size > 0)
-        .then(|| normalize_code_address(instruction.address).checked_add(size))
-        .flatten()
-}
-
 pub(super) fn unwind_caller_resume_address(
     pc: u64,
     instruction_set: InstructionSet,
@@ -319,43 +346,47 @@ pub(super) fn unwind_caller_resume_address(
     }
 }
 
-pub(super) fn target_instruction_matches(
-    core: &mut probe_rs::Core<'_>,
-    instructions: &[InstructionView],
-    pc: u64,
-) -> bool {
-    let Some(instruction) = instructions.iter().find(|instruction| {
-        normalize_code_address(instruction.address) == normalize_code_address(pc)
-    }) else {
-        return false;
-    };
-    let Some(expected) = instruction
-        .bytes
-        .split_whitespace()
-        .map(|byte| u8::from_str_radix(byte, 16).ok())
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let mut actual = vec![0; expected.len()];
-    core.read(normalize_code_address(pc), &mut actual).is_ok() && actual == expected
+pub(super) fn is_exception_frame(frame: &StackFrame) -> bool {
+    let name = frame.function_name.to_ascii_lowercase();
+    name.contains("exception") || name.contains("handler") && name.starts_with('<')
 }
 
-/// Returns `Ok(None)` only when no hardware comparator is available; callers
-/// then fall back to instruction stepping. Any partially installed breakpoint
-/// is always removed before returning.
+pub(super) fn target_instruction_matches_decoded(
+    core: &mut probe_rs::Core<'_>,
+    instruction: &DecodedInstruction,
+    isa: Option<TargetIsa>,
+) -> bool {
+    if instruction.raw_bytes.is_empty() {
+        return false;
+    }
+    let address = normalize_code_address_for_isa(instruction.address, isa);
+    let mut actual = vec![0u8; instruction.raw_bytes.len()];
+    core.read(address, &mut actual).is_ok() && actual == instruction.raw_bytes
+}
+
+/// Returns `Ok(None)` only when no hardware comparator is available while the
+/// probe link is healthy; callers then fall back to instruction stepping. Any
+/// installed breakpoint is always removed before returning.
 pub(super) fn run_to_step_target(
     core: &mut probe_rs::Core<'_>,
     target: u64,
-    step_interrupt: &AtomicU8,
+    isa: Option<TargetIsa>,
+    step_interrupt: &StepInterruptState,
     step_method: &mut StepExecutionMethod,
+    started: Instant,
 ) -> Result<Option<(CoreStatus, u64, bool)>, String> {
-    let target = normalize_code_address(target);
-    if core.set_hw_breakpoint(target).is_err() {
-        return Ok(None);
+    let target = normalize_code_address_for_isa(target, isa);
+    if let Err(bp_error) = core.set_hw_breakpoint(target) {
+        // Distinguish comparator exhaustion (link alive -> fall back to single-step)
+        // from real SWD/USB communication failure (propagate error).
+        return match core.status() {
+            Ok(_) => Ok(None),
+            Err(status_error) => Err(format!(
+                "加速步进设置硬件断点失败且链路异常: {bp_error} ({status_error})"
+            )),
+        };
     }
     *step_method = StepExecutionMethod::HardwareBreakpoint;
-    let started = Instant::now();
     let result = (|| {
         core.run()
             .map_err(|error| format!("加速步进启动目标失败: {error}"))?;
@@ -375,11 +406,31 @@ pub(super) fn run_to_step_target(
             let status = core
                 .status()
                 .map_err(|error| format!("读取加速步进状态失败: {error}"))?;
+            if matches!(status, CoreStatus::LockedUp) {
+                let pc = core
+                    .read_core_reg(core.program_counter().id())
+                    .ok()
+                    .and_then(register_value_u64)
+                    .unwrap_or_default();
+                return Ok((status, pc, false));
+            }
             if status.is_halted() {
                 let pc: u64 = core
                     .read_core_reg(core.program_counter().id())
                     .map_err(|error| format!("读取加速步进停止 PC 失败: {error}"))?;
-                return Ok((status, pc, normalize_code_address(pc) == target));
+                let fault_or_special = matches!(
+                    status,
+                    CoreStatus::Halted(
+                        HaltReason::Exception
+                            | HaltReason::Watchpoint
+                            | HaltReason::Breakpoint(
+                                BreakpointCause::Software | BreakpointCause::Semihosting(_)
+                            )
+                    )
+                );
+                let reached_target =
+                    !fault_or_special && normalize_code_address_for_isa(pc, isa) == target;
+                return Ok((status, pc, reached_target));
             }
             if started.elapsed() >= SOURCE_STEP_TIME_LIMIT {
                 let information = core
@@ -405,14 +456,13 @@ pub(super) fn run_to_step_target(
     }
 }
 
-pub(super) fn check_step_interrupt(step_interrupt: &AtomicU8) -> Result<(), String> {
-    match step_interrupt.load(Ordering::Acquire) {
-        STEP_INTERRUPT_NONE => Ok(()),
-        STEP_INTERRUPT_HALT => Err("源码步进已收到手动打断请求".to_owned()),
-        STEP_INTERRUPT_STOP => Err("源码步进已收到停止或断开请求".to_owned()),
-        STEP_INTERRUPT_RESET => Err("源码步进已收到复位请求".to_owned()),
-        STEP_INTERRUPT_SHUTDOWN => Err("源码步进已收到退出请求".to_owned()),
-        other => Err(format!("源码步进收到未知中断请求: {other}")),
+pub(super) fn check_step_interrupt(step_interrupt: &StepInterruptState) -> Result<(), String> {
+    match step_interrupt.highest_pending() {
+        None => Ok(()),
+        Some(StepInterruptKind::Halt) => Err("源码步进已收到手动打断请求".to_owned()),
+        Some(StepInterruptKind::Stop) => Err("源码步进已收到停止或断开请求".to_owned()),
+        Some(StepInterruptKind::Reset) => Err("源码步进已收到复位请求".to_owned()),
+        Some(StepInterruptKind::Shutdown) => Err("源码步进已收到退出请求".to_owned()),
     }
 }
 
@@ -445,61 +495,89 @@ pub(super) fn current_stack_depth(
             registers,
             exception_handler.as_ref(),
             instruction_set,
-            32,
+            SOURCE_STEP_UNWIND_LIMIT,
         )
         .map(|frames| frames.len().max(1))
         .map_err(|error| format!("源码步进判断调用栈深度失败: {error}"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SavedPrimask {
+    register: RegisterId,
+}
+
+/// Optional Cortex-M `PRIMASK` compatibility masking.
+///
+/// Only engages when `PRIMASK` (bit 0 of `EXTRA`/`EXTRA_NS`/`EXTRA_S`) is
+/// currently `0`, and restores ONLY bit 0 via read-modify-write so changes made
+/// during stepping to `CONTROL` (`FPCA`, `SPSEL`, `nPRIV`), `BASEPRI`, and
+/// `FAULTMASK` are never clobbered.
 pub(super) fn mask_interrupts_for_source_step(
     core: &mut probe_rs::Core<'_>,
-) -> Result<Option<(RegisterId, RegisterValue)>, String> {
-    // Cortex-M exposes PRIMASK as bit 0 of the packed EXTRA/EXTRA_S register.
-    // Temporarily mask configurable interrupts so source stepping cannot be
-    // diverted into an ISR. Other architectures simply have no such register.
-    for name in ["EXTRA", "EXTRA_S"] {
+) -> Result<Option<SavedPrimask>, String> {
+    if !core.core_type().is_cortex_m() {
+        return Ok(None);
+    }
+    for name in ["EXTRA", "EXTRA_NS", "EXTRA_S"] {
         let Some(register) = core.registers().other_by_name(name) else {
             continue;
         };
         let Ok(original) = core.read_core_reg(register.id()) else {
             continue;
         };
-        let Some(masked) = cortex_m_interrupt_masked(original) else {
+        let Some((masked, already_masked)) = cortex_m_primask_set_bit0(original) else {
             continue;
         };
+        if already_masked {
+            // Target firmware already has PRIMASK == 1; do not alter or unmask it.
+            return Ok(None);
+        }
         if core.write_core_reg(register.id(), masked).is_ok() {
             let verified: Option<RegisterValue> = core.read_core_reg(register.id()).ok();
             if verified
                 .is_some_and(|value| matches!(value, RegisterValue::U32(value) if value & 1 != 0))
             {
-                return Ok(Some((register.id(), original)));
+                return Ok(Some(SavedPrimask {
+                    register: register.id(),
+                }));
             }
-            let _ = core.write_core_reg(register.id(), original);
+            // Verification failed; clear bit 0 safely via RMW.
+            if let Some(current) = verified.and_then(cortex_m_primask_clear_bit0) {
+                let _ = core.write_core_reg(register.id(), current);
+            }
         }
     }
-    if core.core_type().is_cortex_m() {
-        Err("无法确认 Cortex-M PRIMASK 已生效，为避免步进进入中断，已取消本次源码步进".to_owned())
-    } else {
-        Ok(None)
+    Err("无法确认 Cortex-M PRIMASK 已生效，为避免步进进入中断，已取消本次源码步进".to_owned())
+}
+
+pub(super) fn cortex_m_primask_set_bit0(value: RegisterValue) -> Option<(RegisterValue, bool)> {
+    match value {
+        RegisterValue::U32(raw) => Some((RegisterValue::U32(raw | 1), raw & 1 != 0)),
+        RegisterValue::U64(_) | RegisterValue::U128(_) => None,
     }
 }
 
-pub(super) fn cortex_m_interrupt_masked(value: RegisterValue) -> Option<RegisterValue> {
+pub(super) fn cortex_m_primask_clear_bit0(value: RegisterValue) -> Option<RegisterValue> {
     match value {
-        RegisterValue::U32(value) => Some(RegisterValue::U32(value | 1)),
+        RegisterValue::U32(raw) => Some(RegisterValue::U32(raw & !1)),
         RegisterValue::U64(_) | RegisterValue::U128(_) => None,
     }
 }
 
 pub(super) fn restore_interrupt_mask(
     core: &mut probe_rs::Core<'_>,
-    saved: Option<(RegisterId, RegisterValue)>,
+    saved: Option<SavedPrimask>,
 ) -> Result<(), String> {
-    let Some((register, value)) = saved else {
+    let Some(saved) = saved else {
         return Ok(());
     };
-    core.write_core_reg(register, value)
-        .map_err(|error| format!("恢复单步前中断屏蔽状态失败: {error}"))
+    let current: RegisterValue = core
+        .read_core_reg(saved.register)
+        .map_err(|error| format!("恢复 PRIMASK 前读取 EXTRA 寄存器失败: {error}"))?;
+    let restored = cortex_m_primask_clear_bit0(current)
+        .ok_or_else(|| "EXTRA 寄存器位宽异常，无法安全恢复 PRIMASK".to_owned())?;
+    core.write_core_reg(saved.register, restored)
+        .map_err(|error| format!("恢复单步前 PRIMASK 状态失败: {error}"))
 }
 
 pub(super) fn register_value_u64(value: RegisterValue) -> Option<u64> {

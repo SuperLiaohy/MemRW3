@@ -5,20 +5,27 @@ use super::source_step::*;
 use super::variables::*;
 
 impl ProbeWorker {
-    pub(super) fn poll_target_status(&mut self) {
-        let status = self.probe.core_mut().and_then(|core| core.status());
-        let Ok(status) = status else {
-            return;
-        };
+    pub(super) fn poll_target_status(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+    ) -> Result<(), String> {
+        let status = core
+            .status()
+            .map_err(|error| format!("轮询目标状态失败: {error}"))?;
         let new_state = target_state(status);
         let became_halted = new_state.is_halted() && !self.target_state.is_halted();
+        // Preserve custom halt reasons (SourceStep / UserBreakpoint / UserInterrupt)
+        // while the core remains halted instead of overwriting them 50ms later.
+        if self.target_state.is_halted() && new_state.is_halted() {
+            return Ok(());
+        }
         let changed = new_state != self.target_state;
         self.target_state = new_state;
         if became_halted {
             self.running.store(false, Ordering::Release);
-            self.clear_temporary_breakpoint();
+            self.clear_temporary_breakpoint(Some(core));
             self.stop_id = self.stop_id.wrapping_add(1);
-            match self.refresh_halted_data() {
+            match self.refresh_halted_data(core) {
                 Ok(()) => self.publish_debug(None),
                 Err(error) => {
                     self.debug_revision = self.debug_revision.wrapping_add(1);
@@ -36,24 +43,31 @@ impl ProbeWorker {
             }
             self.publish_debug(None);
         }
+        Ok(())
     }
 
-    pub(super) fn refresh_halted_data(&mut self) -> Result<(), String> {
-        self.refresh_halted_data_at(None)
+    pub(super) fn refresh_halted_data(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+    ) -> Result<(), String> {
+        self.refresh_halted_data_at(core, None)
     }
 
-    pub(super) fn refresh_halted_data_at(&mut self, known_pc: Option<u64>) -> Result<(), String> {
+    pub(super) fn refresh_halted_data_at(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+        known_pc: Option<u64>,
+    ) -> Result<(), String> {
         if !self.target_state.is_halted() {
             return Err("目标运行时不能读取调试快照".to_owned());
         }
         self.latest_debug_warnings.clear();
+        self.local_value_overrides.clear();
         let debug_info = self.debug_info.as_ref();
-        let core = self
-            .probe
-            .core_mut()
-            .map_err(|error| format!("获取核心失败: {error}"))?;
         core.spill_registers()
             .map_err(|error| format!("保存窗口寄存器失败: {error}"))?;
+        let runtime_isa = core.instruction_set().ok();
+        self.instruction_set = runtime_isa.map(TargetIsa::from_probe_rs);
         let registers = DebugRegisters::from_core(core);
         let mut warnings = Vec::new();
         // The register snapshot is authoritative. Stepping helpers may report an
@@ -84,16 +98,22 @@ impl ProbeWorker {
             }
             None => Vec::new(),
         };
+        let little_endian = self
+            .program_code
+            .as_ref()
+            .map(|code| code.little_endian)
+            .or_else(|| debug_info.map(|info| info.endianness() == gimli::RunTimeEndian::Little))
+            .unwrap_or(true);
         let instructions = if let Some(pc) = pc {
             if let Some(instructions) = self
                 .program_code
                 .as_ref()
-                .filter(|code| code.contains_address(pc))
-                .and_then(|code| code.disassemble(Some(pc), debug_info).ok())
+                .filter(|code| code.contains_address(pc, runtime_isa))
+                .and_then(|code| code.disassemble(Some(pc), debug_info, runtime_isa).ok())
             {
                 instructions
             } else {
-                match disassemble_around_pc(core, debug_info, pc) {
+                match disassemble_around_pc(core, debug_info, pc, little_endian) {
                     Ok(instructions) => instructions,
                     Err(error) => {
                         warnings.push(error);
@@ -104,17 +124,16 @@ impl ProbeWorker {
         } else {
             self.program_code
                 .as_ref()
-                .and_then(|code| code.disassemble(None, debug_info).ok())
+                .and_then(|code| code.disassemble(None, debug_info, runtime_isa).ok())
                 .unwrap_or_default()
         };
         let stack_frames = if let Some(debug_info) = debug_info {
             let exception_handler = exception_handler_for_core(core.core_type());
-            let instruction_set = core.instruction_set().ok();
             match debug_info.unwind(
                 core,
                 registers.clone(),
                 exception_handler.as_ref(),
-                instruction_set,
+                runtime_isa,
                 64,
             ) {
                 Ok(frames) => frames,
@@ -132,14 +151,18 @@ impl ProbeWorker {
         self.latest_registers = register_views;
         self.latest_instructions = instructions;
         self.latest_stack_memory = stack_memory;
-        if let Err(error) = self.expand_frame_root(0) {
+        if let Err(error) = self.expand_frame_root(core, 0) {
             warnings.push(error);
         }
         self.latest_debug_warnings = warnings;
         Ok(())
     }
 
-    pub(super) fn expand_frame_root(&mut self, frame_index: usize) -> Result<(), String> {
+    pub(super) fn expand_frame_root(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+        frame_index: usize,
+    ) -> Result<(), String> {
         if frame_index >= self.stack_frames.len() {
             return Ok(());
         }
@@ -157,16 +180,13 @@ impl ProbeWorker {
             frame_base: frame.frame_base,
             canonical_frame_address: frame.canonical_frame_address,
         };
-        let core = self
-            .probe
-            .core_mut()
-            .map_err(|error| format!("获取核心失败: {error}"))?;
         cache.recurse_deferred_variables(debug_info, core, 2, frame_info);
-        self.refresh_cpp_local_values(frame_index)
+        self.refresh_cpp_local_values(core, frame_index)
     }
 
     pub(super) fn expand_variable(
         &mut self,
+        core: &mut probe_rs::Core<'_>,
         frame_index: usize,
         variable_ref: i64,
     ) -> Result<(), String> {
@@ -192,18 +212,15 @@ impl ProbeWorker {
             frame_base: frame.frame_base,
             canonical_frame_address: frame.canonical_frame_address,
         };
-        let core = self
-            .probe
-            .core_mut()
-            .map_err(|error| format!("获取核心失败: {error}"))?;
         debug_info
             .cache_deferred_variables(cache, core, &mut variable, frame_info)
             .map_err(|error| format!("展开局部变量失败: {error}"))?;
-        self.refresh_cpp_local_values(frame_index)
+        self.refresh_cpp_local_values(core, frame_index)
     }
 
     pub(super) fn write_local_variable(
         &mut self,
+        core: &mut probe_rs::Core<'_>,
         frame_index: usize,
         variable_ref: i64,
         new_value: String,
@@ -211,6 +228,11 @@ impl ProbeWorker {
         if !self.target_state.is_halted() {
             return Err("目标运行时不能写入局部变量".to_owned());
         }
+        let endian = self
+            .debug_info
+            .as_ref()
+            .map(DebugInfo::endianness)
+            .unwrap_or(gimli::RunTimeEndian::Little);
         let frame = self
             .stack_frames
             .get_mut(frame_index)
@@ -223,47 +245,68 @@ impl ProbeWorker {
         let variable = cache
             .get_variable_by_key(key)
             .ok_or_else(|| "局部变量不存在或已失效".to_owned())?;
-        if !matches!(variable.memory_location, VariableLocation::Address(_)) {
+        let has_children =
+            cache.has_children(&variable) || variable.variable_node_type.is_deferred();
+        if !is_variable_writable(&variable, has_children) {
+            return Err(format!(
+                "局部变量 {} 当前不可写（仅支持非 const 内存标量/位域）",
+                variable.name
+            ));
+        }
+        let VariableLocation::Address(address) = variable.memory_location else {
             return Err(format!(
                 "局部变量 {} 不在可写内存中，当前位置为 {}",
                 variable.name, variable.memory_location
             ));
-        }
-        if cache.has_children(&variable) {
-            return Err("当前只支持写入标量局部变量".to_owned());
+        };
+
+        if is_cpp_language(variable.language) {
+            let size = variable
+                .byte_size
+                .and_then(|s| usize::try_from(s).ok())
+                .ok_or_else(|| format!("局部变量 {} 缺少字节大小元数据", variable.name))?;
+            let existing_raw = if matches!(variable.type_name.inner(), VariableType::Bitfield(_, _))
+            {
+                let mut existing = vec![0u8; size];
+                core.read(address, &mut existing)
+                    .map_err(|error| format!("读取位域原值失败: {error}"))?;
+                if endian == gimli::RunTimeEndian::Big {
+                    existing.reverse();
+                }
+                Some(existing.iter().enumerate().fold(0u128, |acc, (idx, byte)| {
+                    acc | (u128::from(*byte) << (idx * 8))
+                }))
+            } else {
+                None
+            };
+            let encoded = encode_cpp_scalar_write(
+                variable.type_name.inner(),
+                size,
+                &new_value,
+                existing_raw,
+                endian,
+            )?;
+            core.write_8(address, &encoded)
+                .map_err(|error| format!("写入 C++ 局部变量内存失败: {error}"))?;
+            self.local_value_overrides
+                .remove(&(frame_index, variable_ref));
+            return self.refresh_cpp_local_values(core, frame_index);
         }
 
-        let original_language = variable.language;
-        let original_type = variable.type_name.clone();
-        let mut writable_variable = variable;
-        if is_cpp_language(writable_variable.language) {
-            writable_variable.language = gimli::DW_LANG_C;
-            if matches!(&writable_variable.type_name, VariableType::Base(name) if name == "bool") {
-                writable_variable.type_name = VariableType::Base("_Bool".to_owned());
-            }
-            writable_variable.set_value(VariableValue::Valid(new_value.trim().to_owned()));
-        }
-        let core = self
-            .probe
-            .core_mut()
-            .map_err(|error| format!("写入局部变量时获取核心失败: {error}"))?;
+        let writable_variable = variable;
         writable_variable
             .update_value(core, cache, new_value.trim().to_owned())
             .map_err(|error| format!("写入局部变量失败: {error}"))?;
-        if is_cpp_language(original_language)
-            && let Some(mut updated) = cache.get_variable_by_key(key)
-        {
-            updated.language = original_language;
-            updated.type_name = original_type;
-            cache
-                .update_variable(&updated)
-                .map_err(|error| format!("恢复 C++ 局部变量元数据失败: {error}"))?;
-        }
-        self.local_value_overrides.remove(&variable_ref);
-        self.refresh_cpp_local_values(frame_index)
+        self.local_value_overrides
+            .remove(&(frame_index, variable_ref));
+        self.refresh_cpp_local_values(core, frame_index)
     }
 
-    pub(super) fn refresh_cpp_local_values(&mut self, frame_index: usize) -> Result<(), String> {
+    pub(super) fn refresh_cpp_local_values(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+        frame_index: usize,
+    ) -> Result<(), String> {
         let variables = self
             .stack_frames
             .get(frame_index)
@@ -275,28 +318,26 @@ impl ProbeWorker {
             .as_ref()
             .ok_or_else(|| "请先加载 ELF 调试信息".to_owned())?;
         let endian = debug_info.endianness();
-        let core = self
-            .probe
-            .core_mut()
-            .map_err(|error| format!("获取核心失败: {error}"))?;
-        self.local_value_overrides.clear();
+        // Only clear overrides belonging to `frame_index`; keep other frames intact.
+        self.local_value_overrides
+            .retain(|(frame, _), _| *frame != frame_index);
         for variable in variables {
             if !is_cpp_language(variable.language) {
                 continue;
             }
             if let Some(value) = read_cpp_variable_value(core, &variable, endian) {
                 self.local_value_overrides
-                    .insert(i64::from(variable.variable_key()), value);
+                    .insert((frame_index, i64::from(variable.variable_key())), value);
             }
         }
         Ok(())
     }
 
-    pub(super) fn clear_temporary_breakpoint(&mut self) {
+    pub(super) fn clear_temporary_breakpoint(&mut self, core: Option<&mut probe_rs::Core<'_>>) {
         if let Some(address) = self.temporary_breakpoint.take()
-            && self.probe.connected
+            && let Some(core) = core
         {
-            let _ = self.probe.clear_hw_breakpoint(address);
+            let _ = self.hw_breakpoints.release(core, address);
         }
     }
 
@@ -325,7 +366,7 @@ impl ProbeWorker {
             .stack_frames
             .get(self.selected_frame)
             .and_then(|frame| frame.local_variables.as_ref())
-            .map(|cache| flatten_variables(cache, &self.local_value_overrides))
+            .map(|cache| flatten_variables(cache, self.selected_frame, &self.local_value_overrides))
             .unwrap_or_default();
         DebugSnapshot {
             revision: self.debug_revision,
@@ -350,26 +391,6 @@ impl ProbeWorker {
             source_files: self.source_files.clone(),
             executable_lines: self.source_lines.clone(),
             ..Default::default()
-        }
-    }
-
-    pub(super) fn observe_link_health(&mut self, result: Result<(), String>) {
-        match result {
-            Ok(()) => self.link_failures = 0,
-            Err(error) => {
-                self.link_failures = self.link_failures.saturating_add(1);
-                if self.link_failures >= Self::FAILURE_LIMIT {
-                    self.running.store(false, Ordering::Release);
-                    self.acquisition_requested.store(false, Ordering::Release);
-                    self.debug_active = false;
-                    self.probe.disconnect();
-                    self.target_state = TargetState::Disconnected;
-                    self.invalidate_halted_data();
-                    self.breakpoint_capacity = None;
-                    self.publish_debug(None);
-                    self.emit(ProbeEvent::LinkLost(error));
-                }
-            }
         }
     }
 

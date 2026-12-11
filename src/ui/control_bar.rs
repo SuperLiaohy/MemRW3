@@ -16,6 +16,7 @@ pub struct ProbeSettingsModal {
     edit_speed: u32,
     edit_selector: Option<ProbeSelector>,
     cached_probes: Option<Vec<ProbeDescriptor>>,
+    probes_loading: bool,
     mcu_search: String,
 }
 
@@ -27,12 +28,28 @@ impl ProbeSettingsModal {
         self.edit_speed = session.config.probe_speed_khz;
         self.edit_selector = session.probe_selector.clone();
         self.cached_probes = None;
+        self.probes_loading = false;
         self.mcu_search.clear();
+    }
+
+    pub fn mark_loading(&mut self) {
+        self.probes_loading = true;
+    }
+
+    pub fn set_probes(&mut self, probes: Vec<ProbeDescriptor>) {
+        self.probes_loading = false;
+        if let Some(selected) = &self.edit_selector
+            && !probes.iter().any(|probe| &probe.selector == selected)
+        {
+            self.edit_selector = None;
+        }
+        self.cached_probes = Some(probes);
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.cached_probes = None;
+        self.probes_loading = false;
         self.mcu_search.clear();
     }
 }
@@ -143,14 +160,8 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
     let mut confirm = false;
     let mut close = false;
 
-    if app.probe_settings.cached_probes.is_none() {
-        app.probe_settings.cached_probes = Some(
-            probe_rs::probe::list::Lister::new()
-                .list_all()
-                .iter()
-                .map(ProbeDescriptor::from_probe_info)
-                .collect(),
-        );
+    if app.probe_settings.cached_probes.is_none() && !app.probe_settings.probes_loading {
+        app.request_probe_list();
     }
     let probe_text = match &app.probe_settings.edit_selector {
         Some(selector) => selector.display_label(),
@@ -260,21 +271,22 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                         ui.end_row();
 
                         ui.label(tr!("Probe 设备:", "Probe:"));
+                        let mut request_refresh = false;
                         egui::Frame::NONE.inner_margin(2.0).show(ui, |ui| {
-                            if ui.button(tr!("🔄 刷新", "🔄 Refresh")).clicked() {
-                                let probes: Vec<ProbeDescriptor> =
-                                    probe_rs::probe::list::Lister::new()
-                                        .list_all()
-                                        .iter()
-                                        .map(ProbeDescriptor::from_probe_info)
-                                        .collect();
-                                if let Some(selected) = &app.probe_settings.edit_selector
-                                    && !probes.iter().any(|probe| &probe.selector == selected)
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !app.probe_settings.probes_loading,
+                                        egui::Button::new(tr!("🔄 刷新", "🔄 Refresh")),
+                                    )
+                                    .clicked()
                                 {
-                                    app.probe_settings.edit_selector = None;
+                                    request_refresh = true;
                                 }
-                                app.probe_settings.cached_probes = Some(probes);
-                            }
+                                if app.probe_settings.probes_loading {
+                                    ui.add(egui::Spinner::new().size(14.0));
+                                }
+                            });
                             egui::ComboBox::from_id_salt("probe_combo")
                                 .selected_text(&probe_text)
                                 .show_ui(ui, |ui| {
@@ -285,7 +297,9 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                                     );
                                     let probes =
                                         app.probe_settings.cached_probes.as_deref().unwrap_or(&[]);
-                                    if probes.is_empty() {
+                                    if app.probe_settings.probes_loading {
+                                        ui.label(tr!("正在扫描设备...", "Scanning probes..."));
+                                    } else if probes.is_empty() {
                                         ui.label(tr!(
                                             "(无可用设备, 请插入调试器)",
                                             "(No device available, plug in a probe)"
@@ -301,6 +315,9 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                                     }
                                 });
                         });
+                        if request_refresh {
+                            app.request_probe_list();
+                        }
                         ui.end_row();
                     });
 
@@ -360,6 +377,7 @@ fn settings_button(ui: &mut Ui, app: &mut MemRW3App) {
                 .clicked()
             {
                 app.probe_settings.open_from(&app.session);
+                app.request_probe_list();
             }
         },
     );

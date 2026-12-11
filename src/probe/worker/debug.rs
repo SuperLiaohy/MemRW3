@@ -4,7 +4,12 @@ use super::code::*;
 use super::source_step::*;
 
 impl ProbeWorker {
-    pub(super) fn handle_debug_command(&mut self, request_id: u64, command: DebugCommand) {
+    pub(super) fn handle_debug_command(
+        &mut self,
+        request_id: u64,
+        command: DebugCommand,
+        mut core: Option<&mut probe_rs::Core<'_>>,
+    ) {
         let requires_active = matches!(
             &command,
             DebugCommand::Interrupt
@@ -40,62 +45,61 @@ impl ProbeWorker {
             return;
         }
         let result = match command {
-            DebugCommand::Start(mode) => self.debug_start(mode),
-            DebugCommand::Stop => {
-                self.step_interrupt
-                    .store(STEP_INTERRUPT_NONE, Ordering::Release);
-                self.debug_stop()
-            }
-            DebugCommand::Interrupt => {
-                self.step_interrupt
-                    .store(STEP_INTERRUPT_NONE, Ordering::Release);
-                self.debug_interrupt()
-            }
-            DebugCommand::Halt => self.debug_halt(),
-            DebugCommand::Continue => self.debug_continue(),
-            DebugCommand::RunTo(location) => self.debug_run_to(&location),
-            DebugCommand::Disassemble(location) => self.debug_disassemble(&location),
-            DebugCommand::Step(kind) => self.debug_step(kind),
+            DebugCommand::Start(mode) => match core.as_deref_mut() {
+                Some(active_core) => self.debug_start(active_core, mode),
+                None => Err("请先连接目标设备".to_owned()),
+            },
+            DebugCommand::Stop => self.debug_stop(core),
+            DebugCommand::Interrupt => match core.as_deref_mut() {
+                Some(active_core) => self.debug_interrupt(active_core),
+                None => Err("请先连接目标设备".to_owned()),
+            },
+            DebugCommand::Halt => match core.as_deref_mut() {
+                Some(active_core) => self.debug_halt(active_core),
+                None => Err("请先连接目标设备".to_owned()),
+            },
+            DebugCommand::Continue => match core.as_deref_mut() {
+                Some(active_core) => self.debug_continue(active_core),
+                None => Err("请先连接目标设备".to_owned()),
+            },
+            DebugCommand::RunTo(location) => match core.as_deref_mut() {
+                Some(active_core) => self.debug_run_to(active_core, &location),
+                None => Err("请先连接目标设备".to_owned()),
+            },
+            DebugCommand::Disassemble(location) => self.debug_disassemble(core, &location),
+            DebugCommand::Step(kind) => match core.as_deref_mut() {
+                Some(active_core) => self.debug_step(active_core, kind),
+                None => Err("请先连接目标设备".to_owned()),
+            },
             DebugCommand::UpdateSettings(settings) => {
                 self.debug_settings = settings;
                 Ok(())
             }
-            DebugCommand::SetBreakpoint(logical) => {
-                self.breakpoints.insert(
-                    logical.id,
-                    BreakpointView {
-                        id: logical.id,
-                        spec: logical.spec,
-                        address: None,
-                        enabled: logical.enabled,
-                        verified: false,
-                        status: if logical.enabled {
-                            BreakpointStatus::Pending
-                        } else {
-                            BreakpointStatus::Disabled
-                        },
-                        relocation: None,
-                        resolved_source: None,
-                    },
-                );
-                self.install_breakpoint(logical.id)
-            }
-            DebugCommand::RemoveBreakpoint(id) => self.remove_breakpoint(id),
+            DebugCommand::SetBreakpoint(logical) => self.set_breakpoint(logical, core),
+            DebugCommand::RemoveBreakpoint(id) => self.remove_breakpoint(id, core),
             DebugCommand::SetBreakpointEnabled { id, enabled } => {
-                self.set_breakpoint_enabled(id, enabled)
+                self.set_breakpoint_enabled(id, enabled, core)
             }
-            DebugCommand::ReplaceBreakpoints(breakpoints) => self.replace_breakpoints(breakpoints),
+            DebugCommand::ReplaceBreakpoints(breakpoints) => {
+                self.replace_breakpoints(breakpoints, core)
+            }
             DebugCommand::SelectFrame {
                 stop_id,
                 frame_index,
             } => {
                 if stop_id != self.stop_id {
                     Err("目标状态已经变化，栈帧切换请求已丢弃".to_owned())
-                } else if frame_index < self.stack_frames.len() {
-                    self.selected_frame = frame_index;
-                    self.expand_frame_root(frame_index)
-                } else {
+                } else if frame_index >= self.stack_frames.len() {
                     Err("栈帧不存在或已失效".to_owned())
+                } else {
+                    match core.as_deref_mut() {
+                        Some(active_core) => {
+                            // Expand first; only switch selected_frame if expansion succeeds.
+                            self.expand_frame_root(active_core, frame_index)
+                                .map(|()| self.selected_frame = frame_index)
+                        }
+                        None => Err("请先连接目标设备".to_owned()),
+                    }
                 }
             }
             DebugCommand::ExpandVariable {
@@ -106,7 +110,12 @@ impl ProbeWorker {
                 if stop_id != self.stop_id {
                     Err("目标状态已经变化，局部变量请求已丢弃".to_owned())
                 } else {
-                    self.expand_variable(frame_index, variable_ref)
+                    match core.as_deref_mut() {
+                        Some(active_core) => {
+                            self.expand_variable(active_core, frame_index, variable_ref)
+                        }
+                        None => Err("请先连接目标设备".to_owned()),
+                    }
                 }
             }
             DebugCommand::WriteVariable {
@@ -118,10 +127,18 @@ impl ProbeWorker {
                 if stop_id != self.stop_id {
                     Err("目标状态已经变化，局部变量写入请求已丢弃".to_owned())
                 } else {
-                    self.write_local_variable(frame_index, variable_ref, value)
+                    match core.as_deref_mut() {
+                        Some(active_core) => {
+                            self.write_local_variable(active_core, frame_index, variable_ref, value)
+                        }
+                        None => Err("请先连接目标设备".to_owned()),
+                    }
                 }
             }
-            DebugCommand::Refresh => self.refresh_halted_data(),
+            DebugCommand::Refresh => match core.as_deref_mut() {
+                Some(active_core) => self.refresh_halted_data(active_core),
+                None => Err("请先连接目标设备".to_owned()),
+            },
         };
 
         self.last_handled_request_id = Some(request_id);
@@ -138,159 +155,151 @@ impl ProbeWorker {
         }
     }
 
-    pub(super) fn debug_start(&mut self, mode: DebugStartMode) -> Result<(), String> {
+    pub(super) fn debug_start(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+        mode: DebugStartMode,
+    ) -> Result<(), String> {
         self.last_step_method = None;
         if self.debug_active {
             return Ok(());
-        }
-        if !self.probe.connected {
-            return Err("请先连接目标设备".to_owned());
         }
         if !self.acquisition_requested.load(Ordering::Acquire) {
             return Err("请先点击全局“开始”，再启动 DebugPlugin".to_owned());
         }
 
-        self.clear_temporary_breakpoint();
-        let (status, known_pc) = {
-            let core = self
-                .probe
-                .core_mut()
-                .map_err(|error| format!("启动调试时获取核心失败: {error}"))?;
-            match mode {
-                DebugStartMode::Attach => {
-                    let status = core
-                        .status()
-                        .map_err(|error| format!("Attach 时读取核心状态失败: {error}"))?;
-                    let pc = if status.is_halted() {
-                        core.read_core_reg(core.program_counter().id())
-                            .ok()
-                            .and_then(register_value_u64)
-                    } else {
-                        None
-                    };
-                    (status, pc)
-                }
-                DebugStartMode::Reset => {
-                    let information = core
-                        .reset_and_halt(Duration::from_millis(500))
-                        .map_err(|error| format!("Reset 启动失败: {error}"))?;
-                    let status = core
-                        .status()
-                        .map_err(|error| format!("Reset 后读取核心状态失败: {error}"))?;
-                    (status, Some(information.pc))
-                }
+        self.clear_temporary_breakpoint(Some(core));
+        let (status, known_pc) = match mode {
+            DebugStartMode::Attach => {
+                let status = core
+                    .status()
+                    .map_err(|error| format!("Attach 时读取核心状态失败: {error}"))?;
+                let pc = if status.is_halted() {
+                    core.read_core_reg(core.program_counter().id())
+                        .ok()
+                        .and_then(register_value_u64)
+                } else {
+                    None
+                };
+                (status, pc)
+            }
+            DebugStartMode::Reset => {
+                let information = core
+                    .reset_and_halt(Duration::from_millis(500))
+                    .map_err(|error| format!("Reset 启动失败: {error}"))?;
+                let status = core
+                    .status()
+                    .map_err(|error| format!("Reset 后读取核心状态失败: {error}"))?;
+                (status, Some(information.pc))
             }
         };
 
-        self.debug_active = true;
-        self.breakpoint_capacity = self.probe.breakpoint_capacity().ok();
+        self.instruction_set = core.instruction_set().ok().map(TargetIsa::from_probe_rs);
+        self.breakpoint_capacity = core.available_breakpoint_units().ok();
         self.target_state = target_state(status);
-        self.reconcile_breakpoints();
+        self.debug_active = true;
+        self.reconcile_breakpoints(Some(core));
         if self.target_state.is_halted() {
             self.running.store(false, Ordering::Release);
             self.stop_id = self.stop_id.wrapping_add(1);
-            self.refresh_halted_data_at(known_pc)?;
+            if let Err(error) = self.refresh_halted_data_at(core, known_pc) {
+                // Roll back debug_active if initial halted snapshot failed so
+                // the worker does not remain half-started.
+                self.clear_installed_breakpoints(Some(core));
+                self.debug_active = false;
+                self.breakpoint_capacity = None;
+                self.invalidate_halted_data();
+                return Err(error);
+            }
         } else {
             self.invalidate_halted_data();
         }
         Ok(())
     }
 
-    pub(super) fn debug_stop(&mut self) -> Result<(), String> {
+    pub(super) fn debug_stop(
+        &mut self,
+        mut core: Option<&mut probe_rs::Core<'_>>,
+    ) -> Result<(), String> {
         self.last_step_method = None;
         if !self.debug_active {
             return Ok(());
         }
-        self.clear_temporary_breakpoint();
-        self.clear_installed_breakpoints();
+        self.clear_temporary_breakpoint(core.as_deref_mut());
+        self.clear_installed_breakpoints(core.as_deref_mut());
         self.debug_active = false;
         self.breakpoint_capacity = None;
         self.invalidate_halted_data();
-        self.reconcile_breakpoints();
+        if let Some(active_core) = core.as_deref_mut() {
+            // Refresh actual core state on stop instead of leaving a stale
+            // Halted state that blocks acquisition after DebugPlugin stops.
+            self.target_state = active_core
+                .status()
+                .map(target_state)
+                .unwrap_or(TargetState::Unknown);
+        } else {
+            self.target_state = TargetState::Disconnected;
+        }
+        self.reconcile_breakpoints(core);
         Ok(())
     }
 
-    pub(super) fn debug_halt(&mut self) -> Result<(), String> {
-        if !self.probe.connected {
-            return Err("请先连接目标设备".to_owned());
+    pub(super) fn debug_halt(&mut self, core: &mut probe_rs::Core<'_>) -> Result<(), String> {
+        let info = core
+            .halt(Duration::from_millis(200))
+            .map_err(|error| format!("暂停目标失败: {error}"))?;
+        let status = core
+            .status()
+            .map_err(|error| format!("读取暂停后状态失败: {error}"))?;
+        let new_state = target_state(status);
+        if !new_state.is_halted() {
+            return Err(format!("暂停命令完成后目标状态异常：{new_state:?}"));
         }
         self.running.store(false, Ordering::Release);
-        let (info, status) = {
-            let core = self
-                .probe
-                .core_mut()
-                .map_err(|error| format!("获取核心失败: {error}"))?;
-            let info = core
-                .halt(Duration::from_millis(200))
-                .map_err(|error| format!("暂停目标失败: {error}"))?;
-            let status = core
-                .status()
-                .map_err(|error| format!("读取暂停后状态失败: {error}"))?;
-            (info, status)
-        };
-        self.clear_temporary_breakpoint();
-        self.target_state = target_state(status);
-        if !self.target_state.is_halted() {
-            return Err(format!(
-                "暂停命令完成后目标状态异常：{:?}",
-                self.target_state
-            ));
-        }
+        self.clear_temporary_breakpoint(Some(core));
+        self.target_state = new_state;
         self.stop_id = self.stop_id.wrapping_add(1);
-        self.refresh_halted_data_at(Some(info.pc))
+        self.refresh_halted_data_at(core, Some(info.pc))
     }
 
-    pub(super) fn debug_interrupt(&mut self) -> Result<(), String> {
-        if !self.probe.connected {
-            return Err("请先连接目标设备".to_owned());
-        }
-        let pc = {
-            let core = self
-                .probe
-                .core_mut()
-                .map_err(|error| format!("打断步进时获取核心失败: {error}"))?;
-            if core
-                .status()
-                .map_err(|error| format!("打断步进时读取核心状态失败: {error}"))?
-                .is_halted()
-            {
-                core.read_core_reg(core.program_counter().id())
-                    .and_then(|value: RegisterValue| value.try_into())
-                    .map_err(|error| format!("打断步进时读取 PC 失败: {error}"))?
-            } else {
-                core.halt(Duration::from_millis(500))
-                    .map_err(|error| format!("打断步进时暂停目标失败: {error}"))?
-                    .pc
-            }
+    pub(super) fn debug_interrupt(&mut self, core: &mut probe_rs::Core<'_>) -> Result<(), String> {
+        let pc = if core
+            .status()
+            .map_err(|error| format!("打断步进时读取核心状态失败: {error}"))?
+            .is_halted()
+        {
+            core.read_core_reg(core.program_counter().id())
+                .and_then(|value: RegisterValue| value.try_into())
+                .map_err(|error| format!("打断步进时读取 PC 失败: {error}"))?
+        } else {
+            core.halt(Duration::from_millis(500))
+                .map_err(|error| format!("打断步进时暂停目标失败: {error}"))?
+                .pc
         };
+        self.clear_temporary_breakpoint(Some(core));
         self.running.store(false, Ordering::Release);
         self.target_state = TargetState::Halted {
             reason: ModelHaltReason::UserInterrupt,
         };
         self.stop_id = self.stop_id.wrapping_add(1);
-        self.refresh_halted_data_at(Some(pc))
+        self.refresh_halted_data_at(core, Some(pc))
     }
 
-    pub(super) fn debug_continue(&mut self) -> Result<(), String> {
+    pub(super) fn debug_continue(&mut self, core: &mut probe_rs::Core<'_>) -> Result<(), String> {
         self.last_step_method = None;
         if !self.target_state.is_halted() {
             return Err("目标未处于暂停状态".to_owned());
         }
-        let status = {
-            let core = self
-                .probe
-                .core_mut()
-                .map_err(|error| format!("获取核心失败: {error}"))?;
-            core.run()
-                .map_err(|error| format!("继续运行失败: {error}"))?;
-            core.status()
-                .map_err(|error| format!("读取继续后状态失败: {error}"))?
-        };
+        core.run()
+            .map_err(|error| format!("继续运行失败: {error}"))?;
+        let status = core
+            .status()
+            .map_err(|error| format!("读取继续后状态失败: {error}"))?;
         self.target_state = target_state(status);
         if self.target_state.is_halted() {
             self.running.store(false, Ordering::Release);
             self.stop_id = self.stop_id.wrapping_add(1);
-            self.refresh_halted_data()
+            self.refresh_halted_data(core)
         } else {
             self.invalidate_halted_data();
             if self.acquisition_requested.load(Ordering::Acquire)
@@ -307,97 +316,114 @@ impl ProbeWorker {
         }
     }
 
-    pub(super) fn debug_run_to(&mut self, location: &CodeLocation) -> Result<(), String> {
+    pub(super) fn debug_run_to(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+        location: &CodeLocation,
+    ) -> Result<(), String> {
+        self.last_step_method = None;
         if !self.target_state.is_halted() {
             return Err("运行到光标前必须先暂停目标".to_owned());
         }
+        self.clear_temporary_breakpoint(Some(core));
         let resolution = self.resolve_code_location(location, false)?;
         let address = resolution.address;
-        let already_installed = self.breakpoints.values().any(|breakpoint| {
-            breakpoint.enabled && breakpoint.verified && breakpoint.address == Some(address)
-        });
-        if !already_installed {
-            self.probe
-                .set_hw_breakpoint(address)
-                .map_err(|error| format!("设置临时断点失败: {error}"))?;
-            self.temporary_breakpoint = Some(address);
-        }
+        self.hw_breakpoints
+            .acquire(core, address)
+            .map_err(|error| format!("设置临时断点失败: {error}"))?;
+        self.temporary_breakpoint = Some(address);
+
         let run_result = (|| {
-            let core = self.probe.core_mut()?;
             core.run()?;
             core.status()
         })();
         let status = match run_result {
             Ok(status) => status,
             Err(error) => {
-                self.clear_temporary_breakpoint();
+                self.clear_temporary_breakpoint(Some(core));
                 return Err(format!("运行到光标失败: {error}"));
             }
         };
         self.target_state = target_state(status);
         if self.target_state.is_halted() {
             self.running.store(false, Ordering::Release);
-            self.clear_temporary_breakpoint();
+            self.clear_temporary_breakpoint(Some(core));
             self.stop_id = self.stop_id.wrapping_add(1);
-            self.refresh_halted_data()
+            self.refresh_halted_data(core)
         } else {
             self.invalidate_halted_data();
-            if self.acquisition_requested.load(Ordering::Acquire) {
+            if self.acquisition_requested.load(Ordering::Acquire)
+                && matches!(
+                    self.target_state,
+                    TargetState::Running | TargetState::Sleeping
+                )
+            {
                 self.running.store(true, Ordering::Release);
+            } else {
+                self.running.store(false, Ordering::Release);
             }
             Ok(())
         }
     }
 
-    pub(super) fn debug_disassemble(&mut self, location: &CodeLocation) -> Result<(), String> {
+    pub(super) fn debug_disassemble(
+        &mut self,
+        mut core: Option<&mut probe_rs::Core<'_>>,
+        location: &CodeLocation,
+    ) -> Result<(), String> {
         let address = self.resolve_code_location(location, false)?.address;
         let debug_info = self.debug_info.as_ref();
+        let runtime_isa = core
+            .as_deref_mut()
+            .and_then(|active_core| active_core.instruction_set().ok());
+        let little_endian = self
+            .program_code
+            .as_ref()
+            .map(|code| code.little_endian)
+            .or_else(|| debug_info.map(|info| info.endianness() == gimli::RunTimeEndian::Little))
+            .unwrap_or(true);
         let from_elf = self
             .program_code
             .as_ref()
-            .filter(|code| code.contains_address(address))
-            .and_then(|code| code.disassemble(Some(address), debug_info).ok());
+            .filter(|code| code.contains_address(address, runtime_isa))
+            .and_then(|code| {
+                code.disassemble(Some(address), debug_info, runtime_isa)
+                    .ok()
+            });
         let live = || {
             if !self.target_state.is_halted() {
                 return None;
             }
-            self.probe
-                .core_mut()
-                .ok()
-                .and_then(|core| disassemble_around_pc(core, debug_info, address).ok())
+            core.as_deref_mut().and_then(|active_core| {
+                disassemble_around_pc(active_core, debug_info, address, little_endian).ok()
+            })
         };
         self.latest_instructions = from_elf
             .or_else(live)
-            .or_else(|| {
-                self.program_code
-                    .as_ref()
-                    .and_then(|code| code.disassemble(Some(address), debug_info).ok())
-            })
             .ok_or_else(|| format!("无法读取或反汇编 0x{address:08X} 附近的代码"))?;
         Ok(())
     }
 
-    pub(super) fn debug_step(&mut self, kind: StepKind) -> Result<(), String> {
+    pub(super) fn debug_step(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+        kind: StepKind,
+    ) -> Result<(), String> {
         self.last_step_method = None;
         if !self.target_state.is_halted() {
             return Err("单步前必须先暂停目标".to_owned());
         }
-        let origin_pc = {
-            let core = self
-                .probe
-                .core_mut()
-                .map_err(|error| format!("获取核心失败: {error}"))?;
-            core.read_core_reg(core.program_counter().id())
-                .and_then(|value: RegisterValue| value.try_into())
-                .map_err(|error| format!("读取单步前 PC 失败: {error}"))?
-        };
+        let runtime_isa = core.instruction_set().ok();
+        let target_isa = runtime_isa
+            .map(TargetIsa::from_probe_rs)
+            .or(self.instruction_set);
+        let origin_pc = core
+            .read_core_reg(core.program_counter().id())
+            .and_then(|value: RegisterValue| value.try_into())
+            .map_err(|error| format!("读取单步前 PC 失败: {error}"))?;
 
         let (status, actual_pc) = if kind == StepKind::Instruction {
             self.last_step_method = Some(StepExecutionMethod::SingleStep);
-            let core = self
-                .probe
-                .core_mut()
-                .map_err(|error| format!("获取核心失败: {error}"))?;
             let information = core
                 .step()
                 .map_err(|error| format!("单指令执行失败: {error}"))?;
@@ -406,16 +432,8 @@ impl ProbeWorker {
                 .map_err(|error| format!("读取单步后状态失败: {error}"))?;
             (status, information.pc)
         } else {
-            let installed_breakpoints = self.suspend_user_breakpoints()?;
+            let installed_breakpoints = self.suspend_user_breakpoints(core)?;
             let mut step_method = StepExecutionMethod::SingleStep;
-            let source_instructions = self
-                .program_code
-                .as_ref()
-                .and_then(|code| {
-                    code.disassemble_from(origin_pc, self.debug_info.as_ref())
-                        .ok()
-                })
-                .unwrap_or_default();
             let step_out_target = (kind == StepKind::Out)
                 .then(|| {
                     if self
@@ -425,17 +443,31 @@ impl ProbeWorker {
                     {
                         return None;
                     }
-                    let instruction_set = self.program_code.as_ref()?.instruction_set;
+                    // Skip hardware-accelerated Step Out across exception frames
+                    // where the stacked PC is an exact return address rather than
+                    // a `bl` call-site requiring `+2`.
+                    if self
+                        .stack_frames
+                        .iter()
+                        .skip(1)
+                        .take_while(|frame| frame.is_inlined || is_exception_frame(frame))
+                        .any(is_exception_frame)
+                    {
+                        return None;
+                    }
+                    let instruction_set = runtime_isa
+                        .or_else(|| self.program_code.as_ref().map(|c| c.instruction_set))?;
                     self.stack_frames
                         .iter()
                         .skip(1)
                         .find(|frame| !frame.is_inlined)
+                        .filter(|frame| !is_exception_frame(frame))
                         .and_then(|frame| register_value_u64(frame.pc))
                         .and_then(|pc| unwind_caller_resume_address(pc, instruction_set))
                         .filter(|target| {
                             self.program_code
                                 .as_ref()
-                                .is_some_and(|code| code.contains_address(*target))
+                                .is_some_and(|code| code.contains_address(*target, runtime_isa))
                         })
                 })
                 .flatten();
@@ -444,10 +476,6 @@ impl ProbeWorker {
                     .debug_info
                     .as_ref()
                     .ok_or_else(|| "请先加载 ELF 调试信息".to_owned())?;
-                let core = self
-                    .probe
-                    .core_mut()
-                    .map_err(|error| format!("获取核心失败: {error}"))?;
                 single_step_source(
                     core,
                     debug_info,
@@ -455,40 +483,47 @@ impl ProbeWorker {
                     SourceStepPlan {
                         kind,
                         origin_pc,
-                        instructions: &source_instructions,
+                        program_code: self.program_code.as_ref(),
                         step_out_target,
+                        force_mask_primask: self.debug_settings.force_mask_primask,
                     },
                     &mut step_method,
                 )
             })();
             self.last_step_method = Some(step_method);
-            let restore_breakpoints = self.restore_user_breakpoints(&installed_breakpoints);
+            let restore_breakpoints = self.restore_user_breakpoints(core, &installed_breakpoints);
             match (step_result, restore_breakpoints) {
                 (Ok(result), Ok(())) => result,
-                (Err(error), Ok(())) => return Err(self.refresh_after_step_error(error)),
-                (Ok(_), Err(error)) => return Err(self.refresh_after_step_error(error)),
+                (Err(error), Ok(())) => return Err(self.refresh_after_step_error(core, error)),
+                (Ok(_), Err(error)) => return Err(self.refresh_after_step_error(core, error)),
                 (Err(step_error), Err(restore_error)) => {
-                    return Err(
-                        self.refresh_after_step_error(format!("{step_error}；{restore_error}"))
-                    );
+                    return Err(self
+                        .refresh_after_step_error(core, format!("{step_error}；{restore_error}")));
                 }
             }
         };
         if kind != StepKind::Instruction
             && status.is_halted()
-            && normalize_code_address(actual_pc) == normalize_code_address(origin_pc)
+            && normalize_code_address_for_isa(actual_pc, target_isa)
+                == normalize_code_address_for_isa(origin_pc, target_isa)
         {
-            return Err(format!(
-                "源码单步没有找到可靠的下一落点，目标仍停在 0x{actual_pc:08X}；请使用指令步进"
+            return Err(self.refresh_after_step_error(
+                core,
+                format!(
+                    "源码单步没有找到可靠的下一落点，目标仍停在 0x{actual_pc:08X}；请使用指令步进"
+                ),
             ));
         }
         self.target_state = target_state(status);
         if self.target_state.is_halted() {
+            let normalized_actual = normalize_code_address_for_isa(actual_pc, target_isa);
             let hit_user_breakpoint = self.breakpoints.values().any(|breakpoint| {
                 breakpoint.enabled
                     && breakpoint.verified
-                    && breakpoint.address.map(normalize_code_address)
-                        == Some(normalize_code_address(actual_pc))
+                    && breakpoint
+                        .address
+                        .map(|addr| normalize_code_address_for_isa(addr, target_isa))
+                        == Some(normalized_actual)
             });
             if let CoreStatus::Halted(reason) = status
                 && matches!(
@@ -510,7 +545,7 @@ impl ProbeWorker {
             }
             self.running.store(false, Ordering::Release);
             self.stop_id = self.stop_id.wrapping_add(1);
-            self.refresh_halted_data_at(Some(actual_pc))
+            self.refresh_halted_data_at(core, Some(actual_pc))
         } else {
             self.invalidate_halted_data();
             if self.acquisition_requested.load(Ordering::Acquire)
@@ -530,12 +565,15 @@ impl ProbeWorker {
         }
     }
 
-    /// A cancelled or failed source step may already have changed PC. Refresh
-    /// the real target state before returning the error so the UI never keeps
-    /// stale locals, registers, or a stale stop_id.
-    pub(super) fn refresh_after_step_error(&mut self, error: String) -> String {
+    /// A cancelled or failed source step may already have changed PC or registers.
+    /// Refresh the real target state before returning the error so the UI never
+    /// keeps stale locals, registers, or a stale stop_id.
+    pub(super) fn refresh_after_step_error(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+        error: String,
+    ) -> String {
         let observed = (|| {
-            let core = self.probe.core_mut()?;
             let mut status = core.status()?;
             if !status.is_halted() {
                 core.halt(Duration::from_millis(500))?;
@@ -550,7 +588,7 @@ impl ProbeWorker {
                 self.running.store(false, Ordering::Release);
                 if status.is_halted() {
                     self.stop_id = self.stop_id.wrapping_add(1);
-                    if let Err(refresh_error) = self.refresh_halted_data() {
+                    if let Err(refresh_error) = self.refresh_halted_data(core) {
                         return format!("{error}；刷新实际停止位置失败: {refresh_error}");
                     }
                 } else {
@@ -566,20 +604,16 @@ impl ProbeWorker {
         }
     }
 
-    pub(super) fn suspend_user_breakpoints(&mut self) -> Result<Vec<u64>, String> {
-        let addresses = self
-            .breakpoints
-            .values()
-            .filter(|breakpoint| breakpoint.enabled && breakpoint.verified)
-            .filter_map(|breakpoint| breakpoint.address)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+    pub(super) fn suspend_user_breakpoints(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+    ) -> Result<Vec<u64>, String> {
+        let addresses = self.hw_breakpoints.unique_addresses();
         let mut cleared = Vec::new();
         for address in &addresses {
-            if let Err(error) = self.probe.clear_hw_breakpoint(*address) {
+            if let Err(error) = core.clear_hw_breakpoint(*address) {
                 for cleared_address in &cleared {
-                    let _ = self.probe.set_hw_breakpoint(*cleared_address);
+                    let _ = core.set_hw_breakpoint(*cleared_address);
                 }
                 return Err(format!(
                     "源码步进前暂时卸载用户断点 0x{address:08X} 失败: {error}"
@@ -590,11 +624,16 @@ impl ProbeWorker {
         Ok(addresses)
     }
 
-    pub(super) fn restore_user_breakpoints(&mut self, addresses: &[u64]) -> Result<(), String> {
+    pub(super) fn restore_user_breakpoints(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+        addresses: &[u64],
+    ) -> Result<(), String> {
         let mut errors = Vec::new();
         for address in addresses {
-            if let Err(error) = self.probe.set_hw_breakpoint(*address) {
+            if let Err(error) = core.set_hw_breakpoint(*address) {
                 errors.push(format!("0x{address:08X}: {error}"));
+                self.hw_breakpoints.remove_address_tracking(*address);
                 for breakpoint in self.breakpoints.values_mut() {
                     if breakpoint.address == Some(*address) {
                         breakpoint.verified = false;

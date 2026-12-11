@@ -45,6 +45,14 @@ impl MemRW3App {
         }
     }
 
+    pub fn request_probe_list(&mut self) {
+        self.probe_settings.mark_loading();
+        if let Err(error) = self.probe_worker.send(ProbeCommand::ListProbes) {
+            self.probe_settings.set_probes(Vec::new());
+            self.show_plugin_toast(ToastLevel::Error, error);
+        }
+    }
+
     pub fn sync_reset(&mut self) {
         if let Err(error) = self.probe_worker.send(ProbeCommand::Reset) {
             self.show_plugin_toast(ToastLevel::Error, error);
@@ -62,6 +70,9 @@ impl MemRW3App {
     pub(super) fn poll_probe_events(&mut self) {
         while let Ok(event) = self.probe_worker.event_receiver.try_recv() {
             match event {
+                ProbeEvent::ProbesListed(probes) => {
+                    self.probe_settings.set_probes(probes);
+                }
                 ProbeEvent::ConnectFinished {
                     connected,
                     chip_name,

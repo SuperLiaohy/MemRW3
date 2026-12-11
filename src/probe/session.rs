@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::model::{
-    LatestValue, ProbeSelector, RegisterReadRequest, RegisterWidth, RingBuffer, WireProtocol,
+    LatestValue, ProbeDescriptor, ProbeSelector, RegisterReadRequest, RegisterWidth, RingBuffer,
+    WireProtocol,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FirmwareImageKind {
+pub(crate) enum FirmwareImageKind {
     Elf,
     Hex,
     Bin,
@@ -16,7 +17,7 @@ enum FirmwareImageKind {
 }
 
 impl FirmwareImageKind {
-    fn from_path(path: &Path) -> Result<Self, String> {
+    pub(crate) fn from_path(path: &Path) -> Result<Self, String> {
         let extension = path
             .extension()
             .and_then(|extension| extension.to_str())
@@ -35,6 +36,7 @@ impl FirmwareImageKind {
 
 /// A single 32-bit aligned probe read slot.
 /// Deduplicated: multiple variables may share the same address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcqSlot {
     pub address: u64,
     pub needed_for_latest: bool,
@@ -52,318 +54,92 @@ pub struct VarSlotMapping {
     pub latest_enabled: bool,
 }
 
-/// Probe state owned and constructed by `ProbeWorker` on its dedicated thread.
-pub struct ProbeSession {
-    /// Long-lived view used by the acquisition hot path.
+/// Validated acquisition schedule pairing deduplicated 32-bit read slots with
+/// per-variable assembly mappings.
+#[derive(Default)]
+pub struct AcqPlan {
+    slots: Vec<AcqSlot>,
+    slot_values: Vec<[u8; 4]>,
+    var_mappings: Vec<VarSlotMapping>,
+    has_latest_slots: bool,
+}
+
+impl AcqPlan {
+    pub fn new(slots: Vec<AcqSlot>, var_mappings: Vec<VarSlotMapping>) -> Result<Self, String> {
+        for mapping in &var_mappings {
+            if mapping.byte_offset > 3 {
+                return Err(format!("非法采集字节偏移: {}", mapping.byte_offset));
+            }
+            for &slot_index in &mapping.slot_indices {
+                let Some(slot) = slots.get(slot_index) else {
+                    return Err(format!(
+                        "采集槽位索引 {slot_index} 越界（共 {} 个槽位）",
+                        slots.len()
+                    ));
+                };
+                if mapping.latest_enabled && !slot.needed_for_latest {
+                    return Err(format!(
+                        "Latest 映射引用的槽位 {slot_index} 未标记 needed_for_latest"
+                    ));
+                }
+            }
+        }
+        let has_latest_slots = slots.iter().any(|slot| slot.needed_for_latest);
+        let slot_values = vec![[0; 4]; slots.len()];
+        Ok(Self {
+            slots,
+            slot_values,
+            var_mappings,
+            has_latest_slots,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn has_latest_slots(&self) -> bool {
+        self.has_latest_slots
+    }
+
+    /// Two-phase acquisition using a live borrowed `Core`:
+    /// 1. Read all required 32-bit slots into the reusable `slot_values` array.
+    /// 2. Assemble per-variable values from slots and push to stream / latest sinks.
     ///
-    /// This field must be dropped before `session`; see `ensure_core` for the
-    /// safety invariant behind the extended lifetime.
-    cached_core: Option<Core<'static>>,
-    session: Option<Box<Session>>,
-    pub connected: bool,
-    pub chip_name: String,
-    pub protocol: WireProtocol,
-    pub speed_khz: u32,
-    pub selected_probe: Option<ProbeSelector>,
-    pub last_error: Option<String>,
-    /// Deduplicated 32-bit aligned read slots.
-    pub slots: Vec<AcqSlot>,
-    /// Reused on every acquisition cycle; indexed by `VarSlotMapping::slot_indices`.
-    pub slot_values: Vec<[u8; 4]>,
-    /// Per-variable mapping: slots → lock-free ring buffer.
-    pub var_mappings: Vec<VarSlotMapping>,
-    pub timer: Instant,
-}
-
-impl Default for ProbeSession {
-    fn default() -> Self {
-        Self {
-            cached_core: None,
-            session: None,
-            connected: false,
-            chip_name: "STM32F407VG".into(),
-            protocol: WireProtocol::Swd,
-            speed_khz: 10000,
-            selected_probe: None,
-            last_error: None,
-            slots: Vec::new(),
-            slot_values: Vec::new(),
-            var_mappings: Vec::new(),
-            timer: Instant::now(),
+    /// Returns `Ok(true)` only when at least one probe read actually succeeded,
+    /// and `Ok(false)` when no probe I/O was needed (e.g. halted target with
+    /// stream-only slots).
+    pub fn acquire(
+        &mut self,
+        core: &mut Core<'_>,
+        timer: &Instant,
+        publish_stream: bool,
+    ) -> Result<bool, String> {
+        if self.slots.is_empty() || (!publish_stream && !self.has_latest_slots) {
+            return Ok(false);
         }
-    }
-}
-
-impl ProbeSession {
-    fn ensure_core(&mut self) -> Result<(), probe_rs::Error> {
-        if self.cached_core.is_some() {
-            return Ok(());
-        }
-
-        let session = self
-            .session
-            .as_deref_mut()
-            .ok_or_else(|| probe_rs::Error::Other("Probe 会话不可用，请重新连接".to_owned()))?;
-        let core = session.core(0)?;
-
-        // SAFETY: `session` lives in a private `Box`, so its address does not
-        // change when `ProbeSession` moves. Every path that replaces, drops, or
-        // exclusively borrows the Session clears `cached_core` first, and the
-        // field order drops `cached_core` before `session`. All core access is
-        // routed through this single cached handle, so no competing Core or
-        // mutable Session borrow exists while it is present.
-        self.cached_core = Some(unsafe { std::mem::transmute::<Core<'_>, Core<'static>>(core) });
-        Ok(())
-    }
-
-    pub(crate) fn core_mut(&mut self) -> Result<&mut Core<'static>, probe_rs::Error> {
-        self.ensure_core()?;
-        Ok(self.cached_core.as_mut().expect("core was initialized"))
-    }
-
-    fn invalidate_core(&mut self) {
-        self.cached_core = None;
-    }
-
-    pub fn breakpoint_capacity(&mut self) -> Result<u32, probe_rs::Error> {
-        self.core_mut()?.available_breakpoint_units()
-    }
-
-    pub fn set_hw_breakpoint(&mut self, address: u64) -> Result<(), probe_rs::Error> {
-        self.core_mut()?.set_hw_breakpoint(address)
-    }
-
-    pub fn clear_hw_breakpoint(&mut self, address: u64) -> Result<(), probe_rs::Error> {
-        self.core_mut()?.clear_hw_breakpoint(address)
-    }
-
-    pub fn connect(&mut self) -> bool {
-        self.invalidate_core();
-        self.session = None;
-        self.connected = false;
-        self.last_error = None;
-        let protocol = Some(self.protocol.as_probe_rs());
-
-        // 1. 枚举当前所有连入的调试器
-        let lister = probe_rs::probe::list::Lister::new();
-        let probes = lister.list_all();
-
-        if probes.is_empty() {
-            self.last_error = Some("连接失败: 未检测到任何调试器".to_string());
-            return false;
-        }
-
-        let target_probe_info = if let Some(target_selector) = &self.selected_probe {
-            match probes
-                .into_iter()
-                .find(|probe| target_selector.matches_probe_info(probe))
-            {
-                Some(probe) => Some(probe),
-                None => {
-                    self.last_error =
-                        Some("连接失败: 找不到指定的调试器（可能已被拔出）".to_string());
-                    return false;
-                }
+        let ts = timer.elapsed().as_secs_f64();
+        let mut performed_read = false;
+        for (index, slot) in self.slots.iter().enumerate() {
+            if !publish_stream && !slot.needed_for_latest {
+                continue;
             }
-        } else {
-            None
-        };
-
-        if let Some(probe_info) = target_probe_info {
-            match probe_info.open() {
-                Ok(mut probe) => {
-                    // 4. 先在 probe 层级设置协议和速率，然后再 Attach
-                    if let Some(proto) = protocol {
-                        if let Err(e) = probe.select_protocol(proto) {
-                            self.last_error = Some(format!("协议设置失败: {e}"));
-                            return false;
-                        }
-                    }
-
-                    if let Err(e) = probe.set_speed(self.speed_khz) {
-                        self.last_error = Some(format!("速率设置失败: {e}"));
-                        return false;
-                    }
-
-                    // 5. 将配置好的 Probe Attach 到指定芯片
-                    match probe.attach(self.chip_name.clone(), Default::default()) {
-                        Ok(session) => {
-                            self.session = Some(Box::new(session));
-                            self.connected = true;
-                            true
-                        }
-                        Err(e) => {
-                            self.last_error = Some(format!("连接芯片失败: {e}"));
-                            false
-                        }
-                    }
+            match core.read_word_32(slot.address) {
+                Ok(value) => {
+                    self.slot_values[index] = value.to_le_bytes();
+                    performed_read = true;
                 }
-                Err(e) => {
-                    self.last_error = Some(format!("打开调试器失败: {e}, 请多次尝试或检查连接"));
-                    false
-                }
-            }
-        } else {
-            let config = probe_rs::SessionConfig {
-                speed: Some(self.speed_khz),
-                protocol,
-                ..Default::default()
-            };
-            match Session::auto_attach(&self.chip_name, config) {
-                Ok(session) => {
-                    self.session = Some(Box::new(session));
-                    self.connected = true;
-                    true
-                }
-                Err(e) => {
-                    self.last_error = Some(format!("连接失败: {e}, 请多次尝试或检查连接"));
-                    false
+                Err(error) => {
+                    return Err(format!("读取 {:#010x} 失败: {error}", slot.address));
                 }
             }
         }
-    }
-
-    pub fn disconnect(&mut self) {
-        self.invalidate_core();
-        self.session = None;
-        self.connected = false;
-    }
-
-    pub fn reset_target_result(&mut self) -> Result<(), probe_rs::Error> {
-        self.last_error = None;
-        match self.core_mut().and_then(|core| core.reset()) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                self.last_error = Some(format!("复位失败: {e}"));
-                Err(e)
-            }
-        }
-    }
-
-    pub fn flash_firmware(&mut self, path: &Path) -> Result<(), String> {
-        if !self.connected {
-            return Err("请先连接目标设备".to_owned());
-        }
-
-        let image_kind = FirmwareImageKind::from_path(path)?;
-        self.last_error = None;
-        self.invalidate_core();
-
-        let result: Result<(), String> = (|| {
-            let session = self
-                .session
-                .as_deref_mut()
-                .ok_or_else(|| "Probe 会话不可用，请重新连接".to_owned())?;
-            let format = match image_kind {
-                FirmwareImageKind::Elf => probe_rs::flashing::Format::Elf(Default::default()),
-                FirmwareImageKind::Hex => probe_rs::flashing::Format::Hex,
-                FirmwareImageKind::Uf2 => probe_rs::flashing::Format::Uf2,
-                FirmwareImageKind::Bin => {
-                    let base_address = session
-                        .target()
-                        .memory_map
-                        .iter()
-                        .filter_map(|region| region.as_nvm_region())
-                        .find(|region| region.is_boot_memory() && !region.is_alias)
-                        .or_else(|| {
-                            session
-                                .target()
-                                .memory_map
-                                .iter()
-                                .filter_map(|region| region.as_nvm_region())
-                                .find(|region| !region.is_alias)
-                        })
-                        .map(|region| region.range.start)
-                        .ok_or_else(|| {
-                            "目标芯片没有可用的 NVM 区域，无法确定 BIN 基址".to_owned()
-                        })?;
-                    probe_rs::flashing::Format::Bin(probe_rs::flashing::BinOptions {
-                        base_address: Some(base_address),
-                        skip: 0,
-                    })
-                }
-            };
-
-            let mut options = probe_rs::flashing::DownloadOptions::default();
-            options.verify = true;
-            probe_rs::flashing::download_file_with_options(session, path, format, options)
-                .map_err(|error| format!("烧录失败: {error}"))?;
-
-            session
-                .core(0)
-                .and_then(|mut core| core.reset())
-                .map_err(|error| format!("固件已写入，但复位目标失败: {error}"))?;
-            Ok(())
-        })();
-
-        if let Err(error) = &result {
-            self.last_error = Some(error.clone());
-        }
-        result
-    }
-
-    /// Calculate the set of 32-bit aligned addresses covering [address, address+size).
-    /// Size is capped at 8 (max ProbeSession::val capacity).
-    pub fn slot_addresses(address: u64, size: u32) -> Vec<u64> {
-        let end = address.saturating_add((size as u64).min(8));
-        let start = address & !3;
-        let mut addrs = Vec::new();
-        let mut a = start;
-        while a < end {
-            addrs.push(a);
-            a = a.wrapping_add(4);
-        }
-        addrs
-    }
-
-    /// Two-phase acquisition:
-    /// 1. Read all 32-bit slots into the reusable `slot_values` array
-    /// 2. Assemble per-variable values from slots → push to the ring buffer
-    pub fn acquire_from_slots(&mut self) -> Result<(), String> {
-        self.acquire_from_slots_mode(true)
-    }
-
-    pub fn acquire_latest_from_slots(&mut self) -> Result<(), String> {
-        self.acquire_from_slots_mode(false)
-    }
-
-    fn acquire_from_slots_mode(&mut self, publish_stream: bool) -> Result<(), String> {
-        if !self.connected || self.slots.is_empty() {
-            return Ok(());
-        }
-        let ts = self.timer.elapsed().as_secs_f64();
-        if let Err(error) = self.ensure_core() {
-            let message = format!("获取核心失败: {error}");
-            self.last_error = Some(message.clone());
-            return Err(message);
-        }
-
-        let core = self.cached_core.as_mut().expect("core was initialized");
-        let read_result: Result<(), String> = (|| {
-            self.slot_values.resize(self.slots.len(), [0; 4]);
-            for (index, slot) in self.slots.iter().enumerate() {
-                if !publish_stream && !slot.needed_for_latest {
-                    continue;
-                }
-                match core.read_word_32(slot.address) {
-                    Ok(v) => {
-                        self.slot_values[index] = v.to_le_bytes();
-                    }
-                    Err(e) => {
-                        return Err(format!("读取 {:#010x} 失败: {e}", slot.address));
-                    }
-                }
-            }
-            Ok(())
-        })();
-        if let Err(message) = read_result {
-            self.invalidate_core();
-            self.last_error = Some(message.clone());
-            return Err(message);
+        if !performed_read {
+            return Ok(false);
         }
 
         for mapping in &self.var_mappings {
-            if !(mapping.latest_enabled || publish_stream && mapping.stream_enabled) {
+            if !(mapping.latest_enabled || (publish_stream && mapping.stream_enabled)) {
                 continue;
             }
             let mut val = [0u8; 8];
@@ -386,34 +162,186 @@ impl ProbeSession {
                 }
             }
             if publish_stream && mapping.stream_enabled {
-                mapping.incoming.push((ts, val));
+                let _ = mapping.incoming.push((ts, val));
             }
             if mapping.latest_enabled {
                 mapping.latest.store(val);
             }
         }
+        Ok(true)
+    }
+}
+
+/// Probe connection settings, acquisition schedule, and stateless hardware
+/// primitives owned by `ProbeWorker` on its dedicated thread.
+///
+/// The active `probe_rs::Session` and its borrowed `Core<'_>` live on the
+/// worker loop's call stack instead of inside a self-referential struct, so
+/// this module contains zero `unsafe` code.
+pub struct ProbeSession {
+    pub chip_name: String,
+    pub protocol: WireProtocol,
+    pub speed_khz: u32,
+    pub selected_probe: Option<ProbeSelector>,
+    acq_plan: AcqPlan,
+    pub timer: Instant,
+}
+
+impl Default for ProbeSession {
+    fn default() -> Self {
+        Self {
+            chip_name: "STM32F407VG".into(),
+            protocol: WireProtocol::Swd,
+            speed_khz: 10000,
+            selected_probe: None,
+            acq_plan: AcqPlan::default(),
+            timer: Instant::now(),
+        }
+    }
+}
+
+impl ProbeSession {
+    pub fn list_probes() -> Vec<ProbeDescriptor> {
+        probe_rs::probe::list::Lister::new()
+            .list_all()
+            .iter()
+            .map(ProbeDescriptor::from_probe_info)
+            .collect()
+    }
+
+    pub fn set_acq_plan(&mut self, plan: AcqPlan) {
+        self.acq_plan = plan;
+    }
+
+    pub fn slots_empty(&self) -> bool {
+        self.acq_plan.is_empty()
+    }
+
+    pub fn has_latest_slots(&self) -> bool {
+        self.acq_plan.has_latest_slots()
+    }
+
+    pub fn acquire_from_slots(&mut self, core: &mut Core<'_>) -> Result<bool, String> {
+        self.acq_plan.acquire(core, &self.timer, true)
+    }
+
+    pub fn acquire_latest_from_slots(&mut self, core: &mut Core<'_>) -> Result<bool, String> {
+        self.acq_plan.acquire(core, &self.timer, false)
+    }
+
+    pub fn connect(&self) -> Result<Session, String> {
+        let protocol = Some(self.protocol.as_probe_rs());
+
+        if let Some(target_selector) = &self.selected_probe {
+            let lister = probe_rs::probe::list::Lister::new();
+            let probes = lister.list_all();
+            if probes.is_empty() {
+                return Err("连接失败: 未检测到任何调试器".to_owned());
+            }
+            let probe_info = probes
+                .into_iter()
+                .find(|probe| target_selector.matches_probe_info(probe))
+                .ok_or_else(|| "连接失败: 找不到指定的调试器（可能已被拔出）".to_owned())?;
+            let mut probe = probe_info
+                .open()
+                .map_err(|error| format!("打开调试器失败: {error}, 请多次尝试或检查连接"))?;
+            if let Some(proto) = protocol {
+                probe
+                    .select_protocol(proto)
+                    .map_err(|error| format!("协议设置失败: {error}"))?;
+            }
+            probe
+                .set_speed(self.speed_khz)
+                .map_err(|error| format!("速率设置失败: {error}"))?;
+            probe
+                .attach(self.chip_name.clone(), Default::default())
+                .map_err(|error| format!("连接芯片失败: {error}"))
+        } else {
+            let config = probe_rs::SessionConfig {
+                speed: Some(self.speed_khz),
+                protocol,
+                ..Default::default()
+            };
+            Session::auto_attach(&self.chip_name, config)
+                .map_err(|error| format!("连接失败: {error}, 请多次尝试或检查连接"))
+        }
+    }
+
+    pub fn flash_firmware(session: &mut Session, path: &Path) -> Result<(), String> {
+        let image_kind = FirmwareImageKind::from_path(path)?;
+        let format = match image_kind {
+            FirmwareImageKind::Elf => probe_rs::flashing::Format::Elf(Default::default()),
+            FirmwareImageKind::Hex => probe_rs::flashing::Format::Hex,
+            FirmwareImageKind::Uf2 => probe_rs::flashing::Format::Uf2,
+            FirmwareImageKind::Bin => {
+                let base_address = session
+                    .target()
+                    .memory_map
+                    .iter()
+                    .filter_map(|region| region.as_nvm_region())
+                    .find(|region| region.is_boot_memory() && !region.is_alias)
+                    .or_else(|| {
+                        session
+                            .target()
+                            .memory_map
+                            .iter()
+                            .filter_map(|region| region.as_nvm_region())
+                            .find(|region| !region.is_alias)
+                    })
+                    .map(|region| region.range.start)
+                    .ok_or_else(|| "目标芯片没有可用的 NVM 区域，无法确定 BIN 基址".to_owned())?;
+                probe_rs::flashing::Format::Bin(probe_rs::flashing::BinOptions {
+                    base_address: Some(base_address),
+                    skip: 0,
+                })
+            }
+        };
+
+        let mut options = probe_rs::flashing::DownloadOptions::default();
+        options.verify = true;
+        probe_rs::flashing::download_file_with_options(session, path, format, options)
+            .map_err(|error| format!("烧录失败: {error}"))?;
+
+        session
+            .core(0)
+            .and_then(|mut core| core.reset())
+            .map_err(|error| format!("固件已写入，但复位目标失败: {error}"))?;
         Ok(())
     }
 
-    /// Perform a read-only core status request to verify that the physical link is alive.
-    pub fn check_link(&mut self) -> Result<(), String> {
-        if !self.connected {
-            return Err("Probe 未连接".to_owned());
+    /// Calculate the set of 32-bit aligned addresses covering `[address, address + size)`.
+    /// Size is capped at 8 bytes (the maximum pooled scalar width).
+    pub fn slot_addresses(address: u64, size: u32) -> Vec<u64> {
+        let clamped_size = u64::from(size.min(8));
+        if clamped_size == 0 {
+            return Vec::new();
         }
-        self.core_mut()
-            .map_err(|error| format!("获取核心失败: {error}"))?
-            .status()
+        let end = address.saturating_add(clamped_size);
+        let mut addrs = Vec::new();
+        let mut current = address & !3;
+        while current < end {
+            addrs.push(current);
+            match current.checked_add(4) {
+                Some(next) => current = next,
+                None => break,
+            }
+        }
+        addrs
+    }
+
+    /// Perform a read-only core status request to verify that the physical link is alive.
+    pub fn check_link(core: &mut Core<'_>) -> Result<(), String> {
+        core.status()
             .map(|_| ())
             .map_err(|error| format!("Probe 链路检测失败: {error}"))
     }
 
-    pub fn write_value_result(
-        &mut self,
+    pub fn write_value(
+        core: &mut Core<'_>,
         addr: u64,
         size: u32,
         value: u64,
     ) -> Result<(), probe_rs::Error> {
-        let core = self.core_mut()?;
         match size {
             1 => core.write_word_8(addr, value as u8),
             2 => core.write_word_16(addr, value as u16),
@@ -426,20 +354,9 @@ impl ProbeSession {
     /// Read a group of SVD registers while holding one probe core handle.
     /// Individual failures are returned without cancelling the remaining reads.
     pub fn read_registers(
-        &mut self,
+        core: &mut Core<'_>,
         requests: &[RegisterReadRequest],
     ) -> Vec<(u64, Result<u64, String>)> {
-        let core = match self.core_mut() {
-            Ok(core) => core,
-            Err(error) => {
-                let error = format!("获取核心失败: {error}");
-                return requests
-                    .iter()
-                    .map(|request| (request.id, Err(error.clone())))
-                    .collect();
-            }
-        };
-
         requests
             .iter()
             .map(|request| {
@@ -461,8 +378,11 @@ impl ProbeSession {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Arc;
 
-    use super::FirmwareImageKind;
+    use crate::model::{LatestValue, RingBuffer};
+
+    use super::{AcqPlan, AcqSlot, FirmwareImageKind, ProbeSession, VarSlotMapping};
 
     #[test]
     fn detects_supported_firmware_formats_case_insensitively() {
@@ -487,5 +407,53 @@ mod tests {
             Ok(FirmwareImageKind::Uf2)
         );
         assert!(FirmwareImageKind::from_path(Path::new("firmware.txt")).is_err());
+    }
+
+    #[test]
+    fn slot_addresses_handles_zero_size_and_high_addresses_without_wrapping() {
+        assert!(ProbeSession::slot_addresses(0x2000_0001, 0).is_empty());
+        assert_eq!(
+            ProbeSession::slot_addresses(0x2000_0003, 4),
+            vec![0x2000_0000, 0x2000_0004]
+        );
+        assert_eq!(
+            ProbeSession::slot_addresses(u64::MAX - 2, 4),
+            vec![u64::MAX - 3]
+        );
+    }
+
+    #[test]
+    fn acq_plan_validates_slot_indices_and_latest_flags() {
+        let valid_mapping = || VarSlotMapping {
+            slot_indices: vec![0],
+            size: 4,
+            byte_offset: 0,
+            incoming: Arc::new(RingBuffer::new()),
+            latest: Arc::new(LatestValue::default()),
+            stream_enabled: true,
+            latest_enabled: true,
+        };
+
+        assert!(AcqPlan::new(Vec::new(), vec![valid_mapping()]).is_err());
+        assert!(
+            AcqPlan::new(
+                vec![AcqSlot {
+                    address: 0x2000_0000,
+                    needed_for_latest: false,
+                }],
+                vec![valid_mapping()],
+            )
+            .is_err()
+        );
+        let plan = AcqPlan::new(
+            vec![AcqSlot {
+                address: 0x2000_0000,
+                needed_for_latest: true,
+            }],
+            vec![valid_mapping()],
+        )
+        .expect("valid acquisition plan");
+        assert!(plan.has_latest_slots());
+        assert!(!plan.is_empty());
     }
 }

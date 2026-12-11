@@ -13,6 +13,24 @@ pub(super) struct CodeSection {
     bytes: Vec<u8>,
 }
 
+/// Structured machine-code metadata produced directly from Capstone without
+/// round-tripping through UI display strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DecodedInstruction {
+    pub(super) address: u64,
+    pub(super) raw_bytes: Vec<u8>,
+    pub(super) is_call: bool,
+}
+
+impl DecodedInstruction {
+    pub(super) fn fallthrough_address(&self, isa: Option<TargetIsa>) -> Option<u64> {
+        let len = u64::try_from(self.raw_bytes.len()).ok()?;
+        (len > 0)
+            .then(|| normalize_code_address_for_isa(self.address, isa).checked_add(len))
+            .flatten()
+    }
+}
+
 impl ProgramCode {
     pub(super) fn load(path: &std::path::Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|error| format!("读取 ELF 失败: {error}"))?;
@@ -46,22 +64,34 @@ impl ProgramCode {
         })
     }
 
+    pub(super) fn effective_isa(&self, runtime_isa: Option<InstructionSet>) -> InstructionSet {
+        runtime_isa.unwrap_or(self.instruction_set)
+    }
+
     pub(super) fn disassemble(
         &self,
         around: Option<u64>,
         debug_info: Option<&DebugInfo>,
+        runtime_isa: Option<InstructionSet>,
     ) -> Result<Vec<InstructionView>, String> {
-        let normalized = around.map(normalize_code_address);
-        let section = normalized
-            .and_then(|address| {
-                self.sections.iter().find(|section| {
+        let instruction_set = self.effective_isa(runtime_isa);
+        let target_isa = Some(TargetIsa::from_probe_rs(instruction_set));
+        let normalized = around.map(|address| normalize_code_address_for_isa(address, target_isa));
+        let section = match normalized {
+            Some(address) => self
+                .sections
+                .iter()
+                .find(|section| {
                     address >= section.address
                         && address < section.address.saturating_add(section.bytes.len() as u64)
                 })
-            })
-            .or_else(|| self.sections.first())
-            .ok_or_else(|| "ELF 中没有可反汇编的代码段".to_owned())?;
-        let alignment = u64::from(self.instruction_set.get_minimum_instruction_size());
+                .ok_or_else(|| format!("地址 0x{address:08X} 不在 ELF 可执行代码段内"))?,
+            None => self
+                .sections
+                .first()
+                .ok_or_else(|| "ELF 中没有可反汇编的代码段".to_owned())?,
+        };
+        let alignment = u64::from(instruction_set.get_minimum_instruction_size()).max(1);
         let requested_start = normalized
             .unwrap_or(section.address)
             .saturating_sub(64)
@@ -71,52 +101,80 @@ impl ProgramCode {
             .unwrap_or_default()
             .min(section.bytes.len());
         let end = offset.saturating_add(512).min(section.bytes.len());
-        disassemble_bytes(
-            self.instruction_set,
+        let mut decoded = disassemble_bytes(
+            instruction_set,
             self.little_endian,
             start,
             &section.bytes[offset..end],
             debug_info,
             160,
-        )
+        )?;
+        // Variable-length ISAs (Thumb-2 / RV32C) can desynchronize when backing
+        // up by a fixed 64 bytes into the second halfword of a 32-bit opcode.
+        // If `normalized` did not land on an instruction boundary, re-decode
+        // cleanly forward from `normalized` and splice onto the prefix before it.
+        if let Some(target_pc) = normalized
+            && !decoded
+                .iter()
+                .any(|instruction| instruction.address == target_pc)
+            && let Ok(anchor_offset) = usize::try_from(target_pc.saturating_sub(section.address))
+            && anchor_offset < section.bytes.len()
+        {
+            let anchor_end = anchor_offset.saturating_add(448).min(section.bytes.len());
+            if let Ok(tail) = disassemble_bytes(
+                instruction_set,
+                self.little_endian,
+                target_pc,
+                &section.bytes[anchor_offset..anchor_end],
+                debug_info,
+                160,
+            ) {
+                decoded.retain(|instruction| instruction.address < target_pc);
+                decoded.extend(tail);
+                decoded.truncate(160);
+            }
+        }
+        Ok(decoded)
     }
 
-    pub(super) fn contains_address(&self, address: u64) -> bool {
-        let address = normalize_code_address(address);
+    pub(super) fn contains_address(
+        &self,
+        address: u64,
+        runtime_isa: Option<InstructionSet>,
+    ) -> bool {
+        let isa = Some(TargetIsa::from_probe_rs(self.effective_isa(runtime_isa)));
+        let address = normalize_code_address_for_isa(address, isa);
         self.sections.iter().any(|section| {
             address >= section.address
                 && address < section.address.saturating_add(section.bytes.len() as u64)
         })
     }
 
-    /// Decode forward from a known PC boundary for source-step call detection.
-    /// This avoids starting in the second half of a 32-bit Thumb instruction.
-    pub(super) fn disassemble_from(
+    /// Decode a single instruction directly at a known PC boundary for
+    /// hardware-accelerated Step Over call detection without relying on display
+    /// strings or a fixed forward window.
+    pub(super) fn decode_instruction_at(
         &self,
         address: u64,
-        debug_info: Option<&DebugInfo>,
-    ) -> Result<Vec<InstructionView>, String> {
-        let address = normalize_code_address(address);
-        let section = self
-            .sections
-            .iter()
-            .find(|section| {
-                address >= section.address
-                    && address < section.address.saturating_add(section.bytes.len() as u64)
-            })
-            .ok_or_else(|| format!("PC 0x{address:08X} 不在 ELF 代码段内"))?;
-        let offset = usize::try_from(address.saturating_sub(section.address))
-            .unwrap_or_default()
-            .min(section.bytes.len());
-        let end = offset.saturating_add(512).min(section.bytes.len());
-        disassemble_bytes(
-            self.instruction_set,
+        runtime_isa: Option<InstructionSet>,
+    ) -> Option<DecodedInstruction> {
+        let instruction_set = self.effective_isa(runtime_isa);
+        let isa = Some(TargetIsa::from_probe_rs(instruction_set));
+        let address = normalize_code_address_for_isa(address, isa);
+        let section = self.sections.iter().find(|section| {
+            address >= section.address
+                && address < section.address.saturating_add(section.bytes.len() as u64)
+        })?;
+        let offset = usize::try_from(address.saturating_sub(section.address)).ok()?;
+        let end = offset.saturating_add(16).min(section.bytes.len());
+        decode_single_instruction(
+            instruction_set,
             self.little_endian,
             address,
             &section.bytes[offset..end],
-            debug_info,
-            160,
         )
+        .ok()
+        .flatten()
     }
 }
 
@@ -124,12 +182,14 @@ pub(super) fn disassemble_around_pc(
     core: &mut probe_rs::Core<'_>,
     debug_info: Option<&DebugInfo>,
     pc: u64,
+    little_endian: bool,
 ) -> Result<Vec<InstructionView>, String> {
     let instruction_set = core
         .instruction_set()
         .map_err(|error| format!("读取指令集失败: {error}"))?;
-    let normalized_pc = normalize_code_address(pc);
-    let alignment = u64::from(instruction_set.get_minimum_instruction_size());
+    let isa = Some(TargetIsa::from_probe_rs(instruction_set));
+    let normalized_pc = normalize_code_address_for_isa(pc, isa);
+    let alignment = u64::from(instruction_set.get_minimum_instruction_size()).max(1);
     let region = core
         .memory_regions()
         .find(|region| region.contains(normalized_pc))
@@ -153,7 +213,35 @@ pub(super) fn disassemble_around_pc(
     }
     let mut bytes = vec![0u8; byte_count];
     match core.read(start, &mut bytes) {
-        Ok(()) => disassemble_bytes(instruction_set, true, start, &bytes, debug_info, 64),
+        Ok(()) => {
+            let mut decoded = disassemble_bytes(
+                instruction_set,
+                little_endian,
+                start,
+                &bytes,
+                debug_info,
+                64,
+            )?;
+            if !decoded
+                .iter()
+                .any(|instruction| instruction.address == normalized_pc)
+                && let Ok(anchor) = usize::try_from(normalized_pc.saturating_sub(start))
+                && anchor < bytes.len()
+                && let Ok(tail) = disassemble_bytes(
+                    instruction_set,
+                    little_endian,
+                    normalized_pc,
+                    &bytes[anchor..],
+                    debug_info,
+                    64,
+                )
+            {
+                decoded.retain(|instruction| instruction.address < normalized_pc);
+                decoded.extend(tail);
+                decoded.truncate(64);
+            }
+            Ok(decoded)
+        }
         Err(first_error) => {
             let fallback_start = normalized_pc & !(alignment.saturating_sub(1));
             let fallback_available = region
@@ -173,7 +261,7 @@ pub(super) fn disassemble_around_pc(
             })?;
             disassemble_bytes(
                 instruction_set,
-                true,
+                little_endian,
                 fallback_start,
                 &bytes,
                 debug_info,
@@ -183,14 +271,11 @@ pub(super) fn disassemble_around_pc(
     }
 }
 
-pub(super) fn disassemble_bytes(
+fn build_capstone(
     instruction_set: InstructionSet,
     little_endian: bool,
-    start: u64,
-    bytes: &[u8],
-    debug_info: Option<&DebugInfo>,
-    instruction_limit: usize,
-) -> Result<Vec<InstructionView>, String> {
+    detail: bool,
+) -> Result<capstone::Capstone, String> {
     use capstone::arch;
     use capstone::prelude::*;
 
@@ -204,27 +289,32 @@ pub(super) fn disassemble_bytes(
             .arm()
             .mode(arch::arm::ArchMode::Thumb)
             .endian(endian)
+            .detail(detail)
             .build(),
         InstructionSet::A32 => Capstone::new()
             .arm()
             .mode(arch::arm::ArchMode::Arm)
             .endian(endian)
+            .detail(detail)
             .build(),
         InstructionSet::A64 => Capstone::new()
             .arm64()
             .mode(arch::arm64::ArchMode::Arm)
             .endian(endian)
+            .detail(detail)
             .build(),
         InstructionSet::RV32 => Capstone::new()
             .riscv()
             .mode(arch::riscv::ArchMode::RiscV32)
             .endian(endian)
+            .detail(detail)
             .build(),
         InstructionSet::RV32C => Capstone::new()
             .riscv()
             .mode(arch::riscv::ArchMode::RiscV32)
             .extra_mode(std::iter::once(arch::riscv::ArchExtraMode::RiscVC))
             .endian(endian)
+            .detail(detail)
             .build(),
         InstructionSet::Xtensa => return Err("当前版本暂不支持 Xtensa 反汇编".to_owned()),
     }
@@ -232,6 +322,115 @@ pub(super) fn disassemble_bytes(
     capstone
         .set_skipdata(true)
         .map_err(|error| format!("配置反汇编器失败: {error}"))?;
+    Ok(capstone)
+}
+
+pub(super) fn decode_single_instruction(
+    instruction_set: InstructionSet,
+    little_endian: bool,
+    address: u64,
+    bytes: &[u8],
+) -> Result<Option<DecodedInstruction>, String> {
+    let capstone = build_capstone(instruction_set, little_endian, true)?;
+    let instructions = capstone
+        .disasm_count(bytes, address, 1)
+        .map_err(|error| format!("反汇编单条指令失败: {error}"))?;
+    let Some(instruction) = instructions.first() else {
+        return Ok(None);
+    };
+    let mnemonic = instruction.mnemonic().unwrap_or("");
+    let operands = instruction.op_str().unwrap_or("");
+    let is_call_group = capstone
+        .insn_detail(instruction)
+        .ok()
+        .is_some_and(|detail| {
+            detail
+                .groups()
+                .iter()
+                .any(|group| group.0 == capstone::InsnGroupType::CS_GRP_CALL as u8)
+        });
+    let is_call = is_call_instruction(instruction_set, mnemonic, operands, is_call_group);
+    Ok(Some(DecodedInstruction {
+        address: instruction.address(),
+        raw_bytes: instruction.bytes().to_vec(),
+        is_call,
+    }))
+}
+
+pub(super) fn is_call_instruction(
+    instruction_set: InstructionSet,
+    mnemonic: &str,
+    operands: &str,
+    capstone_call_group: bool,
+) -> bool {
+    let lower = mnemonic.to_ascii_lowercase();
+    match instruction_set {
+        InstructionSet::Thumb2 | InstructionSet::A32 => {
+            if capstone_call_group {
+                return true;
+            }
+            let base = lower.split('.').next().unwrap_or(&lower);
+            // ARM/Thumb branch-with-link (including conditional variants like bleq, blxne, bl.w).
+            base == "bl"
+                || base == "blx"
+                || (base.starts_with("bl") && is_arm_condition_suffix(&base[2..]))
+                || (base.starts_with("blx") && is_arm_condition_suffix(&base[3..]))
+        }
+        InstructionSet::A64 => capstone_call_group || matches!(lower.as_str(), "bl" | "blr"),
+        InstructionSet::RV32 | InstructionSet::RV32C => {
+            if matches!(lower.as_str(), "call" | "c.jal" | "c.jalr") {
+                return true;
+            }
+            if matches!(lower.as_str(), "jal" | "jalr") {
+                // `jal zero, target` (`j`) and `jalr zero, 0(ra)` (`ret`) are jumps/returns, not calls.
+                let first_operand = operands
+                    .split(',')
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let has_explicit_rd = operands.contains(',');
+                if has_explicit_rd {
+                    return !matches!(first_operand, "zero" | "x0");
+                }
+                return true;
+            }
+            capstone_call_group && !matches!(lower.as_str(), "j" | "jr" | "ret" | "c.j" | "c.jr")
+        }
+        InstructionSet::Xtensa => capstone_call_group,
+    }
+}
+
+fn is_arm_condition_suffix(suffix: &str) -> bool {
+    matches!(
+        suffix,
+        "eq" | "ne"
+            | "cs"
+            | "hs"
+            | "cc"
+            | "lo"
+            | "mi"
+            | "pl"
+            | "vs"
+            | "vc"
+            | "hi"
+            | "ls"
+            | "ge"
+            | "lt"
+            | "gt"
+            | "le"
+            | "al"
+    )
+}
+
+pub(super) fn disassemble_bytes(
+    instruction_set: InstructionSet,
+    little_endian: bool,
+    start: u64,
+    bytes: &[u8],
+    debug_info: Option<&DebugInfo>,
+    instruction_limit: usize,
+) -> Result<Vec<InstructionView>, String> {
+    let capstone = build_capstone(instruction_set, little_endian, false)?;
     let instructions = capstone
         .disasm_all(bytes, start)
         .map_err(|error| format!("反汇编失败: {error}"))?;
