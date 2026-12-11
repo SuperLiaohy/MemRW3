@@ -1,34 +1,67 @@
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui::{self, Ui};
+use eframe::egui::{self, RichText, Ui};
 use egui_ltreeview::{Action, NodeBuilder, RowLayout, TreeView, TreeViewBuilder, TreeViewState};
 
 use crate::dwarf::model::{DwarfModel, NodeId};
 use crate::tr;
 use crate::ui::theme;
 use crate::ui::variable_tree_state::{TreeEntryId, VariableTreeState};
+use crate::ui::widgets::{TOOLBAR_BUTTON_HEIGHT, segmented_control};
 
-pub fn vari_tree_ui(ui: &mut Ui, state: &mut VariableTreeState) {
+/// Render the pinned search bar and single scrollable DWARF tree.
+/// Returns `Some(node_id)` when the user activates (double-clicks / presses Enter on) a node.
+pub fn vari_tree_ui(ui: &mut Ui, state: &mut VariableTreeState) -> Option<NodeId> {
+    let prev_mode = state.search_mode;
+
+    // Pinned search & filter bar (never scrolls away)
     ui.horizontal(|ui| {
-        let text_response = ui.add(
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let has_query = !state.search_text.is_empty();
+        let right_controls_w = 54.0 + if has_query { 24.0 } else { 0.0 } + 114.0;
+        let input_w = (ui.available_width() - right_controls_w).max(110.0);
+        let text_response = ui.add_sized(
+            [input_w, TOOLBAR_BUTTON_HEIGHT],
             egui::TextEdit::singleline(&mut state.search_text).hint_text(tr!(
                 "搜索符号或路径，如 s_abc.a / buf[0]",
                 "Search symbol or path, e.g. s_abc.a / buf[0]"
             )),
         );
-        if ui.button(tr!("搜索", "Search")).clicked()
+        if has_query
+            && ui
+                .add_sized([20.0, TOOLBAR_BUTTON_HEIGHT], egui::Button::new("×"))
+                .on_hover_text(tr!("清除搜索", "Clear search"))
+                .clicked()
+        {
+            state.search_text.clear();
+            state.search_mode = false;
+        }
+        if ui
+            .add_sized(
+                [50.0, TOOLBAR_BUTTON_HEIGHT],
+                egui::Button::new(RichText::new(tr!("搜索", "Find")).size(12.0)),
+            )
+            .clicked()
             || (text_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
         {
             state.perform_search();
             state.search_mode = true;
         }
+        let search_tab_label = if state.search_mode && !state.search_results.is_empty() {
+            format!("{} ({})", tr!("结果", "Hit"), state.search_results.len())
+        } else {
+            tr!("结果", "Hit").to_owned()
+        };
+        segmented_control(
+            ui,
+            &mut state.search_mode,
+            &[
+                (false, tr!("全部", "All"), 46.0),
+                (true, search_tab_label.as_str(), 62.0),
+            ],
+        );
     });
 
-    let prev_mode = state.search_mode;
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut state.search_mode, false, tr!("全部", "All"));
-        ui.selectable_value(&mut state.search_mode, true, tr!("搜索", "Search"));
-    });
     if prev_mode && !state.search_mode {
         state.needs_all_reset = true;
     }
@@ -36,39 +69,63 @@ pub fn vari_tree_ui(ui: &mut Ui, state: &mut VariableTreeState) {
     if state.search_mode {
         if state.search_text.trim().is_empty() {
             ui.label(
-                egui::RichText::new(tr!(
-                    "请输入关键字或路径后点击搜索",
-                    "Enter a keyword or path and click Search"
+                RichText::new(tr!(
+                    "请输入关键字或路径后按 Enter 或点击搜索",
+                    "Enter a keyword or path, then press Enter or click Find"
                 ))
+                .size(11.0)
                 .color(theme::muted_text(ui)),
             );
         } else if state.search_results.is_empty() {
             ui.label(
-                egui::RichText::new(tr!("未找到匹配项", "No matching results"))
+                RichText::new(tr!("未找到匹配项", "No matching results"))
+                    .size(11.0)
                     .color(theme::muted_text(ui)),
             );
         }
     }
 
+    ui.add_space(2.0);
     let scroll_target = state.scroll_target_id.take();
-    let viewport_h = ui.available_height();
+    let avail = ui.available_size().max(egui::vec2(1.0, 1.0));
 
     let final_offset = scroll_target.map(|target_id| {
-        let row_h = 24.0;
+        let row_h = 22.0;
         let count_before = state.count_nodes_before(target_id);
-        ((count_before as f32 * row_h) - viewport_h / 2.0 + row_h / 2.0).max(0.0)
+        ((count_before as f32 * row_h) - avail.y / 2.0 + row_h / 2.0).max(0.0)
     });
 
-    let mut scroll_area = egui::ScrollArea::vertical().id_salt("vari_tree_scroll");
+    let mut scroll_area = egui::ScrollArea::both()
+        .id_salt(("vari_tree_scroll", ui.ctx().viewport_id()))
+        .auto_shrink([false, false])
+        .max_width(avail.x)
+        .max_height(avail.y);
     if let Some(offset) = final_offset {
         scroll_area = scroll_area.vertical_scroll_offset(offset);
     }
+    let mut activated_node = None;
     scroll_area.show(ui, |ui| {
-        show_tree(ui, state);
+        ui.set_min_width(ui.available_width());
+        if state.model.cus.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(32.0);
+                ui.label(
+                    RichText::new(tr!(
+                        "请先在上方选择并加载固件 ELF 文件",
+                        "Select and load a firmware ELF file above first."
+                    ))
+                    .size(12.0)
+                    .color(theme::muted_text(ui)),
+                );
+            });
+        } else {
+            activated_node = show_tree(ui, state);
+        }
     });
+    activated_node
 }
 
-fn show_tree(ui: &mut Ui, state: &mut VariableTreeState) {
+fn show_tree(ui: &mut Ui, state: &mut VariableTreeState) -> Option<NodeId> {
     if state.needs_all_reset {
         state.tree_state = TreeViewState::default();
         state.needs_all_reset = false;
@@ -118,14 +175,28 @@ fn show_tree(ui: &mut Ui, state: &mut VariableTreeState) {
             }
         });
 
+    let mut activated = None;
     for action in actions {
-        if let Action::SetSelected(ids) = action {
-            state.selected_node = ids.into_iter().find_map(|entry| match entry {
-                TreeEntryId::Node(id) => Some(id),
-                TreeEntryId::Cu(_) => None,
-            });
+        match action {
+            Action::SetSelected(ids) => {
+                state.selected_node = ids.into_iter().find_map(|entry| match entry {
+                    TreeEntryId::Node(id) => Some(id),
+                    TreeEntryId::Cu(_) => None,
+                });
+            }
+            Action::Activate(activate) => {
+                if let Some(node_id) = activate.selected.into_iter().find_map(|entry| match entry {
+                    TreeEntryId::Node(id) => Some(id),
+                    TreeEntryId::Cu(_) => None,
+                }) {
+                    state.selected_node = Some(node_id);
+                    activated = Some(node_id);
+                }
+            }
+            _ => {}
         }
     }
+    activated
 }
 
 fn build_node_recursive(
@@ -147,11 +218,11 @@ fn build_node_recursive(
     };
 
     let label: egui::WidgetText = if highlight_ids.is_some_and(|h| h.contains(&node_id)) {
-        egui::RichText::new(display_name)
+        RichText::new(display_name)
             .background_color(highlight_bg)
             .into()
     } else {
-        egui::RichText::new(display_name).into()
+        RichText::new(display_name).into()
     };
 
     if node.children.is_empty() {

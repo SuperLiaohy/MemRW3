@@ -10,10 +10,16 @@ use crate::ui::composite_add_dialog::{
     CompositeAddDialog, CompositeAddOutcome, MAX_COMPOSITE_ADD_LEAVES,
 };
 use crate::ui::plugin::{MemRWPlugin, PluginAction, ToastLevel, VariableCandidate};
+use crate::ui::theme;
 use crate::ui::variable_tree_state::{NodeEditConfig, VariableTreeState};
+use crate::ui::widgets::{
+    TOOLBAR_BUTTON_HEIGHT, apply_window_always_on_top, pin_window_button, toolbar_divider,
+    window_level_for,
+};
 
 // Keep the sheet above normal panels while reserving Foreground for Toasts and popups.
 const VARIABLE_TREE_LAYER_ORDER: egui::Order = egui::Order::Middle;
+const BOTTOM_SHEET_HANDLE_HEIGHT: f32 = 20.0;
 
 #[derive(Debug, Clone)]
 struct VariableTreeTarget {
@@ -27,11 +33,12 @@ pub struct VariableTreePanel {
     pub elf_path: String,
     target: Option<VariableTreeTarget>,
     drag_state: Option<(f32, f32)>,
-    height: f32,
+    height: Option<f32>,
     edit_configs: HashMap<NodeId, NodeEditConfig>,
     composite_dialog: Option<CompositeAddDialog>,
     loaded_elf_path: Option<String>,
     program_generation: u64,
+    popout_always_on_top: bool,
 }
 
 impl VariableTreePanel {
@@ -41,11 +48,12 @@ impl VariableTreePanel {
             elf_path: String::new(),
             target: None,
             drag_state: None,
-            height: 250.0,
+            height: None,
             edit_configs: HashMap::new(),
             composite_dialog: None,
             loaded_elf_path: None,
             program_generation: 0,
+            popout_always_on_top: false,
         }
     }
 
@@ -113,24 +121,37 @@ impl VariableTreePanel {
             return;
         }
 
-        let window_width = host_ui.ctx().viewport_rect().width();
-        let window_height = host_ui.ctx().viewport_rect().height();
-        let colors = crate::ui::theme::palette(host_ui);
+        if self.composite_dialog.is_none()
+            && host_ui
+                .ctx()
+                .input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.target = None;
+            self.drag_state = None;
+            return;
+        }
+
+        let viewport_rect = host_ui.ctx().viewport_rect();
+        let window_width = viewport_rect.width();
+        let window_height = viewport_rect.height();
+        let clamped_height = self
+            .height
+            .unwrap_or(window_height * 0.56)
+            .clamp(window_height * 0.30, window_height * 0.85);
+        self.height = Some(clamped_height);
+        let sheet_top = (viewport_rect.bottom() - clamped_height).max(viewport_rect.top());
+        let colors = theme::palette(host_ui);
         let overlay_id = egui::Id::new(("variable_tree_overlay", viewport_id));
         let sheet_id = egui::Id::new(("variable_tree_sheet", viewport_id));
 
         egui::Area::new(overlay_id)
-            .fixed_pos(host_ui.ctx().viewport_rect().min)
+            .fixed_pos(viewport_rect.min)
             .order(VARIABLE_TREE_LAYER_ORDER)
             .show(host_ui.ctx(), |ui| {
                 ui.painter()
-                    .rect_filled(ui.ctx().viewport_rect(), 0.0, colors.modal_overlay);
+                    .rect_filled(viewport_rect, 0.0, colors.modal_overlay);
                 if ui
-                    .interact(
-                        ui.ctx().viewport_rect(),
-                        ui.next_auto_id(),
-                        egui::Sense::click(),
-                    )
+                    .interact(viewport_rect, ui.next_auto_id(), egui::Sense::click())
                     .clicked()
                 {
                     self.target = None;
@@ -138,32 +159,35 @@ impl VariableTreePanel {
             });
 
         egui::Area::new(sheet_id)
-            .anchor(egui::Align2::LEFT_BOTTOM, egui::Vec2::ZERO)
-            .fixed_pos(egui::pos2(0.0, host_ui.ctx().viewport_rect().bottom()))
+            .fixed_pos(egui::pos2(viewport_rect.left(), sheet_top))
             .order(VARIABLE_TREE_LAYER_ORDER)
             .constrain(true)
             .show(host_ui.ctx(), |ui| {
-                ui.set_width(window_width);
+                ui.set_min_size(egui::vec2(window_width, clamped_height));
+                ui.set_max_size(egui::vec2(window_width, clamped_height));
                 egui::Frame::NONE
                     .fill(colors.elevated_bg)
-                    .stroke(crate::ui::theme::panel_stroke(ui))
+                    .stroke(theme::panel_stroke(ui))
                     .corner_radius(egui::CornerRadius {
-                        nw: 16,
-                        ne: 16,
+                        nw: 12,
+                        ne: 12,
                         sw: 0,
                         se: 0,
                     })
                     .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(window_width, clamped_height));
+                        ui.set_max_size(egui::vec2(window_width, clamped_height));
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         let target_height =
-                            bottom_sheet_handle(ui, &mut self.drag_state, self.height);
-                        self.height = target_height.clamp(window_height * 0.3, window_height * 0.8);
-                        ui.set_height(self.height);
+                            bottom_sheet_handle(ui, &mut self.drag_state, clamped_height);
+                        self.height =
+                            Some(target_height.clamp(window_height * 0.30, window_height * 0.85));
                         egui::Frame::NONE
                             .inner_margin(egui::Margin {
-                                left: 14,
-                                right: 14,
-                                top: 26,
-                                bottom: 10,
+                                left: 12,
+                                right: 12,
+                                top: 6,
+                                bottom: 8,
                             })
                             .show(ui, |ui| {
                                 self.show_contents(ui, plugin, pool, actions);
@@ -197,7 +221,8 @@ impl VariableTreePanel {
                 .with_title(title)
                 .with_inner_size([1000.0, 620.0])
                 .with_min_inner_size([700.0, 450.0])
-                .with_resizable(true),
+                .with_resizable(true)
+                .with_window_level(window_level_for(self.popout_always_on_top)),
             |viewport_ui, _class| {
                 if viewport_ui
                     .ctx()
@@ -214,6 +239,7 @@ impl VariableTreePanel {
         if close_requested {
             self.target = None;
             self.drag_state = None;
+            self.popout_always_on_top = false;
             return None;
         }
 
@@ -222,6 +248,7 @@ impl VariableTreePanel {
             .as_ref()
             .is_some_and(|current| current.plugin_id == target.plugin_id && !current.popped);
         if popped_in {
+            self.popout_always_on_top = false;
             if let Some(current) = self.target.as_mut() {
                 current.viewport_id = host_viewport_id;
             }
@@ -238,72 +265,140 @@ impl VariableTreePanel {
         pool: &mut VariablePool,
         actions: &mut Vec<PluginAction>,
     ) {
-        ui.horizontal(|ui| {
-            ui.label(tr!("ELF 文件:", "ELF file:"));
-            ui.add_sized(
-                [(ui.available_width() - 200.0).max(80.0), 20.0],
-                egui::TextEdit::singleline(&mut self.elf_path).hint_text(tr!(
-                    "输入 firmware.elf 路径...",
-                    "Enter a firmware.elf path..."
-                )),
-            );
-            if ui.button(tr!("浏览", "Browse")).clicked() {
-                if let Some(path) = crate::ui::file_dialog()
-                    .add_filter("ELF/AXF", &["elf", "axf"])
-                    .add_filter(tr!("全部", "All"), &["*"])
-                    .pick_file()
-                {
-                    self.elf_path = path.display().to_string();
-                }
-            }
-            if ui.button(tr!("加载", "Load")).clicked() {
-                if let Err(message) = self.load_elf() {
-                    actions.push(PluginAction::Toast {
-                        level: ToastLevel::Error,
-                        message,
-                    });
-                }
-            }
-            if ui.button(tr!("追踪", "Trace")).clicked() {
-                self.trace_variables(pool, actions);
-            }
-        });
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(2.0);
         let is_popped = self.target.as_ref().is_some_and(|target| target.popped);
         let mut close_requested = false;
         let mut pop_requested = None;
+
+        // Compact single top bar combining ELF path/actions + Pop out/in + Close
         ui.horizontal(|ui| {
-            ui.heading(tr!("变量列表 (DWARF Tree)", "Variables (DWARF Tree)"));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(egui::RichText::new(tr!("ELF:", "ELF:")).strong().size(12.0));
+            let controls_w = if is_popped { 308.0 } else { 278.0 };
+            ui.add_sized(
+                [
+                    (ui.available_width() - controls_w).max(120.0),
+                    TOOLBAR_BUTTON_HEIGHT,
+                ],
+                egui::TextEdit::singleline(&mut self.elf_path).hint_text(tr!(
+                    "选择或输入 firmware.elf 路径…",
+                    "Pick or enter a firmware.elf path…"
+                )),
+            );
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(tr!("浏览", "Browse")).size(11.5))
+                        .min_size(egui::vec2(0.0, TOOLBAR_BUTTON_HEIGHT)),
+                )
+                .on_hover_text(tr!(
+                    "选择 ELF/AXF 文件并自动解析符号树",
+                    "Pick an ELF/AXF file and load symbols automatically"
+                ))
+                .clicked()
+                && let Some(path) = crate::ui::file_dialog()
+                    .add_filter("ELF/AXF", &["elf", "axf", "out"])
+                    .add_filter(tr!("全部", "All"), &["*"])
+                    .pick_file()
+            {
+                self.elf_path = path.display().to_string();
+                match self.load_elf() {
+                    Ok(()) => actions.push(PluginAction::Toast {
+                        level: ToastLevel::Success,
+                        message: tr!("ELF 符号已加载", "ELF symbols loaded").to_owned(),
+                    }),
+                    Err(message) => actions.push(PluginAction::Toast {
+                        level: ToastLevel::Error,
+                        message,
+                    }),
+                }
+            }
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(tr!("加载", "Load")).size(11.5))
+                        .min_size(egui::vec2(0.0, TOOLBAR_BUTTON_HEIGHT)),
+                )
+                .clicked()
+            {
+                match self.load_elf() {
+                    Ok(()) => actions.push(PluginAction::Toast {
+                        level: ToastLevel::Success,
+                        message: tr!("ELF 符号已加载", "ELF symbols loaded").to_owned(),
+                    }),
+                    Err(message) => actions.push(PluginAction::Toast {
+                        level: ToastLevel::Error,
+                        message,
+                    }),
+                }
+            }
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(tr!("追踪", "Trace")).size(11.5))
+                        .min_size(egui::vec2(0.0, TOOLBAR_BUTTON_HEIGHT)),
+                )
+                .on_hover_text(tr!(
+                    "重新加载 ELF 并更新已有监控变量的最新符号地址",
+                    "Reload ELF and re-resolve addresses for monitored variables"
+                ))
+                .clicked()
+            {
+                self.trace_variables(pool, actions);
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tr!("关闭", "Close")).clicked() {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if is_popped && pin_window_button(ui, self.popout_always_on_top).clicked() {
+                    self.popout_always_on_top = !self.popout_always_on_top;
+                    apply_window_always_on_top(ui.ctx(), self.popout_always_on_top);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new(tr!("× 关闭", "× Close")).size(11.5))
+                            .min_size(egui::vec2(0.0, TOOLBAR_BUTTON_HEIGHT)),
+                    )
+                    .clicked()
+                {
                     close_requested = true;
                 }
-                let pop_label = if is_popped { "Pop in" } else { "Pop out" };
-                if ui.button(pop_label).clicked() {
+                let pop_label = if is_popped {
+                    tr!("↙ 嵌入", "↙ Pop in")
+                } else {
+                    tr!("↗ 弹出", "↗ Pop out")
+                };
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new(pop_label).size(11.5))
+                            .min_size(egui::vec2(0.0, TOOLBAR_BUTTON_HEIGHT)),
+                    )
+                    .clicked()
+                {
                     pop_requested = Some(!is_popped);
                 }
+                toolbar_divider(ui);
             });
         });
         if close_requested {
             self.target = None;
             self.composite_dialog = None;
+            self.popout_always_on_top = false;
         } else if let Some(popped) = pop_requested
             && let Some(target) = self.target.as_mut()
         {
             target.popped = popped;
+            if !popped {
+                self.popout_always_on_top = false;
+            }
             self.drag_state = None;
         }
-        ui.add_space(4.0);
+        ui.add_space(3.0);
         ui.separator();
-        ui.add_space(4.0);
+        ui.add_space(3.0);
 
         let remaining_height = ui.available_height().max(0.0);
         let total_width = ui.available_width().max(0.0);
-        let right_width = (total_width * 0.32).clamp(220.0, 350.0);
-        let left_width = (total_width - right_width - 8.0).max(200.0);
+        let right_width = (total_width * 0.34).clamp(240.0, 380.0);
+        let left_width = (total_width - right_width - 10.0).max(200.0);
+        let mut activated_node = None;
         ui.horizontal(|ui| {
+            // Left pane: NO outer ScrollArea; vari_tree_ui pins the search bar and owns the single ScrollArea.
             let (left_rect, _) = ui.allocate_exact_size(
                 egui::vec2(left_width, remaining_height),
                 egui::Sense::hover(),
@@ -313,15 +408,14 @@ impl VariableTreePanel {
                     .max_rect(left_rect)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            egui::ScrollArea::both()
-                .id_salt(("left_tree_scroll", ui.ctx().viewport_id()))
-                .auto_shrink([false, false])
-                .show(&mut left_ui, |ui| {
-                    crate::ui::vari_tree_ui(ui, &mut self.tree);
-                });
+            left_ui.set_clip_rect(left_rect);
+            activated_node = crate::ui::vari_tree_ui(&mut left_ui, &mut self.tree);
+
             ui.separator();
+
+            // Right pane: NO outer ScrollArea; vari_properties_ui pins its title and owns the single ScrollArea.
             let (right_rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), remaining_height),
+                egui::vec2(ui.available_width().max(1.0), remaining_height),
                 egui::Sense::hover(),
             );
             let mut right_ui = ui.new_child(
@@ -329,15 +423,73 @@ impl VariableTreePanel {
                     .max_rect(right_rect)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            egui::ScrollArea::both()
-                .id_salt(("right_props_scroll", ui.ctx().viewport_id()))
-                .auto_shrink([false, false])
-                .show(&mut right_ui, |ui| {
-                    self.show_selected_properties(ui, plugin, pool, actions);
-                });
+            right_ui.set_clip_rect(right_rect);
+            self.show_selected_properties(&mut right_ui, plugin, pool, actions);
         });
 
+        // Handle double-click quick-add on readable scalar leaf nodes
+        if let Some(node_id) = activated_node {
+            self.try_quick_add_node(node_id, plugin, pool, actions);
+        }
+
         self.show_composite_dialog(ui.ctx(), plugin, pool, actions);
+    }
+
+    fn try_quick_add_node(
+        &mut self,
+        node_id: NodeId,
+        plugin: &mut dyn MemRWPlugin,
+        pool: &mut VariablePool,
+        actions: &mut Vec<PluginAction>,
+    ) {
+        let Some(node) = self.tree.model.node(node_id) else {
+            return;
+        };
+        if !node.children.is_empty() {
+            return;
+        }
+        let model = &self.tree.model;
+        let selected_array_indices = &mut self.tree.selected_array_indices;
+        let config = self.edit_configs.entry(node_id).or_insert_with(|| {
+            NodeEditConfig::from_node(model, node_id, selected_array_indices)
+                .expect("valid activated NodeId")
+        });
+        config.sync_from_model(model, node_id, selected_array_indices, false);
+        if !config.address_valid || !config.ext_type.is_readable() {
+            return;
+        }
+        let candidate = match variable_candidate(model, node_id, config) {
+            Ok(c) => c,
+            Err(message) => {
+                actions.push(PluginAction::Toast {
+                    level: ToastLevel::Error,
+                    message,
+                });
+                return;
+            }
+        };
+        let sym_name = candidate.name.clone();
+        match plugin.quick_add_scalar(candidate, pool) {
+            Ok(true) => {
+                actions.push(PluginAction::RebuildSlots);
+                actions.push(PluginAction::Toast {
+                    level: ToastLevel::Success,
+                    message: tr!(
+                        "已添加到 {}: {}",
+                        "Added to {}: {}",
+                        plugin.short_label(),
+                        sym_name
+                    ),
+                });
+            }
+            Ok(false) => {}
+            Err(message) => {
+                actions.push(PluginAction::Toast {
+                    level: ToastLevel::Error,
+                    message,
+                });
+            }
+        }
     }
 
     fn show_composite_dialog(
@@ -602,23 +754,30 @@ fn trace_pool(model: &DwarfModel, pool: &mut VariablePool) -> Vec<String> {
 
 fn bottom_sheet_handle(ui: &mut Ui, drag_state: &mut Option<(f32, f32)>, height: f32) -> f32 {
     let width = ui.available_width().max(1.0);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::drag());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, BOTTOM_SHEET_HANDLE_HEIGHT),
+        egui::Sense::drag(),
+    );
     if response.hovered() || response.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    let colors = crate::ui::theme::palette(ui);
-    let color = if response.dragged() {
-        ui.visuals().widgets.active.bg_fill
-    } else if response.hovered() {
-        ui.visuals().widgets.hovered.bg_fill
+    let colors = theme::palette(ui);
+    let color = if response.dragged() || response.hovered() {
+        colors.accent
     } else {
         colors.border_strong
     };
     ui.painter().rect_filled(
-        egui::Rect::from_center_size(rect.center(), egui::vec2(40.0, 4.0)),
+        egui::Rect::from_center_size(
+            egui::pos2(rect.center().x, rect.top() + 11.0),
+            egui::vec2(48.0, 4.0),
+        ),
         egui::CornerRadius::same(2),
         color,
     );
+    let _ = response
+        .clone()
+        .on_hover_text(tr!("上下拖拽调整高度", "Drag vertically to resize"));
 
     if response.dragged() {
         if let Some(pointer) = response.interact_pointer_pos() {
@@ -795,8 +954,8 @@ mod tests {
     use crate::ui::variable_tree_state::NodeEditConfig;
 
     use super::{
-        VARIABLE_TREE_LAYER_ORDER, VariableTreePanel, trace_pool, variable_candidate,
-        variable_tree_window_title,
+        BOTTOM_SHEET_HANDLE_HEIGHT, VARIABLE_TREE_LAYER_ORDER, VariableTreePanel,
+        bottom_sheet_handle, trace_pool, variable_candidate, variable_tree_window_title,
     };
 
     #[test]
@@ -1031,5 +1190,49 @@ mod tests {
         assert_eq!(var.address, 0x2000_0000);
         assert_eq!(var.ext_type, ScalarType::U32);
         assert_eq!(var.size, 4);
+    }
+
+    #[test]
+    fn bottom_sheet_handle_reserves_top_handle_space_above_content() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut drag_state = None;
+        let mut sheet_top = 0.0;
+        let mut content_top = 0.0;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Area::new(egui::Id::new("test_sheet"))
+                    .fixed_pos(egui::pos2(0.0, 264.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.set_min_size(egui::vec2(800.0, 336.0));
+                        ui.set_max_size(egui::vec2(800.0, 336.0));
+                        let frame_resp = egui::Frame::NONE.show(ui, |ui| {
+                            ui.set_min_size(egui::vec2(800.0, 336.0));
+                            ui.set_max_size(egui::vec2(800.0, 336.0));
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let _ = bottom_sheet_handle(ui, &mut drag_state, 336.0);
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    left: 12,
+                                    right: 12,
+                                    top: 6,
+                                    bottom: 8,
+                                })
+                                .show(ui, |ui| {
+                                    content_top = ui.label("ELF:").rect.top();
+                                });
+                        });
+                        sheet_top = frame_resp.response.rect.top();
+                    });
+            },
+        );
+        assert!(
+            content_top - sheet_top >= BOTTOM_SHEET_HANDLE_HEIGHT + 5.0,
+            "expected handle + top margin breathing room above ELF bar: sheet_top={sheet_top}, content_top={content_top}"
+        );
     }
 }
