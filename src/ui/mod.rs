@@ -7,10 +7,11 @@ mod native_dialog;
 pub mod plugin;
 pub mod table_plugin;
 pub mod theme;
-mod vari_properties;
-mod vari_tree;
+pub mod vari_properties;
+pub mod vari_tree;
 pub mod variable_tree_panel;
 pub mod variable_tree_state;
+pub mod widgets;
 
 pub use control_bar::*;
 pub use native_dialog::*;

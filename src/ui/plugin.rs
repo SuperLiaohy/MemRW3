@@ -74,6 +74,10 @@ pub enum PluginAction {
         requests: Vec<RegisterReadRequest>,
     },
     ClearRegisterCache,
+    ClearStreamBuffers {
+        var_ids: Vec<usize>,
+    },
+    ResetAcquisitionTimer,
     WriteRegister {
         request: RegisterWriteRequest,
     },
@@ -91,6 +95,7 @@ pub enum PluginAction {
 pub struct PluginRenderContext<'a> {
     pub pool: &'a VariablePool,
     pub running: bool,
+    pub timer_started: bool,
     pub viewport_id: egui::ViewportId,
 }
 
@@ -112,6 +117,10 @@ pub trait MemRWPlugin {
 
     fn icon(&self) -> &'static str {
         "□"
+    }
+
+    fn short_label(&self) -> &'static str {
+        self.native_window_title()
     }
 
     fn native_window_title(&self) -> &'static str {
@@ -140,6 +149,18 @@ pub trait MemRWPlugin {
 
     fn reset_data(&mut self) {}
 
+    /// Render the plugin-owned left/center section of the unified plugin header bar.
+    /// Dock-level controls (Pause/Resume and Pop out/in) are placed to the right by the dock.
+    fn render_header(&mut self, ui: &mut Ui, _ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
+        let colors = crate::ui::theme::palette(ui);
+        ui.label(
+            egui::RichText::new(self.title())
+                .strong()
+                .color(colors.text),
+        );
+        Vec::new()
+    }
+
     fn render(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction>;
 
     fn add_variable_ui(
@@ -150,6 +171,16 @@ pub trait MemRWPlugin {
         candidate: &mut dyn FnMut() -> Result<VariableCandidate, String>,
         pool: &mut VariablePool,
     ) -> Result<bool, String>;
+
+    /// Immediately add a scalar variable using default display/style settings
+    /// (used by double-click quick-add in the variable tree).
+    fn quick_add_scalar(
+        &mut self,
+        _candidate: VariableCandidate,
+        _pool: &mut VariablePool,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
 
     fn add_composite_candidate(
         &mut self,

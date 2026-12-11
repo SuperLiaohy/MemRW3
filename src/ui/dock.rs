@@ -8,10 +8,15 @@ use crate::tr;
 use crate::ui::plugin::{MemRWPlugin, PluginAction, PluginRenderContext};
 use crate::ui::theme;
 use crate::ui::variable_tree_panel::VariableTreePanel;
+use crate::ui::widgets::{
+    HEADER_ROW_HEIGHT, TOOLBAR_BUTTON_HEIGHT, apply_window_always_on_top, modal_dismissed,
+    pin_window_button, status_pill, window_level_for,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct DockLayoutState {
     popped: HashMap<String, bool>,
+    pinned_popouts: HashMap<String, bool>,
     paused: HashMap<String, bool>,
     active_plugin: Option<String>,
     pending_pop_in: Option<String>,
@@ -24,6 +29,19 @@ impl DockLayoutState {
 
     fn set_popped(&mut self, plugin_id: &str, popped: bool) {
         self.popped.insert(plugin_id.to_owned(), popped);
+        if !popped {
+            self.pinned_popouts.remove(plugin_id);
+        }
+    }
+
+    pub fn is_popout_pinned(&self, plugin_id: &str) -> bool {
+        self.pinned_popouts.get(plugin_id).copied().unwrap_or(false)
+    }
+
+    fn toggle_popout_pinned(&mut self, plugin_id: &str) -> bool {
+        let next = !self.is_popout_pinned(plugin_id);
+        self.pinned_popouts.insert(plugin_id.to_owned(), next);
+        next
     }
 
     pub fn is_plugin_paused(&self, plugin_id: &str) -> bool {
@@ -76,12 +94,14 @@ pub fn show_plugin_activity_bar(
     show_pop_in_confirmation(ui.ctx(), dock, plugins);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_active_plugin_content(
     ui: &mut Ui,
     dock: &mut DockLayoutState,
     plugins: &mut [Box<dyn MemRWPlugin>],
     pool: &mut VariablePool,
     running: bool,
+    timer_started: bool,
     interaction_enabled: bool,
     variable_tree: &mut VariableTreePanel,
 ) -> Vec<PluginAction> {
@@ -111,6 +131,7 @@ pub fn show_active_plugin_content(
         plugin,
         pool,
         running,
+        timer_started,
         interaction_enabled,
         variable_tree,
         &mut actions,
@@ -118,12 +139,14 @@ pub fn show_active_plugin_content(
     actions
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_plugin_popouts(
     ui: &mut Ui,
     dock: &mut DockLayoutState,
     plugins: &mut [Box<dyn MemRWPlugin>],
     pool: &mut VariablePool,
     running: bool,
+    timer_started: bool,
     interaction_enabled: bool,
     variable_tree: &mut VariableTreePanel,
 ) -> Vec<PluginAction> {
@@ -134,6 +157,7 @@ pub fn show_plugin_popouts(
         plugins,
         pool,
         running,
+        timer_started,
         interaction_enabled,
         variable_tree,
         &mut actions,
@@ -144,8 +168,8 @@ pub fn show_plugin_popouts(
 fn show_empty_dock(ui: &mut Ui) {
     ui.centered_and_justified(|ui| {
         ui.label(tr!(
-            "所有插件已弹出为独立窗口，可在窗口内点击 Pop in 返回主区域。",
-            "All plugins are popped out as separate windows. Click Pop in inside a window to dock it back."
+            "所有插件已弹出为独立窗口，可在独立窗口顶栏点击「嵌入」返回主区域。",
+            "All plugins are popped out as separate windows. Click \"Pop in\" in a window header to dock it back."
         ));
     });
 }
@@ -169,43 +193,46 @@ fn ensure_active_plugin(dock: &mut DockLayoutState, plugins: &[Box<dyn MemRWPlug
 
 fn show_activity_bar(ui: &mut Ui, dock: &mut DockLayoutState, plugins: &[Box<dyn MemRWPlugin>]) {
     let colors = theme::palette(ui);
+    let bar_rect = ui.max_rect();
     egui::Frame::NONE
         .fill(colors.sidebar_bg)
         .stroke(theme::panel_stroke(ui))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_height(ui.available_height());
-            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.add_space(6.0);
 
-            for plugin in plugins {
-                let plugin_id = plugin.id();
-                let is_active = dock.active_plugin_id() == Some(plugin_id);
-                let is_popped = dock.is_popped(plugin_id);
-                let is_paused = dock.is_plugin_paused(plugin_id);
-                let response =
-                    activity_button(ui, plugin.as_ref(), is_active, is_popped, is_paused);
-                let button_rect = response.rect;
+                for plugin in plugins {
+                    let plugin_id = plugin.id();
+                    let is_active = dock.active_plugin_id() == Some(plugin_id);
+                    let is_popped = dock.is_popped(plugin_id);
+                    let is_paused = dock.is_plugin_paused(plugin_id);
+                    let response =
+                        activity_button(ui, plugin.as_ref(), is_active, is_popped, is_paused);
+                    let button_rect = response.rect;
 
-                if response.clicked() {
-                    if is_popped {
-                        dock.request_pop_in(plugin_id);
-                    } else {
-                        dock.set_active_plugin(plugin_id);
+                    if response.clicked() {
+                        if is_popped {
+                            dock.request_pop_in(plugin_id);
+                        } else {
+                            dock.set_active_plugin(plugin_id);
+                        }
+                    }
+
+                    if is_active {
+                        let indicator = egui::Rect::from_min_size(
+                            egui::pos2(bar_rect.left() + 1.0, button_rect.center().y - 14.0),
+                            egui::vec2(3.0, 28.0),
+                        );
+                        ui.painter().rect_filled(
+                            indicator,
+                            egui::CornerRadius::same(2),
+                            colors.accent,
+                        );
                     }
                 }
-
-                if is_active {
-                    let indicator = egui::Rect::from_min_size(
-                        button_rect.left_center() - egui::vec2(0.0, 14.0),
-                        egui::vec2(3.0, 28.0),
-                    );
-                    ui.painter()
-                        .rect_filled(indicator, egui::CornerRadius::same(2), colors.accent);
-                }
-            }
-
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                ui.add_space(6.0);
             });
         });
 }
@@ -230,21 +257,23 @@ fn show_pop_in_confirmation(
     let mut confirm = false;
     let mut cancel = false;
     let response = egui::Modal::new(egui::Id::new("confirm_plugin_pop_in")).show(ctx, |ui| {
-        ui.set_min_width(300.0);
+        ui.set_min_width(320.0);
         ui.heading(tr!("确认返回主窗口", "Return to the main window"));
+        ui.add_space(4.0);
         ui.label(tr!(
             "是否将“{}”从独立窗口移回主窗口？",
             "Move \"{}\" from its own window back into the main window?",
             title
         ));
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            confirm = ui.button(tr!("确认嵌入", "Confirm Pop in")).clicked();
             cancel = ui.button(tr!("取消", "Cancel")).clicked();
-            confirm = ui.button(tr!("确认 Pop in", "Confirm Pop in")).clicked();
         });
     });
-    cancel |= response.backdrop_response.clicked()
-        || ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    cancel |= modal_dismissed(ctx, &response.backdrop_response);
     if confirm {
         dock.confirm_pop_in();
     } else if cancel {
@@ -260,11 +289,31 @@ fn activity_button(
     is_paused: bool,
 ) -> egui::Response {
     let colors = theme::palette(ui);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+    let hovered = response.hovered();
+
     let fill = if is_active {
         colors.accent_weak
+    } else if hovered {
+        colors.surface_bg
     } else {
         egui::Color32::TRANSPARENT
     };
+    let stroke = if is_active {
+        egui::Stroke::new(1.0_f32, colors.accent.gamma_multiply(0.65))
+    } else if hovered {
+        egui::Stroke::new(1.0_f32, colors.border)
+    } else {
+        egui::Stroke::NONE
+    };
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(6),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
     let text_color = if is_paused {
         colors.text_muted
     } else if is_active {
@@ -275,27 +324,47 @@ fn activity_button(
         colors.text
     };
 
-    ui.add_sized(
-        [44.0, 42.0],
-        egui::Button::new(RichText::new(plugin.icon()).size(20.0).color(text_color))
-            .fill(fill)
-            .frame(is_active),
-    )
-    .on_hover_text(if is_paused {
-        tr!(
-            "{} 已暂停，点击打开",
-            "{} is paused; click to open",
-            plugin.title()
-        )
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        plugin.icon(),
+        egui::FontId::proportional(20.0),
+        text_color,
+    );
+
+    if is_paused {
+        ui.painter().circle_filled(
+            egui::pos2(rect.right() - 5.0, rect.top() + 5.0),
+            3.2,
+            colors.warning,
+        );
     } else if is_popped {
-        tr!(
-            "{} 已弹出，点击返回主区域",
-            "{} is popped out; click to dock it back",
-            plugin.title()
-        )
-    } else {
-        plugin.title().to_owned()
-    })
+        ui.painter().text(
+            egui::pos2(rect.right() - 5.5, rect.top() + 6.5),
+            egui::Align2::CENTER_CENTER,
+            "↗",
+            egui::FontId::proportional(9.5),
+            colors.accent_hover,
+        );
+    }
+
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if is_paused {
+            tr!(
+                "{}（已暂停，点击打开）",
+                "{} (paused; click to open)",
+                plugin.title()
+            )
+        } else if is_popped {
+            tr!(
+                "{}（已弹出独立窗口，点击嵌入主区域）",
+                "{} (popped out; click to dock back)",
+                plugin.title()
+            )
+        } else {
+            plugin.title().to_owned()
+        })
 }
 
 fn native_window_title(plugin: &dyn MemRWPlugin) -> String {
@@ -311,12 +380,14 @@ fn native_window_title(plugin: &dyn MemRWPlugin) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_plugin_docked(
     ui: &mut Ui,
     dock: &mut DockLayoutState,
     plugin: &mut dyn MemRWPlugin,
     pool: &mut VariablePool,
     running: bool,
+    timer_started: bool,
     interaction_enabled: bool,
     variable_tree: &mut VariableTreePanel,
     actions: &mut Vec<PluginAction>,
@@ -325,17 +396,27 @@ fn show_plugin_docked(
     egui::Frame::NONE
         .fill(colors.panel_bg)
         .stroke(theme::panel_stroke(ui))
-        .inner_margin(egui::Margin::symmetric(8, 6))
+        .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.set_height(ui.available_height());
             let overlay_open = variable_tree.is_open_in(ui.ctx().viewport_id(), Some(plugin.id()));
             let paused = dock.is_plugin_paused(plugin.id());
-            let controls = dock_control_bar(
+            let controls = unified_plugin_header(
                 ui,
-                Some(plugin.title()),
-                "Pop out",
+                plugin,
+                pool,
+                running,
+                timer_started,
+                tr!("↗ 弹出", "↗ Pop out"),
+                tr!(
+                    "将此插件弹出为独立窗口",
+                    "Pop out this plugin into its own window"
+                ),
+                None,
                 paused,
                 interaction_enabled,
+                overlay_open,
+                actions,
             );
             if controls.toggle_paused {
                 dock.toggle_plugin_paused(plugin.id());
@@ -347,19 +428,21 @@ fn show_plugin_docked(
             } else {
                 let paused = dock.is_plugin_paused(plugin.id());
                 ui.add_enabled_ui(interaction_enabled && !overlay_open && !paused, |ui| {
-                    render_plugin_content(ui, plugin, pool, running, actions);
+                    render_plugin_content(ui, plugin, pool, running, timer_started, actions);
                 });
             }
             variable_tree.show(ui, plugin, pool, actions);
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_popout_viewports(
     ui: &mut Ui,
     dock: &mut DockLayoutState,
     plugins: &mut [Box<dyn MemRWPlugin>],
     pool: &mut VariablePool,
     running: bool,
+    timer_started: bool,
     interaction_enabled: bool,
     variable_tree: &mut VariableTreePanel,
     actions: &mut Vec<PluginAction>,
@@ -372,13 +455,15 @@ fn show_popout_viewports(
         let plugin_id = plugin.id().to_owned();
         let viewport_id = egui::ViewportId::from_hash_of(format!("{plugin_id}_popout_viewport"));
         let title = native_window_title(plugin.as_ref());
+        let initial_pinned = dock.is_popout_pinned(&plugin_id);
         let keep_popped = ui.ctx().show_viewport_immediate(
             viewport_id,
             egui::ViewportBuilder::default()
                 .with_title(title)
                 .with_inner_size(plugin.viewport_size())
                 .with_min_inner_size(plugin.min_viewport_size())
-                .with_resizable(true),
+                .with_resizable(true)
+                .with_window_level(window_level_for(initial_pinned)),
             |viewport_ui, _class| {
                 if viewport_ui.ctx().input(|i| i.viewport().close_requested()) {
                     return false;
@@ -388,13 +473,28 @@ fn show_popout_viewports(
                     let overlay_open =
                         variable_tree.is_open_in(ui.ctx().viewport_id(), Some(plugin.id()));
                     let paused = dock.is_plugin_paused(plugin.id());
-                    let controls = dock_control_bar(
+                    let pinned = dock.is_popout_pinned(plugin.id());
+                    let controls = unified_plugin_header(
                         ui,
-                        Some(plugin.title()),
-                        "Pop in",
+                        plugin.as_mut(),
+                        pool,
+                        running,
+                        timer_started,
+                        tr!("↙ 嵌入", "↙ Pop in"),
+                        tr!(
+                            "将此插件嵌入回主窗口",
+                            "Dock this plugin back into the main window"
+                        ),
+                        Some(pinned),
                         paused,
                         interaction_enabled,
+                        overlay_open,
+                        actions,
                     );
+                    if controls.toggle_pinned {
+                        let new_pinned = dock.toggle_popout_pinned(plugin.id());
+                        apply_window_always_on_top(ui.ctx(), new_pinned);
+                    }
                     if controls.toggle_paused {
                         dock.toggle_plugin_paused(plugin.id());
                         actions
@@ -405,7 +505,14 @@ fn show_popout_viewports(
                     }
                     let paused = dock.is_plugin_paused(plugin.id());
                     ui.add_enabled_ui(interaction_enabled && !overlay_open && !paused, |ui| {
-                        render_plugin_content(ui, plugin.as_mut(), pool, running, actions);
+                        render_plugin_content(
+                            ui,
+                            plugin.as_mut(),
+                            pool,
+                            running,
+                            timer_started,
+                            actions,
+                        );
                     });
                 });
                 variable_tree.show(viewport_ui, plugin.as_mut(), pool, actions);
@@ -427,6 +534,7 @@ fn render_plugin_content(
     plugin: &mut dyn MemRWPlugin,
     pool: &VariablePool,
     running: bool,
+    timer_started: bool,
     actions: &mut Vec<PluginAction>,
 ) {
     actions.extend(plugin.render(
@@ -434,6 +542,7 @@ fn render_plugin_content(
         PluginRenderContext {
             pool,
             running,
+            timer_started,
             viewport_id: ui.ctx().viewport_id(),
         },
     ));
@@ -443,54 +552,107 @@ fn render_plugin_content(
 struct DockControlAction {
     move_viewport: bool,
     toggle_paused: bool,
+    toggle_pinned: bool,
 }
 
-fn dock_control_bar(
+#[allow(clippy::too_many_arguments)]
+fn unified_plugin_header(
     ui: &mut Ui,
-    title: Option<&str>,
-    button: &str,
+    plugin: &mut dyn MemRWPlugin,
+    pool: &VariablePool,
+    running: bool,
+    timer_started: bool,
+    move_label: &str,
+    move_tooltip: &str,
+    popout_pinned: Option<bool>,
     paused: bool,
     interaction_enabled: bool,
+    overlay_open: bool,
+    actions: &mut Vec<PluginAction>,
 ) -> DockControlAction {
     let colors = theme::palette(ui);
     let mut action = DockControlAction::default();
-    ui.horizontal(|ui| {
-        if let Some(title) = title {
-            ui.label(RichText::new(title).strong().color(colors.text));
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            action.move_viewport = ui.button(button).clicked();
-            let pause_label = if paused {
-                tr!("启用插件", "Resume plugin")
-            } else {
-                tr!("暂停插件", "Pause plugin")
-            };
-            let pause_width = match i18n::lang() {
-                Lang::Zh => 72.0,
-                Lang::En => 108.0,
-            };
-            action.toggle_paused = ui
-                .add_enabled(
-                    interaction_enabled,
-                    egui::Button::new(pause_label).min_size(egui::vec2(pause_width, 22.0)),
-                )
-                .on_hover_text(if paused {
-                    tr!(
-                        "恢复此插件的数据更新和交互",
-                        "Resume this plugin's data updates and interaction"
-                    )
-                } else {
-                    tr!(
-                        "暂停此插件的数据更新和交互，保留当前画面",
-                        "Pause this plugin's data updates and interaction, keeping the current view"
-                    )
-                })
-                .clicked();
-            if paused {
-                ui.label(RichText::new(tr!("已暂停", "Paused")).color(colors.warning));
-            }
+    let row_width = ui.available_width().max(1.0);
+    let (row_rect, _) = ui.allocate_exact_size(
+        egui::vec2(row_width, HEADER_ROW_HEIGHT),
+        egui::Sense::hover(),
+    );
+
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(row_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    row_ui.set_clip_rect(row_rect);
+    row_ui.spacing_mut().item_spacing.x = 5.0;
+
+    if let Some(pinned) = popout_pinned {
+        action.toggle_pinned = pin_window_button(&mut row_ui, pinned).clicked();
+    }
+
+    action.move_viewport = row_ui
+        .add(
+            egui::Button::new(RichText::new(move_label).size(11.5))
+                .min_size(egui::vec2(0.0, TOOLBAR_BUTTON_HEIGHT)),
+        )
+        .on_hover_text(move_tooltip)
+        .clicked();
+
+    let pause_label = if paused {
+        tr!("▶ 启用", "▶ Resume")
+    } else {
+        tr!("⏸ 暂停", "⏸ Pause")
+    };
+    let pause_width = match i18n::lang() {
+        Lang::Zh => 64.0,
+        Lang::En => 76.0,
+    };
+    let pause_btn = egui::Button::new(RichText::new(pause_label).size(11.5))
+        .min_size(egui::vec2(pause_width, TOOLBAR_BUTTON_HEIGHT));
+    action.toggle_paused = row_ui
+        .add_enabled(interaction_enabled, pause_btn)
+        .on_hover_text(if paused {
+            tr!(
+                "恢复此插件的数据更新和交互",
+                "Resume this plugin's data updates and interaction"
+            )
+        } else {
+            tr!(
+                "暂停此插件的数据更新和交互，保留当前画面",
+                "Pause this plugin's data updates and interaction, keeping the current view"
+            )
+        })
+        .clicked();
+
+    if paused {
+        status_pill(&mut row_ui, tr!("已暂停", "Paused"), colors.warning);
+    }
+
+    let plugin_rect = row_ui.available_rect_before_wrap();
+    if plugin_rect.width() > 6.0 {
+        let mut header_ui = row_ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(plugin_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        header_ui.set_clip_rect(plugin_rect);
+        header_ui.spacing_mut().item_spacing.x = 6.0;
+        let header_enabled =
+            interaction_enabled && !overlay_open && !paused && !plugin.is_dialog_open();
+        header_ui.add_enabled_ui(header_enabled, |ui| {
+            actions.extend(plugin.render_header(
+                ui,
+                PluginRenderContext {
+                    pool,
+                    running,
+                    timer_started,
+                    viewport_id: ui.ctx().viewport_id(),
+                },
+            ));
         });
-    });
+    }
+
+    ui.add_space(1.0);
     ui.separator();
     action
 }
@@ -542,5 +704,22 @@ mod tests {
         assert!(!dock.is_popped("debug"));
         assert_eq!(dock.active_plugin_id(), Some("debug"));
         assert!(dock.pending_pop_in.is_none());
+    }
+
+    #[test]
+    fn popout_pin_state_toggles_independently_and_resets_when_docked_back() {
+        let mut dock = DockLayoutState::default();
+        dock.set_popped("chart", true);
+        dock.set_popped("table", true);
+        assert!(!dock.is_popout_pinned("chart"));
+        assert!(!dock.is_popout_pinned("table"));
+
+        assert!(dock.toggle_popout_pinned("chart"));
+        assert!(dock.is_popout_pinned("chart"));
+        assert!(!dock.is_popout_pinned("table"));
+
+        dock.focus_plugin("chart");
+        assert!(!dock.is_popped("chart"));
+        assert!(!dock.is_popout_pinned("chart"));
     }
 }

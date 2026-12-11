@@ -79,7 +79,7 @@ impl eframe::App for MemRW3App {
         let colors = ui::theme::palette(ui);
         egui::Frame::NONE.fill(colors.app_bg).show(ui, |ui| {
             let shell_size = ui.available_size();
-            let activity_w = 52.0;
+            let activity_w = 48.0;
             let (shell_rect, _) = ui.allocate_exact_size(shell_size, egui::Sense::hover());
             let activity_rect = egui::Rect::from_min_size(
                 shell_rect.min,
@@ -114,6 +114,7 @@ impl eframe::App for MemRW3App {
 
                 let dock_h = ui.available_height();
                 if dock_h > 0.0 {
+                    let timer_started = self.session.timer_was_started;
                     let pool = &mut self.session.config.pool;
                     let actions = ui::dock::show_active_plugin_content(
                         ui,
@@ -121,6 +122,7 @@ impl eframe::App for MemRW3App {
                         &mut self.plugins,
                         pool,
                         running,
+                        timer_started,
                         interaction_enabled,
                         &mut self.variable_tree,
                     );
@@ -128,6 +130,7 @@ impl eframe::App for MemRW3App {
                 }
             });
 
+            let timer_started = self.session.timer_was_started;
             let pool = &mut self.session.config.pool;
             let popout_actions = ui::dock::show_plugin_popouts(
                 ui,
@@ -135,6 +138,7 @@ impl eframe::App for MemRW3App {
                 &mut self.plugins,
                 pool,
                 running,
+                timer_started,
                 interaction_enabled,
                 &mut self.variable_tree,
             );

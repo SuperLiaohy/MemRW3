@@ -293,8 +293,8 @@ fn configured_style(mut style: egui::Style, palette: Palette, dark_mode: bool) -
     widgets.active.expansion = 0.0;
     widgets.open.expansion = 0.0;
 
-    style.spacing.item_spacing = egui::vec2(6.0, 4.0);
-    style.spacing.button_padding = egui::vec2(8.0, 3.0);
+    style.spacing.item_spacing = egui::vec2(5.0, 4.0);
+    style.spacing.button_padding = egui::vec2(7.0, 2.5);
     style.spacing.window_margin = egui::Margin::same(8);
 
     style

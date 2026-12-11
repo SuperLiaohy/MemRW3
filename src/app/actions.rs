@@ -95,6 +95,12 @@ impl MemRW3App {
                 PluginAction::ClearRegisterCache => {
                     self.register_data.clear_results();
                 }
+                PluginAction::ClearStreamBuffers { var_ids } => {
+                    self.clear_stream_buffers(&var_ids);
+                }
+                PluginAction::ResetAcquisitionTimer => {
+                    self.reset_acquisition_timer();
+                }
                 PluginAction::WriteRegister { request } => {
                     if !self.session.connected {
                         self.toasts
