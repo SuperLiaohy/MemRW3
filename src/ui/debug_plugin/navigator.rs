@@ -77,7 +77,7 @@ pub(super) fn render_breakpoints(ui: &mut Ui, state: &mut DebugPluginState) {
                     }
                     ui.colored_label(
                         if breakpoint.verified {
-                            egui::Color32::from_rgb(220, 65, 65)
+                            crate::ui::theme::palette(ui).danger
                         } else {
                             ui.visuals().weak_text_color()
                         },

@@ -1,13 +1,19 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Condvar, Mutex};
+#[cfg(target_os = "linux")]
 use std::thread::JoinHandle;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, Stroke, Ui};
 
+#[cfg(target_os = "linux")]
 const THEME_UNKNOWN: u8 = 0;
+#[cfg(target_os = "linux")]
 const THEME_DARK: u8 = 1;
+#[cfg(target_os = "linux")]
 const THEME_LIGHT: u8 = 2;
 
 #[derive(Clone, Copy)]
@@ -30,6 +36,12 @@ pub struct Palette {
     pub danger: Color32,
     pub modal_overlay: Color32,
     pub tooltip_bg: Color32,
+    pub syntax_keyword: Color32,
+    pub syntax_type: Color32,
+    pub syntax_number: Color32,
+    pub syntax_string: Color32,
+    pub syntax_comment: Color32,
+    pub syntax_preprocessor: Color32,
 }
 
 pub fn install(ctx: &egui::Context) {
@@ -61,56 +73,81 @@ pub fn next_theme_preference(preference: egui::ThemePreference) -> egui::ThemePr
     }
 }
 
+#[cfg(target_os = "linux")]
 pub struct SystemThemeMonitor {
+    repaint_ctx: egui::Context,
     detected: Arc<AtomicU8>,
     applied: AtomicU8,
-    stop: Arc<AtomicBool>,
+    stop: Option<Arc<(Mutex<bool>, Condvar)>>,
     handle: Option<JoinHandle<()>>,
 }
 
+#[cfg(target_os = "linux")]
 impl SystemThemeMonitor {
     pub fn new(repaint_ctx: egui::Context) -> Self {
-        let detected = Arc::new(AtomicU8::new(theme_code(
-            detect_desktop_theme().unwrap_or(egui::Theme::Light),
-        )));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        #[cfg(target_os = "linux")]
-        let handle = {
-            let detected = Arc::clone(&detected);
-            let stop = Arc::clone(&stop);
-            Some(std::thread::spawn(move || {
-                while !stop.load(Ordering::Acquire) {
-                    if let Some(theme) = detect_desktop_theme() {
-                        let code = theme_code(theme);
-                        if detected.swap(code, Ordering::AcqRel) != code {
-                            repaint_ctx.request_repaint();
-                        }
-                    }
-                    for _ in 0..20 {
-                        if stop.load(Ordering::Acquire) {
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            }))
-        };
-        #[cfg(not(target_os = "linux"))]
-        let handle = {
-            let _ = repaint_ctx;
-            None
-        };
-
         Self {
-            detected,
+            repaint_ctx,
+            detected: Arc::new(AtomicU8::new(THEME_UNKNOWN)),
             applied: AtomicU8::new(THEME_UNKNOWN),
-            stop,
-            handle,
+            stop: None,
+            handle: None,
         }
     }
 
-    pub fn apply(&self, ctx: &egui::Context) {
+    fn start_if_needed(&mut self) {
+        if self.handle.is_some() {
+            return;
+        }
+        let detected = Arc::clone(&self.detected);
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_stop = Arc::clone(&stop);
+        let repaint_ctx = self.repaint_ctx.clone();
+        self.stop = Some(stop);
+        self.handle = Some(std::thread::spawn(move || {
+            loop {
+                if let Some(theme) = detect_desktop_theme() {
+                    let code = theme_code(theme);
+                    if detected.swap(code, Ordering::AcqRel) != code {
+                        repaint_ctx.request_repaint();
+                    }
+                }
+                let (lock, cvar) = &*thread_stop;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return;
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(guard, Duration::from_secs(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn stop_monitor(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let (lock, cvar) = &*stop;
+            let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *flag = true;
+            cvar.notify_all();
+        }
+        // Detach rather than blocking UI shutdown if `gsettings` is mid-call;
+        // the background thread exits immediately after waking or finishing.
+        self.handle = None;
+    }
+
+    pub fn apply(&mut self, ctx: &egui::Context) {
+        let want_system =
+            ctx.options(|options| options.theme_preference == egui::ThemePreference::System);
+        if want_system {
+            self.start_if_needed();
+        } else {
+            self.stop_monitor();
+            return;
+        }
+
         let code = self.detected.load(Ordering::Acquire);
         if code == THEME_UNKNOWN || self.applied.swap(code, Ordering::AcqRel) == code {
             return;
@@ -124,15 +161,26 @@ impl SystemThemeMonitor {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for SystemThemeMonitor {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.stop_monitor();
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub struct SystemThemeMonitor;
+
+#[cfg(not(target_os = "linux"))]
+impl SystemThemeMonitor {
+    pub fn new(_repaint_ctx: egui::Context) -> Self {
+        Self
+    }
+
+    pub fn apply(&mut self, _ctx: &egui::Context) {}
+}
+
+#[cfg(target_os = "linux")]
 fn theme_code(theme: egui::Theme) -> u8 {
     match theme {
         egui::Theme::Dark => THEME_DARK,
@@ -145,11 +193,6 @@ fn detect_desktop_theme() -> Option<egui::Theme> {
     let color_scheme = gsettings_value("color-scheme");
     let gtk_theme = gsettings_value("gtk-theme");
     desktop_theme_from_values(color_scheme.as_deref(), gtk_theme.as_deref())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn detect_desktop_theme() -> Option<egui::Theme> {
-    None
 }
 
 #[cfg(target_os = "linux")]
@@ -166,6 +209,7 @@ fn gsettings_value(key: &str) -> Option<String> {
         .map(|value| value.trim().trim_matches('\'').to_ascii_lowercase())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn desktop_theme_from_values(
     color_scheme: Option<&str>,
     gtk_theme: Option<&str>,
@@ -205,7 +249,7 @@ fn configured_style(mut style: egui::Style, palette: Palette, dark_mode: bool) -
     visuals.window_corner_radius = egui::CornerRadius::same(6);
     visuals.menu_corner_radius = egui::CornerRadius::same(4);
     visuals.selection.bg_fill = palette.accent_weak;
-    visuals.selection.stroke = Stroke::new(1.0, palette.text);
+    visuals.selection.stroke = Stroke::new(1.0_f32, palette.text);
     visuals.button_frame = true;
     visuals.striped = true;
     visuals.slider_trailing_fill = true;
@@ -214,31 +258,31 @@ fn configured_style(mut style: egui::Style, palette: Palette, dark_mode: bool) -
     widgets.noninteractive.bg_fill = palette.panel_bg;
     widgets.noninteractive.weak_bg_fill = palette.panel_bg;
     widgets.noninteractive.bg_stroke = panel_stroke_for(palette);
-    widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
+    widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.text);
     widgets.noninteractive.corner_radius = egui::CornerRadius::same(4);
 
     widgets.inactive.bg_fill = palette.field_bg;
     widgets.inactive.weak_bg_fill = palette.surface_bg;
     widgets.inactive.bg_stroke = panel_stroke_for(palette);
-    widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text);
+    widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text);
     widgets.inactive.corner_radius = egui::CornerRadius::same(4);
 
     widgets.hovered.bg_fill = palette.surface_bg;
     widgets.hovered.weak_bg_fill = palette.surface_bg;
-    widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent);
-    widgets.hovered.fg_stroke = Stroke::new(1.0, palette.text);
+    widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette.text);
     widgets.hovered.corner_radius = egui::CornerRadius::same(4);
 
     widgets.active.bg_fill = palette.accent_weak;
     widgets.active.weak_bg_fill = palette.accent_weak;
-    widgets.active.bg_stroke = Stroke::new(1.0, palette.accent);
-    widgets.active.fg_stroke = Stroke::new(1.0, palette.text);
+    widgets.active.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.text);
     widgets.active.corner_radius = egui::CornerRadius::same(4);
 
     widgets.open.bg_fill = palette.surface_bg;
     widgets.open.weak_bg_fill = palette.surface_bg;
-    widgets.open.bg_stroke = Stroke::new(1.0, palette.accent);
-    widgets.open.fg_stroke = Stroke::new(1.0, palette.text);
+    widgets.open.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    widgets.open.fg_stroke = Stroke::new(1.0_f32, palette.text);
     widgets.open.corner_radius = egui::CornerRadius::same(4);
 
     // Keep hover/press paint inside the widget allocation. Expansion makes
@@ -277,7 +321,7 @@ pub fn danger_text(ui: &Ui) -> Color32 {
 }
 
 fn panel_stroke_for(palette: Palette) -> Stroke {
-    Stroke::new(1.0, palette.border)
+    Stroke::new(1.0_f32, palette.border)
 }
 
 fn dark_palette() -> Palette {
@@ -299,7 +343,13 @@ fn dark_palette() -> Palette {
         warning: Color32::from_rgb(218, 163, 65),
         danger: Color32::from_rgb(219, 105, 105),
         modal_overlay: Color32::from_black_alpha(130),
-        tooltip_bg: Color32::from_rgba_premultiplied(26, 27, 31, 232),
+        tooltip_bg: Color32::from_rgba_unmultiplied(26, 27, 31, 232),
+        syntax_keyword: Color32::from_rgb(198, 120, 221),
+        syntax_type: Color32::from_rgb(86, 182, 194),
+        syntax_number: Color32::from_rgb(209, 154, 102),
+        syntax_string: Color32::from_rgb(152, 195, 121),
+        syntax_comment: Color32::from_rgb(106, 153, 85),
+        syntax_preprocessor: Color32::from_rgb(229, 192, 123),
     }
 }
 
@@ -322,7 +372,13 @@ fn light_palette() -> Palette {
         warning: Color32::from_rgb(174, 112, 25),
         danger: Color32::from_rgb(190, 67, 67),
         modal_overlay: Color32::from_black_alpha(96),
-        tooltip_bg: Color32::from_rgba_premultiplied(255, 255, 255, 236),
+        tooltip_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 236),
+        syntax_keyword: Color32::from_rgb(125, 52, 145),
+        syntax_type: Color32::from_rgb(20, 116, 125),
+        syntax_number: Color32::from_rgb(156, 88, 34),
+        syntax_string: Color32::from_rgb(54, 124, 46),
+        syntax_comment: Color32::from_rgb(70, 128, 55),
+        syntax_preprocessor: Color32::from_rgb(150, 91, 22),
     }
 }
 
@@ -394,5 +450,15 @@ mod tests {
             desktop_theme_from_values(Some("prefer-light"), Some("Yaru-dark")),
             Some(egui::Theme::Light)
         );
+    }
+
+    #[test]
+    fn tooltip_bg_channels_respect_premultiplied_alpha_invariant() {
+        for palette in [super::dark_palette(), super::light_palette()] {
+            let bg = palette.tooltip_bg;
+            assert!(bg.r() <= bg.a());
+            assert!(bg.g() <= bg.a());
+            assert!(bg.b() <= bg.a());
+        }
     }
 }

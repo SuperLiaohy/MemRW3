@@ -423,21 +423,15 @@ pub(super) fn append_source_token(
     token: SourceToken,
     font_id: &egui::FontId,
 ) {
-    let dark = ui.visuals().dark_mode;
-    let color = match (token, dark) {
-        (SourceToken::Plain, _) => ui.visuals().text_color(),
-        (SourceToken::Keyword, true) => egui::Color32::from_rgb(198, 120, 221),
-        (SourceToken::Keyword, false) => egui::Color32::from_rgb(125, 52, 145),
-        (SourceToken::Type, true) => egui::Color32::from_rgb(86, 182, 194),
-        (SourceToken::Type, false) => egui::Color32::from_rgb(20, 116, 125),
-        (SourceToken::Number, true) => egui::Color32::from_rgb(209, 154, 102),
-        (SourceToken::Number, false) => egui::Color32::from_rgb(156, 88, 34),
-        (SourceToken::String, true) => egui::Color32::from_rgb(152, 195, 121),
-        (SourceToken::String, false) => egui::Color32::from_rgb(54, 124, 46),
-        (SourceToken::Comment, true) => egui::Color32::from_rgb(106, 153, 85),
-        (SourceToken::Comment, false) => egui::Color32::from_rgb(70, 128, 55),
-        (SourceToken::Preprocessor, true) => egui::Color32::from_rgb(229, 192, 123),
-        (SourceToken::Preprocessor, false) => egui::Color32::from_rgb(150, 91, 22),
+    let colors = crate::ui::theme::palette(ui);
+    let color = match token {
+        SourceToken::Plain => ui.visuals().text_color(),
+        SourceToken::Keyword => colors.syntax_keyword,
+        SourceToken::Type => colors.syntax_type,
+        SourceToken::Number => colors.syntax_number,
+        SourceToken::String => colors.syntax_string,
+        SourceToken::Comment => colors.syntax_comment,
+        SourceToken::Preprocessor => colors.syntax_preprocessor,
     };
     job.append(
         text,
@@ -847,7 +841,7 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
                     (false, None, false) => "  ".to_owned(),
                 };
                 let marker_color = match bp_visual {
-                    Some((_, true, true)) => egui::Color32::from_rgb(220, 65, 65),
+                    Some((_, true, true)) => crate::ui::theme::palette(ui).danger,
                     Some((_, true, false)) => ui.visuals().warn_fg_color,
                     Some((_, false, _)) => ui.visuals().weak_text_color(),
                     None => ui.visuals().text_color(),

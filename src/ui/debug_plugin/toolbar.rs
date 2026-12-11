@@ -34,7 +34,7 @@ pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
             TargetState::Unknown => (tr!("未知", "Unknown"), ui.visuals().warn_fg_color, None),
             TargetState::Running => (
                 tr!("运行中", "Running"),
-                egui::Color32::from_rgb(35, 160, 95),
+                crate::ui::theme::palette(ui).success,
                 None,
             ),
             TargetState::Sleeping => (tr!("休眠", "Sleeping"), ui.visuals().warn_fg_color, None),
@@ -406,7 +406,7 @@ pub(super) fn paint_debug_icon(
     icon: DebugIcon,
     color: egui::Color32,
 ) {
-    let stroke = egui::Stroke::new(1.5, color);
+    let stroke = egui::Stroke::new(1.5_f32, color);
     let center = rect.center();
     let left = rect.left();
     let right = rect.right();
@@ -652,15 +652,15 @@ pub(super) fn compact_expander(
             .gamma_multiply(0.45)
     };
     let stroke = if response.hovered() {
-        egui::Stroke::new(1.25, ui.visuals().selection.stroke.color)
+        egui::Stroke::new(1.25_f32, ui.visuals().selection.stroke.color)
     } else {
-        egui::Stroke::new(1.0, ui.visuals().widgets.inactive.bg_stroke.color)
+        egui::Stroke::new(1.0_f32, ui.visuals().widgets.inactive.bg_stroke.color)
     };
     ui.painter().rect_filled(rect, 3.0, fill);
     ui.painter()
         .rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
     let center = rect.center();
-    let mark = egui::Stroke::new(1.4, ui.visuals().text_color());
+    let mark = egui::Stroke::new(1.4_f32, ui.visuals().text_color());
     ui.painter().line_segment(
         [
             egui::pos2(center.x - 3.5, center.y),

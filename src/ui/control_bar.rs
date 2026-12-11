@@ -431,7 +431,7 @@ fn run_control(ui: &mut Ui, app: &mut MemRW3App) {
         ui.add(
             egui::Button::new(RichText::new(label).size(13.0).color(egui::Color32::WHITE))
                 .fill(status_color)
-                .stroke(egui::Stroke::new(1.0, status_color)),
+                .stroke(egui::Stroke::new(1.0_f32, status_color)),
         )
     } else {
         ui.add_enabled(false, egui::Button::new(RichText::new(label).size(13.0)))
