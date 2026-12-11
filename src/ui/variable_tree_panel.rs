@@ -6,6 +6,9 @@ use crate::dwarf;
 use crate::dwarf::model::{DwarfModel, NodeId, NodeKind, NodeLocation, SymbolPath};
 use crate::model::{ScalarType, VariablePool};
 use crate::tr;
+use crate::ui::composite_add_dialog::{
+    CompositeAddDialog, CompositeAddOutcome, MAX_COMPOSITE_ADD_LEAVES,
+};
 use crate::ui::plugin::{MemRWPlugin, PluginAction, ToastLevel, VariableCandidate};
 use crate::ui::variable_tree_state::{NodeEditConfig, VariableTreeState};
 
@@ -26,6 +29,7 @@ pub struct VariableTreePanel {
     drag_state: Option<(f32, f32)>,
     height: f32,
     edit_configs: HashMap<NodeId, NodeEditConfig>,
+    composite_dialog: Option<CompositeAddDialog>,
     loaded_elf_path: Option<String>,
     program_generation: u64,
 }
@@ -39,6 +43,7 @@ impl VariableTreePanel {
             drag_state: None,
             height: 250.0,
             edit_configs: HashMap::new(),
+            composite_dialog: None,
             loaded_elf_path: None,
             program_generation: 0,
         }
@@ -79,6 +84,7 @@ impl VariableTreePanel {
         {
             self.target = None;
             self.drag_state = None;
+            self.composite_dialog = None;
         }
     }
 
@@ -88,6 +94,7 @@ impl VariableTreePanel {
         }) {
             self.target = None;
             self.drag_state = None;
+            self.composite_dialog = None;
         }
     }
 
@@ -281,6 +288,7 @@ impl VariableTreePanel {
         });
         if close_requested {
             self.target = None;
+            self.composite_dialog = None;
         } else if let Some(popped) = pop_requested
             && let Some(target) = self.target.as_mut()
         {
@@ -328,6 +336,46 @@ impl VariableTreePanel {
                     self.show_selected_properties(ui, plugin, pool, actions);
                 });
         });
+
+        self.show_composite_dialog(ui.ctx(), plugin, pool, actions);
+    }
+
+    fn show_composite_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        plugin: &mut dyn MemRWPlugin,
+        pool: &mut VariablePool,
+        actions: &mut Vec<PluginAction>,
+    ) {
+        let Some(dialog) = self.composite_dialog.as_mut() else {
+            return;
+        };
+        if dialog.plugin_id != plugin.id() {
+            self.composite_dialog = None;
+            return;
+        }
+        match dialog.show(ctx) {
+            CompositeAddOutcome::Open => {}
+            CompositeAddOutcome::Cancel => {
+                self.composite_dialog = None;
+            }
+            CompositeAddOutcome::Confirm {
+                display_name,
+                candidate,
+            } => match plugin.add_composite_candidate(display_name, candidate, pool) {
+                Ok(added) => {
+                    self.composite_dialog = None;
+                    if added {
+                        actions.push(PluginAction::RebuildSlots);
+                    }
+                }
+                Err(error) => {
+                    if let Some(dialog) = self.composite_dialog.as_mut() {
+                        dialog.error = Some(error);
+                    }
+                }
+            },
+        }
     }
 
     fn show_selected_properties(
@@ -358,6 +406,7 @@ impl VariableTreePanel {
         // Keep path/address synchronized with any ancestor array index change while preserving manual address overrides.
         config.sync_from_model(model, node_id, selected_array_indices, false);
 
+        let mut open_composite_dialog: Option<(String, String, u64)> = None;
         let added = crate::ui::vari_properties_ui(
             ui,
             model,
@@ -366,6 +415,22 @@ impl VariableTreePanel {
             selected_array_indices,
             plugin.supports_composite_variables(),
             |ui, default_name, current_config| {
+                let use_composite_modal = current_config.ext_type == ScalarType::Other
+                    && plugin.supports_composite_variables()
+                    && model.is_expandable_composite(node_id);
+                if use_composite_modal {
+                    if ui
+                        .button(tr!("选择成员并添加...", "Select Members & Add..."))
+                        .clicked()
+                    {
+                        open_composite_dialog = Some((
+                            default_name.to_owned(),
+                            current_config.name.clone(),
+                            current_config.address,
+                        ));
+                    }
+                    return false;
+                }
                 let mut candidate = || variable_candidate(model, node_id, current_config);
                 match plugin.add_variable_ui(ui, node_id.0, default_name, &mut candidate, pool) {
                     Ok(added) => added,
@@ -378,6 +443,16 @@ impl VariableTreePanel {
                 }
             },
         );
+        if let Some((display_name, symbol_name, address)) = open_composite_dialog {
+            self.composite_dialog = CompositeAddDialog::new(
+                &self.tree.model,
+                node_id,
+                display_name,
+                symbol_name,
+                address,
+                plugin.id().to_owned(),
+            );
+        }
         if added {
             actions.push(PluginAction::RebuildSlots);
         }
@@ -389,6 +464,7 @@ impl VariableTreePanel {
         self.loaded_elf_path = Some(self.elf_path.trim().to_owned());
         self.program_generation = self.program_generation.wrapping_add(1).max(1);
         self.edit_configs.clear();
+        self.composite_dialog = None;
         Ok(())
     }
 
@@ -429,6 +505,7 @@ impl VariableTreePanel {
         self.program_generation = self.program_generation.wrapping_add(1).max(1);
         self.tree = VariableTreeState::new(model);
         self.edit_configs.clear();
+        self.composite_dialog = None;
         self.target = None;
         self.drag_state = None;
     }
@@ -590,7 +667,15 @@ pub(crate) fn variable_candidate(
             children: Vec::new(),
         });
     }
-    materialize_candidate_node(model, node_id, label, config.name.clone(), config.address)
+    let mut leaf_count = 0usize;
+    materialize_candidate_node(
+        model,
+        node_id,
+        label,
+        config.name.clone(),
+        config.address,
+        &mut leaf_count,
+    )
 }
 
 fn materialize_candidate_node(
@@ -599,6 +684,7 @@ fn materialize_candidate_node(
     label: String,
     name: String,
     address: u64,
+    leaf_count: &mut usize,
 ) -> Result<VariableCandidate, String> {
     let node = model
         .node(node_id)
@@ -615,6 +701,15 @@ fn materialize_candidate_node(
                     "数组 {} 的元素大小为 0，无法展开",
                     "Elements of array {} have size 0 and cannot be expanded.",
                     name
+                ));
+            }
+            if *count > MAX_COMPOSITE_ADD_LEAVES as u64 {
+                return Err(tr!(
+                    "数组 {} 长度 {} 超过单次展开上限 {}",
+                    "Array {} length {} exceeds single-add limit {}",
+                    name,
+                    count,
+                    MAX_COMPOSITE_ADD_LEAVES
                 ));
             }
             for index in 0..*count {
@@ -638,6 +733,7 @@ fn materialize_candidate_node(
                     format!("[{index}]"),
                     format!("{name}[{index}]"),
                     child_address,
+                    leaf_count,
                 )?);
             }
         }
@@ -664,6 +760,7 @@ fn materialize_candidate_node(
                     child.name.clone(),
                     child_name,
                     child_address,
+                    leaf_count,
                 )?);
             }
         }
@@ -671,7 +768,18 @@ fn materialize_candidate_node(
     }
 
     let ext_type = if children.is_empty() {
-        node.default_scalar_type()
+        let st = node.default_scalar_type();
+        if st.is_readable() {
+            *leaf_count += 1;
+            if *leaf_count > MAX_COMPOSITE_ADD_LEAVES {
+                return Err(tr!(
+                    "展开叶子数超过单次上限 {}",
+                    "Expanded leaf count exceeds single-add limit {}",
+                    MAX_COMPOSITE_ADD_LEAVES
+                ));
+            }
+        }
+        st
     } else {
         ScalarType::Other
     };

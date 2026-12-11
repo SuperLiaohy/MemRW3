@@ -139,6 +139,19 @@ pub trait MemRWPlugin {
         pool: &mut VariablePool,
     ) -> Result<bool, String>;
 
+    fn add_composite_candidate(
+        &mut self,
+        _display_name: String,
+        _candidate: VariableCandidate,
+        _pool: &mut VariablePool,
+    ) -> Result<bool, String> {
+        Err(crate::tr!(
+            "该插件不支持添加复合变量",
+            "This plugin does not support composite variables."
+        )
+        .to_owned())
+    }
+
     fn is_dialog_open(&self) -> bool {
         false
     }

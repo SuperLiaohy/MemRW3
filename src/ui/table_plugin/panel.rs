@@ -177,6 +177,28 @@ impl MemRWPlugin for TablePluginState {
         }
     }
 
+    fn add_composite_candidate(
+        &mut self,
+        display_name: String,
+        candidate: VariableCandidate,
+        pool: &mut VariablePool,
+    ) -> Result<bool, String> {
+        if self.roots.iter().any(|root| root.matches_root(&candidate)) {
+            return Err(tr!(
+                "{} 已添加到 Table",
+                "{} is already added to Table.",
+                candidate.name
+            ));
+        }
+        match TableNode::from_candidate(&candidate, display_name, pool, &mut self.next_node_id) {
+            Ok(root) => {
+                self.roots.push(root);
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn save_config(&self, pool: &VariablePool) -> serde_json::Value {
         let config = SavedTableConfig {
             roots: self.roots.iter().map(|root| root.to_saved(pool)).collect(),

@@ -204,8 +204,8 @@ pub fn vari_properties_ui(
                 if config.ext_type == ScalarType::Other {
                     ui.label(
                         RichText::new(tr!(
-                            "将递归添加所有可读取字段；数组会展开全部元素",
-                            "Recursively adds every readable field; arrays expand to all elements"
+                            "点击下方按钮选择要展开的成员与数组切片（数组默认前 32 项，上限 512 叶子）",
+                            "Select members and array slices below (arrays default to 32 items, limit 512 leaves)"
                         ))
                         .color(theme::muted_text(ui))
                         .size(11.0),
