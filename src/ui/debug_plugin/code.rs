@@ -44,10 +44,10 @@ pub(super) fn find_source_breakpoint<'a>(
 }
 
 /// Single authoritative instruction-breakpoint matcher using ISA-aware address normalization.
-pub(super) fn find_instruction_breakpoint<'a>(
-    state: &'a DebugPluginState,
+pub(super) fn find_instruction_breakpoint(
+    state: &DebugPluginState,
     address: u64,
-) -> Option<&'a BreakpointView> {
+) -> Option<&BreakpointView> {
     let isa = state.snapshot.instruction_set;
     let target = normalize_code_address_for_isa(address, isa);
     state.snapshot.breakpoints.iter().find(|breakpoint| {
@@ -881,6 +881,13 @@ pub(super) fn render_inline_source_row(
 }
 
 pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
+    if state.snapshot.remote_image {
+        ui.label(tr!(
+            "MCP 映像禁止自动打开 DWARF 路径。可查看汇编和调用栈。",
+            "Automatic DWARF file access disabled for MCP images. Use disassembly and stack frames."
+        ));
+        return;
+    }
     let frame_location = state
         .snapshot
         .frames

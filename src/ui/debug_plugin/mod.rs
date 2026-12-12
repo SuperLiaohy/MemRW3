@@ -338,8 +338,13 @@ impl MemRWPlugin for DebugPluginState {
             self.resolve_pending_assembly_scroll();
         }
 
-        if (was_connected && !ctx.connected) || (was_active && !self.snapshot.active) {
+        if was_connected && !ctx.connected {
             self.pending_request_id = None;
+            self.pending.clear();
+        }
+        if (was_connected && !ctx.connected) || (was_active && !self.snapshot.active) {
+            self.expanded_variables.clear();
+            self.variable_edits.clear();
         }
 
         if old_stop_id != self.snapshot.stop_id {
@@ -357,17 +362,6 @@ impl MemRWPlugin for DebugPluginState {
 
         self.connected = ctx.connected;
         self.acquisition_requested = ctx.acquisition_requested;
-        if self.snapshot.active
-            && !self.acquisition_requested
-            && !self.is_command_pending()
-            && !self
-                .pending
-                .iter()
-                .any(|(_, command)| matches!(command, DebugCommand::Stop))
-        {
-            self.enqueue_command(DebugCommand::Stop);
-        }
-
         if old_stop_id != self.snapshot.stop_id
             || old_selected_frame != self.snapshot.selected_frame
         {
@@ -383,6 +377,11 @@ impl MemRWPlugin for DebugPluginState {
             }
         }
 
+        // Keep deferred settings and breakpoint restoration until the GUI owns
+        // the hardware again. Global stop is a worker command, not a frame edge.
+        if ctx.hardware_busy {
+            return Vec::new();
+        }
         if !self.queued_after_load.is_empty() {
             let breakpoints = std::mem::take(&mut self.queued_after_load);
             self.enqueue_command(DebugCommand::ReplaceBreakpoints(breakpoints));
@@ -401,16 +400,27 @@ impl MemRWPlugin for DebugPluginState {
         self.variable_edits.clear();
     }
 
+    fn on_debug_rejected(&mut self, request_id: u64) {
+        if self.pending_request_id == Some(request_id) {
+            self.pending_request_id = None;
+        }
+    }
+
+    fn on_acquisition_stopped(&mut self) -> Vec<PluginAction> {
+        self.acquisition_requested = false;
+        self.pending.clear();
+        self.pending_request_id = None;
+        self.reset_data();
+        Vec::new()
+    }
+
     fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
         if enabled {
             Vec::new()
         } else {
-            let request_id = self.enqueue_command(DebugCommand::Stop);
-            self.pending.retain(|(id, _)| *id != request_id);
-            vec![PluginAction::Debug {
-                request_id,
-                command: DebugCommand::Stop,
-            }]
+            self.pending.clear();
+            self.enqueue_command(DebugCommand::Stop);
+            self.drain_pending_actions()
         }
     }
 
@@ -471,7 +481,7 @@ impl MemRWPlugin for DebugPluginState {
         self.workspace_layout
             .show_splitters(ui, ctx.viewport_id, rects);
 
-        if self.show_settings_modal {
+        if ui.is_enabled() && self.show_settings_modal {
             self.render_settings_modal(ui.ctx());
         }
 

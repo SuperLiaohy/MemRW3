@@ -120,6 +120,19 @@ fn unified_breakpoint_matchers_handle_relocation_disabled_and_isa_addresses() {
 }
 
 #[test]
+fn local_rejection_unlocks_only_the_matching_pending_command() {
+    let mut plugin = super::DebugPluginState::default();
+    let first = plugin.enqueue_command(DebugCommand::Halt);
+    let last = plugin.enqueue_command(DebugCommand::Stop);
+    plugin.drain_pending_actions();
+    plugin.on_debug_rejected(first);
+    assert!(plugin.is_command_pending());
+    plugin.on_debug_rejected(last);
+    assert!(!plugin.is_command_pending());
+    assert!(plugin.snapshot.last_handled_request_id.is_none());
+}
+
+#[test]
 fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() {
     let mut plugin = super::DebugPluginState::default();
     let pool = VariablePool::default();
@@ -497,7 +510,7 @@ fn disabling_debug_plugin_requests_debug_stop_without_auto_restart() {
 }
 
 #[test]
-fn stopping_global_acquisition_stops_an_active_debug_engine_once() {
+fn a_stale_active_snapshot_never_queues_a_deferred_stop() {
     let mut plugin = super::DebugPluginState::default();
     let pool = VariablePool::default();
     let frame_data = FrameData::default();
@@ -508,6 +521,9 @@ fn stopping_global_acquisition_stops_an_active_debug_engine_once() {
         ..Default::default()
     };
     let context = eframe::egui::Context::default();
+    plugin.enqueue_command(DebugCommand::Halt);
+    assert!(plugin.on_acquisition_stopped().is_empty());
+    assert!(!plugin.is_command_pending());
     let actions = plugin.update(PluginUpdateContext {
         pool: &pool,
         frame_data: &frame_data,
@@ -515,17 +531,11 @@ fn stopping_global_acquisition_stops_an_active_debug_engine_once() {
         running: false,
         acquisition_requested: false,
         connected: true,
-        hardware_busy: false,
+        hardware_busy: true,
         debug_snapshot: &snapshot,
         egui_ctx: &context,
     });
-    assert!(matches!(
-        actions.as_slice(),
-        [PluginAction::Debug {
-            command: DebugCommand::Stop,
-            ..
-        }]
-    ));
+    assert!(actions.is_empty());
 
     let repeated = plugin.update(PluginUpdateContext {
         pool: &pool,
@@ -542,7 +552,7 @@ fn stopping_global_acquisition_stops_an_active_debug_engine_once() {
 }
 
 #[test]
-fn legacy_debug_config_defaults_to_attach_start_mode() {
+fn omitted_debug_start_mode_defaults_to_attach() {
     let mut plugin = super::DebugPluginState {
         start_mode: DebugStartMode::Reset,
         ..Default::default()
