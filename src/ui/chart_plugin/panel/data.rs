@@ -26,6 +26,23 @@ fn write_csv_header(writer: &mut impl Write, legends: &[ChartLegend]) -> std::io
     writer.flush()
 }
 
+// Each recording owns a new file, even when a plugin resumes in the same session.
+fn create_log(base: &std::path::Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    let mut path = base.to_owned();
+    for suffix in 1u64.. {
+        match std::fs::File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut name = base.file_stem().ok_or(error)?.to_owned();
+                name.push(format!("-{suffix}.csv"));
+                path = base.with_file_name(name);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
 pub(super) fn update_chart_data(
     state: &mut ChartPluginState,
     pool: &VariablePool,
@@ -34,25 +51,26 @@ pub(super) fn update_chart_data(
     acquisition_requested: bool,
 ) {
     if acquisition_requested {
-        if !state.was_running {
-            state.was_running = true;
+        if !state.was_requested {
+            state.was_requested = true;
             if let Some(log_file) = &state.log_file {
-                match std::fs::File::create(log_file).and_then(|file| {
+                match create_log(log_file).and_then(|(path, file)| {
                     let mut writer = BufWriter::new(file);
                     write_csv_header(&mut writer, &state.legends)?;
-                    Ok(writer)
+                    Ok((path, writer))
                 }) {
-                    Ok(writer) => {
-                        state.log_writer = Some(writer);
-                        state.logging_active = true;
+                    Ok((path, writer)) => {
                         state.pending_toasts.push((
                             ToastLevel::Success,
-                            tr!("Log 开始", "Log started.").to_owned(),
+                            tr!(
+                                "开始录制 CSV，保存至 {}",
+                                "Recording CSV to {}",
+                                path.display()
+                            ),
                         ));
+                        state.log_writer = Some((path, writer));
                     }
                     Err(err) => {
-                        state.log_writer = None;
-                        state.logging_active = false;
                         state.pending_toasts.push((
                             ToastLevel::Error,
                             tr!("CSV 日志创建失败: {}", "Failed to create CSV log: {}", err),
@@ -102,34 +120,26 @@ pub(super) fn update_chart_data(
                 }
             }
         }
-    } else {
-        if let Some(toast) = state.stop_logging() {
-            state.pending_toasts.push(toast);
-        }
-        state.was_running = false;
+    } else if let Some(toast) = state.stop_logging() {
+        state.pending_toasts.push(toast);
     }
 
-    if running && state.logging_active {
-        let write_result = if let Some(writer) = &mut state.log_writer {
-            write_log_frame(
-                writer,
-                &mut state.log_positions,
-                &state.legends,
-                pool,
-                frame_data,
-            )
-            .and_then(|wrote_any| {
-                if wrote_any {
-                    writer.flush()?;
-                }
-                Ok(())
-            })
-        } else {
+    if running && let Some((_, writer)) = &mut state.log_writer {
+        let write_result = write_log_frame(
+            writer,
+            &mut state.log_positions,
+            &state.legends,
+            pool,
+            frame_data,
+        )
+        .and_then(|wrote_any| {
+            if wrote_any {
+                writer.flush()?;
+            }
             Ok(())
-        };
+        });
         if let Err(err) = write_result {
             state.log_writer = None;
-            state.logging_active = false;
             state.pending_toasts.push((
                 ToastLevel::Error,
                 tr!(

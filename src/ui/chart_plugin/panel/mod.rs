@@ -97,9 +97,8 @@ pub struct ChartPluginState {
     pub legend_collapsed: bool,
     pub td_split_ratio: f32,
     pub log_file: Option<std::path::PathBuf>,
-    log_writer: Option<BufWriter<std::fs::File>>,
+    log_writer: Option<(std::path::PathBuf, BufWriter<std::fs::File>)>,
     log_positions: Vec<usize>,
-    logging_active: bool,
     pub cursor_txt: String,
     pub show_fft: bool,
     pub show_sparse_points: bool,
@@ -112,7 +111,7 @@ pub struct ChartPluginState {
     fft_reset_auto_bounds: bool,
     pub td_scroll_mode: FftScrollMode,
     td_plot_bounds: Option<(f64, f64, f64, f64)>,
-    was_running: bool,
+    was_requested: bool,
     paused: bool,
     needs_monotonic_check: bool,
 }
@@ -144,7 +143,6 @@ impl Default for ChartPluginState {
             log_file: None,
             log_writer: None,
             log_positions: Vec::new(),
-            logging_active: false,
             cursor_txt: String::new(),
             show_fft: false,
             show_sparse_points: false,
@@ -157,7 +155,7 @@ impl Default for ChartPluginState {
             fft_reset_auto_bounds: false,
             td_scroll_mode: FftScrollMode::Both,
             td_plot_bounds: None,
-            was_running: false,
+            was_requested: false,
             paused: false,
             needs_monotonic_check: false,
         }
@@ -239,15 +237,22 @@ impl ChartPluginState {
         var_ids
     }
 
-    pub(super) fn stop_logging(&mut self) -> Option<(ToastLevel, String)> {
-        let had_active = self.logging_active || self.log_writer.is_some();
-        self.logging_active = false;
-        let flush_result = self.log_writer.take().map(|mut writer| writer.flush());
-        if !had_active {
-            return None;
-        }
-        match flush_result {
-            Some(Err(err)) => Some((
+    fn is_logging(&self) -> bool {
+        self.log_writer.is_some()
+    }
+
+    fn displayed_log_path(&self) -> Option<&std::path::PathBuf> {
+        self.log_writer
+            .as_ref()
+            .map(|(path, _)| path)
+            .or(self.log_file.as_ref())
+    }
+
+    fn stop_logging(&mut self) -> Option<(ToastLevel, String)> {
+        self.was_requested = false;
+        let (_, mut writer) = self.log_writer.take()?;
+        match writer.flush() {
+            Err(err) => Some((
                 ToastLevel::Error,
                 tr!("CSV 日志刷盘失败: {}", "Failed to flush CSV log: {}", err),
             )),
@@ -367,18 +372,21 @@ impl MemRWPlugin for ChartPluginState {
         actions
     }
 
+    fn on_acquisition_stopped(&mut self) -> Vec<PluginAction> {
+        self.stop_logging()
+            .map(|(level, message)| PluginAction::Toast { level, message })
+            .into_iter()
+            .collect()
+    }
+
     fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
-        let mut actions = Vec::new();
-        if !enabled {
-            self.paused = true;
-            self.needs_monotonic_check = true;
-            self.was_running = false;
-            if let Some((level, message)) = self.stop_logging() {
-                actions.push(PluginAction::Toast { level, message });
-            }
+        self.paused = !enabled;
+        let mut actions = if enabled {
+            Vec::new()
         } else {
-            self.paused = false;
-        }
+            self.needs_monotonic_check = true;
+            self.on_acquisition_stopped()
+        };
         for legend in &self.legends {
             if let Some(binding_id) = legend.binding_id {
                 actions.push(PluginAction::SetVariableEnabled {
@@ -395,7 +403,6 @@ impl MemRWPlugin for ChartPluginState {
             self.pending_toasts.push(toast);
         }
         self.clear_history_only();
-        self.was_running = false;
         self.needs_monotonic_check = false;
     }
 
@@ -410,7 +417,7 @@ impl MemRWPlugin for ChartPluginState {
         );
         if ui
             .add_enabled(
-                !self.logging_active,
+                !self.is_logging(),
                 egui::Button::new(RichText::new(tr!("+ 添加变量", "+ Add variable")).size(11.5))
                     .min_size(egui::vec2(0.0, TOOLBAR_BUTTON_HEIGHT)),
             )
@@ -500,11 +507,11 @@ impl MemRWPlugin for ChartPluginState {
         let mut curve_name = temp_text_value(ui, name_id, name_default_id, default_name);
 
         let mut added = false;
-        ui.add_enabled_ui(!self.logging_active, |ui| {
+        ui.add_enabled_ui(!self.is_logging(), |ui| {
             chart_add_config_ui(ui, default_name, &mut curve_name, &mut chart_color);
             added = ui.button(tr!("添加到 Chart", "Add to Chart")).clicked();
         });
-        if self.logging_active {
+        if self.is_logging() {
             ui.small(
                 RichText::new(tr!(
                     "CSV 记录期间不可添加曲线",
@@ -519,7 +526,7 @@ impl MemRWPlugin for ChartPluginState {
             d.insert_temp(name_id, curve_name.clone());
         });
 
-        if added && !self.logging_active {
+        if added && !self.is_logging() {
             let candidate = candidate()?;
             let (variable_id, binding_id) =
                 pool.bind_candidate(&candidate, !self.paused, SamplingRequest::FULL_SPEED_STREAM);
@@ -541,7 +548,7 @@ impl MemRWPlugin for ChartPluginState {
         candidate: VariableCandidate,
         pool: &mut dyn VariableBinder,
     ) -> Result<bool, String> {
-        if self.logging_active {
+        if self.is_logging() {
             return Err(tr!(
                 "CSV 记录期间不可添加曲线",
                 "Cannot add curves while CSV logging is active."

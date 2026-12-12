@@ -64,8 +64,8 @@ pub(super) fn chart_panel(
                     outcome.clear_stream_buffers = true;
                 }
 
-                let can_reset_timer = timer_started && !state.logging_active;
-                let reset_disabled_hint = if state.logging_active {
+                let can_reset_timer = timer_started && !state.is_logging();
+                let reset_disabled_hint = if state.is_logging() {
                     tr!(
                         "CSV 日志记录期间不可重置计时器",
                         "Cannot reset the timer while CSV logging is active"
@@ -336,7 +336,7 @@ pub(super) fn chart_panel(
                 );
 
                 // CSV Log popup pill
-                let csv_label = if let Some(ref p) = state.log_file {
+                let csv_label = if let Some(p) = state.displayed_log_path() {
                     let fname = p.file_name().unwrap_or_default().to_string_lossy();
                     let short = if fname.chars().count() > 14 {
                         let prefix: String = fname.chars().take(13).collect();
@@ -344,7 +344,7 @@ pub(super) fn chart_panel(
                     } else {
                         fname.into_owned()
                     };
-                    if state.logging_active {
+                    if state.is_logging() {
                         format!("● {short}")
                     } else {
                         format!("📄 {short}")
@@ -358,7 +358,7 @@ pub(super) fn chart_panel(
                     ui,
                     csv_popup_id,
                     csv_label,
-                    state.log_file.is_some() || state.logging_active,
+                    state.log_file.is_some(),
                     tr!(
                         "CSV 数据录制设置（采集开始时自动写入）",
                         "CSV logging settings (writes automatically during acquisition)"
@@ -367,7 +367,7 @@ pub(super) fn chart_panel(
                         ui.set_min_width(240.0);
                         ui.strong(tr!("CSV 日志录制", "CSV Logging"));
                         ui.separator();
-                        if let Some(ref path) = state.log_file {
+                        if let Some(path) = state.displayed_log_path() {
                             ui.label(
                                 RichText::new(path.display().to_string())
                                     .size(11.0)
@@ -381,7 +381,7 @@ pub(super) fn chart_panel(
                                     .color(theme::muted_text(ui)),
                             );
                         }
-                        if state.logging_active {
+                        if state.is_logging() {
                             ui.colored_label(
                                 theme::palette(ui).success,
                                 tr!("● 正在写入 CSV…", "● Recording to CSV…"),
@@ -389,7 +389,7 @@ pub(super) fn chart_panel(
                         }
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.add_enabled_ui(!state.logging_active, |ui| {
+                            ui.add_enabled_ui(!state.is_logging(), |ui| {
                                 if compact_button(ui, tr!("选择文件...", "Choose file...")).clicked()
                                 {
                                     if let Some(p) = crate::ui::file_dialog()
@@ -421,7 +421,7 @@ pub(super) fn chart_panel(
                             .color(theme::muted_text(ui)),
                     );
                     ui.add_space(6.0);
-                    ui.add_enabled_ui(!state.logging_active, |ui| {
+                    ui.add_enabled_ui(!state.is_logging(), |ui| {
                         if ui
                             .button(tr!("📋 打开变量树添加曲线", "📋 Open variable tree"))
                             .clicked()
@@ -512,7 +512,7 @@ pub(super) fn chart_panel(
             }
         });
 
-        if state.show_line_dialog {
+        if ui.is_enabled() && state.show_line_dialog {
             if let Some(edit_id) = state.editing_legend
                 && let Some(legend) = state.legend_by_id(edit_id)
             {
@@ -540,6 +540,7 @@ pub(super) fn chart_panel(
                                 ui.separator();
                                 let (ext_name, ext_addr, ext_type, ext_size) =
                                     ext_info.unwrap_or((String::new(), 0, ScalarType::U32, 0));
+                                let logging_active = state.is_logging();
                                 action = super::super::line_dialog::line_dialog_ui(
                                     ui,
                                     &mut state.edit_curve_name,
@@ -553,7 +554,7 @@ pub(super) fn chart_panel(
                                     &ext_type,
                                     ext_size,
                                     running,
-                                    state.logging_active,
+                                    logging_active,
                                 );
                             });
                     });
@@ -563,13 +564,13 @@ pub(super) fn chart_panel(
                 if let Some(act) = action {
                     match act {
                         super::super::line_dialog::DialogAction::Delete => {
-                            if !state.logging_active {
+                            if !state.is_logging() {
                                 state.remove_legend_by_id(edit_id);
                             }
                         }
                         super::super::line_dialog::DialogAction::Cancel => {}
                         super::super::line_dialog::DialogAction::Confirm => {
-                            let logging_active = state.logging_active;
+                            let logging_active = state.is_logging();
                             let new_name = std::mem::take(&mut state.edit_curve_name);
                             let new_color = state.edit_color;
                             let new_line_width = state.edit_line_width;

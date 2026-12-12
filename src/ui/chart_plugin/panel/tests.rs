@@ -106,9 +106,11 @@ fn chart_config_v2_roundtrips_pool_indices_and_rejects_legacy_array() {
     let kept_id = add_u8(&mut pool, "kept", 0x1004);
     pool.remove(dropped_id);
 
-    let mut state = ChartPluginState::default();
-    state.show_sparse_points = true;
-    state.sparse_point_threshold = 17;
+    let mut state = ChartPluginState {
+        show_sparse_points: true,
+        sparse_point_threshold: 17,
+        ..Default::default()
+    };
     state.add_legend(kept_id, None, &pool, "Kept".into(), egui::Color32::GREEN);
     let payload = state.save_config(&pool);
 
@@ -174,13 +176,13 @@ fn debug_halt_keeps_the_acquisition_session_open() {
     let mut state = ChartPluginState::default();
 
     update_chart_data(&mut state, &pool, &frame_data, true, true);
-    assert!(state.was_running);
+    assert!(state.was_requested);
 
     update_chart_data(&mut state, &pool, &frame_data, false, true);
-    assert!(state.was_running);
+    assert!(state.was_requested);
 
     update_chart_data(&mut state, &pool, &frame_data, false, false);
-    assert!(!state.was_running);
+    assert!(!state.was_requested);
 }
 
 #[test]
@@ -196,12 +198,12 @@ fn resetting_data_starts_with_an_empty_time_epoch() {
         egui::Color32::WHITE,
     );
     state.legends[0].push_prepared(10.0, 1.0);
-    state.was_running = true;
+    state.was_requested = true;
 
     state.reset_data();
 
     assert!(state.legends[0].data_history.is_empty());
-    assert!(!state.was_running);
+    assert!(!state.was_requested);
     assert!(state.auto_scroll);
 }
 
@@ -592,19 +594,25 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
         egui::Color32::WHITE,
     );
 
-    let csv_path =
-        std::env::temp_dir().join(format!("memrw3_chart_pause_{}.csv", std::process::id()));
+    let csv_path = std::env::temp_dir().join(format!(
+        "memrw3_chart_pause_{}_{}.csv",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     state.log_file = Some(csv_path.clone());
 
     let mut frame_data = HashMap::new();
     frame_data.insert(var_id, vec![(10.0, [5; 8]), (11.0, [6; 8])]);
     update_chart_data(&mut state, &pool, &frame_data, true, true);
-    assert!(state.logging_active);
+    assert!(state.is_logging());
     assert_eq!(state.legends[0].data_history.len(), 2);
 
     // Pausing disables stream bindings and flushes/closes the CSV safely.
     let pause_actions = state.on_enabled_changed(false);
-    assert!(!state.logging_active);
+    assert!(!state.is_logging());
     assert!(pause_actions.iter().any(|action| matches!(
         action,
         PluginAction::SetVariableEnabled {
@@ -621,7 +629,6 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
     )));
 
     let csv_contents = std::fs::read_to_string(&csv_path).unwrap();
-    let _ = std::fs::remove_file(&csv_path);
     assert!(csv_contents.starts_with("timestamp,\"sig, \"\"1\"\"\"\n"));
     assert!(csv_contents.contains("10.000000,5.000000\n"));
 
@@ -635,11 +642,22 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
         } if *id == binding_id
     )));
 
-    // Clear log_file so resuming does not recreate temp file.
-    state.log_file = None;
     let mut restarted_frame = HashMap::new();
     restarted_frame.insert(var_id, vec![(0.0, [1; 8]), (0.5, [2; 8])]);
     update_chart_data(&mut state, &pool, &restarted_frame, true, true);
+    let second_path = state.displayed_log_path().unwrap().clone();
+    assert_ne!(second_path, csv_path);
+    assert_eq!(state.on_acquisition_stopped().len(), 1);
+    assert!(state.on_acquisition_stopped().is_empty());
+    assert!(!state.is_logging() && !state.was_requested);
+    assert_eq!(std::fs::read_to_string(&csv_path).unwrap(), csv_contents);
+    assert!(
+        std::fs::read_to_string(&second_path)
+            .unwrap()
+            .contains("0.500000,2.000000")
+    );
+    std::fs::remove_file(csv_path).unwrap();
+    std::fs::remove_file(second_path).unwrap();
     assert_eq!(state.legends[0].data_history.len(), 2);
     assert_eq!(state.legends[0].data_history.front().unwrap().x, 0.0);
     assert_eq!(state.legends[0].data_history.back().unwrap().x, 0.5);
@@ -755,7 +773,7 @@ fn line_width_defaults_per_curve_override_and_config_v2_roundtrip() {
     assert_eq!(restored.legends[0].line_width, None);
     assert_eq!(restored.legends[1].line_width, Some(4.5));
 
-    // Legacy v2 config missing line_width/td_split_ratio still loads cleanly with defaults.
+    // Optional plot settings use the panel defaults.
     let v2_without_width = serde_json::json!({
         "legends": [{
             "pool_index": 0,
@@ -765,12 +783,12 @@ fn line_width_defaults_per_curve_override_and_config_v2_roundtrip() {
             "buffer_size": 5000
         }]
     });
-    let mut compat = ChartPluginState::default();
-    compat
+    let mut default_width = ChartPluginState::default();
+    default_width
         .load_config(&v2_without_width, &mut restored_pool)
         .unwrap();
-    assert!((compat.line_width - DEFAULT_TD_LINE_WIDTH).abs() < 1e-5);
-    assert_eq!(compat.legends[0].line_width, None);
+    assert!((default_width.line_width - DEFAULT_TD_LINE_WIDTH).abs() < 1e-5);
+    assert_eq!(default_width.legends[0].line_width, None);
 }
 
 #[test]

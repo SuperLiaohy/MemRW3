@@ -178,6 +178,15 @@ pub trait MemRWPlugin {
         Vec::new()
     }
 
+    /// End the global sampling session immediately, even for hidden or paused
+    /// plugins. A target halt is only a suspension and never triggers this hook.
+    fn on_acquisition_stopped(&mut self) -> Vec<PluginAction> {
+        Vec::new()
+    }
+
+    /// A local rejection never produces a worker acknowledgement.
+    fn on_debug_rejected(&mut self, _request_id: u64) {}
+
     fn reset_data(&mut self) {}
 
     /// Render the plugin-owned left/center section of the unified plugin header bar.
