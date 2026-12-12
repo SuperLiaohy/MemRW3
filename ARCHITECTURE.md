@@ -359,6 +359,10 @@ Debug 工作区底部拆分为局部变量和 CPU 寄存器两个可调整面板
 ELF。重新连接不会自动启动调试；用户选择 Attach 或 Reset 并启动后，Worker 才查询
 硬件断点容量并安装逻辑断点。异步 UI 使用 `request_id` / `revision` / `program_generation` 确定性对账，防止过期结果覆盖新状态或命令被拒时永久锁死待决状态。
 
+## MCP 设计提案
+
+[共享调试会话与工具契约](docs/mcp/README.md)描述 Agent 如何提交外部构建的 ELF/AXF，并在同一 GUI 会话中验证固件。[CSV 录制与读取](docs/mcp/csv.md)说明如何按时间窗口比较调参结果。当前程序尚未提供 MCP 端点。
+
 ## 当前限制
 
 - 当前使用 core 0；模型保留了向多核扩展的空间，但尚未提供核心选择器。

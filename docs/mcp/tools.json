@@ -1,0 +1,340 @@
+{
+  "tools": [
+    {
+      "name": "memrw_run_check",
+      "description": "Submit one board check in the authorized GUI session. This can overwrite flash, reset, run and halt the target. Use a new operation_id per intended attempt. Query memrw_result after submission or a lost reply. Never retry an uncertain write under a new ID.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["session_id", "state_token", "operation_id", "artifact", "checkpoint", "expect", "run_timeout_ms"],
+        "properties": {
+          "session_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "state_token": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "operation_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,96}$" },
+          "artifact": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "sha256"],
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Relative to the authorized build root. Use forward slashes.",
+                "maxLength": 1024,
+                "pattern": "\\.(?:[Ee][Ll][Ff]|[Aa][Xx][Ff])$",
+                "not": { "pattern": "^/|(^|/)\\.\\.(/|$)|[:\\\\\\u0000-\\u001f]" }
+              },
+              "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+            }
+          },
+          "checkpoint": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "line"],
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Project-relative source file with a unique DWARF match.",
+                "maxLength": 1024,
+                "minLength": 1,
+                "not": { "pattern": "^/|(^|/)\\.\\.(/|$)|[:\\\\\\u0000-\\u001f]" }
+              },
+              "line": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+            }
+          },
+          "expect": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["symbol", "equals"],
+            "properties": {
+              "symbol": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Unique SymbolPath of an integer in approved RAM." },
+              "equals": { "type": "string", "pattern": "^(0|-?[1-9][0-9]{0,19})$" }
+            }
+          },
+          "run_timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000 }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operation_id", "accepted"],
+        "properties": {
+          "operation_id": { "type": "string" },
+          "accepted": { "type": "boolean" },
+          "error_code": { "type": "string", "minLength": 1 }
+        },
+        "if": { "properties": { "accepted": { "const": false } } },
+        "then": { "required": ["error_code"] },
+        "else": { "not": { "required": ["error_code"] } }
+      },
+      "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true }
+    },
+    {
+      "name": "memrw_result",
+      "description": "Look up an operation for the original GUI session. Does not touch the probe. Poll pending operations under the same ID. A failed check means the measured value differed. A recorded CSV is ready to read and makes no claim about algorithm performance.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["session_id", "operation_id"],
+        "properties": {
+          "session_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "operation_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,96}$" },
+          "wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 0 }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operation_id", "status", "phase", "flash"],
+        "properties": {
+          "operation_id": { "type": "string" },
+          "status": { "enum": ["pending", "passed", "failed", "inconclusive", "cancelled", "error", "stopped", "recorded"] },
+          "phase": { "enum": ["lookup", "preflight", "quiesce", "program", "reset_halt", "arm", "run", "evaluate", "capture", "cleanup"] },
+          "flash": { "enum": ["not_started", "in_progress", "verified", "unknown"] },
+          "artifact_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+          "csv": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["csv_id", "file_name", "rows", "elapsed_us", "dropped_rows", "missed_intervals", "missing_values"],
+            "properties": {
+              "csv_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "file_name": { "type": "string", "minLength": 1 },
+              "rows": { "type": "integer", "minimum": 0 },
+              "elapsed_us": { "type": "integer", "minimum": 0 },
+              "dropped_rows": { "type": "integer", "minimum": 0 },
+              "missed_intervals": { "type": "integer", "minimum": 0 },
+              "missing_values": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "stop": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["ref", "reason", "checkpoint_hit"],
+            "properties": {
+              "ref": { "type": "string", "minLength": 1 },
+              "reason": { "type": "string", "minLength": 1 },
+              "pc": { "type": "string", "pattern": "^0x[0-9a-fA-F]{1,16}$" },
+              "path": { "type": "string", "minLength": 1 },
+              "line": { "type": "integer", "minimum": 1 },
+              "checkpoint_hit": { "type": "boolean" }
+            }
+          },
+          "observation": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["symbol", "type", "expected", "actual"],
+            "properties": {
+              "symbol": { "type": "string", "minLength": 1 },
+              "type": { "enum": ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] },
+              "expected": { "type": "string", "pattern": "^(0|-?[1-9][0-9]{0,19})$" },
+              "actual": { "type": "string", "pattern": "^(0|-?[1-9][0-9]{0,19})$" }
+            }
+          },
+          "error_code": { "type": "string", "minLength": 1 },
+          "warnings": { "type": "array", "items": { "type": "string", "maxLength": 512 }, "maxItems": 16 }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "status": { "const": "recorded" } } },
+            "then": {
+              "required": ["csv", "artifact_sha256", "generation"],
+              "not": { "required": ["error_code"] },
+              "properties": {
+                "phase": { "const": "capture" },
+                "csv": {
+                  "properties": {
+                    "rows": { "minimum": 1 },
+                    "elapsed_us": { "minimum": 1 },
+                    "dropped_rows": { "const": 0 },
+                    "missed_intervals": { "const": 0 },
+                    "missing_values": { "const": 0 }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": { "required": ["csv"] },
+            "then": {
+              "properties": {
+                "status": { "enum": ["recorded", "inconclusive", "cancelled", "error"] },
+                "phase": { "enum": ["capture", "cleanup"] },
+                "flash": { "const": "not_started" }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "status": { "enum": ["passed", "failed"] } } },
+            "then": {
+              "required": ["artifact_sha256", "generation", "stop", "observation"],
+              "not": { "required": ["error_code"] },
+              "properties": {
+                "phase": { "const": "evaluate" },
+                "flash": { "const": "verified" },
+                "stop": {
+                  "required": ["pc", "path", "line"],
+                  "properties": {
+                    "reason": { "const": "hardware_breakpoint" },
+                    "checkpoint_hit": { "const": true }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "status": { "enum": ["inconclusive", "cancelled", "error"] } } },
+            "then": { "required": ["error_code"] }
+          },
+          {
+            "if": { "properties": { "status": { "const": "stopped" } } },
+            "then": { "required": ["stop"] }
+          },
+          {
+            "if": { "properties": { "flash": { "const": "in_progress" } } },
+            "then": { "properties": { "status": { "const": "pending" } } }
+          },
+          {
+            "if": { "properties": { "phase": { "const": "lookup" } } },
+            "then": { "properties": { "status": { "const": "error" }, "flash": { "const": "unknown" } } }
+          }
+        ]
+      },
+      "annotations": { "readOnlyHint": true }
+    },
+    {
+      "name": "memrw_csv_start",
+      "description": "Set a new CSV filename and record RAM signals for a bounded time in the current GUI session. Never overwrite a file. Running mode observes a running core. Resume mode explicitly continues a halted core at stop_ref. The timer stops recording only. Poll memrw_result for the finalized csv_id.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["session_id", "state_token", "operation_id", "file_name", "symbols", "duration_ms", "interval_us", "start_mode"],
+        "properties": {
+          "session_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "state_token": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "operation_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,96}$" },
+          "file_name": {
+            "type": "string",
+            "description": "A new file in the user-approved CSV directory. No path components.",
+            "minLength": 5,
+            "maxLength": 128,
+            "pattern": "\\.[Cc][Ss][Vv]$",
+            "not": { "pattern": "^[. ]|[/\\\\:*?\"<>|\\u0000-\\u001f]" }
+          },
+          "symbols": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+          },
+          "duration_ms": { "type": "integer", "minimum": 1, "maximum": 600000 },
+          "interval_us": { "type": "integer", "minimum": 1, "maximum": 10000000, "description": "Requested sampling period, not a guaranteed rate." },
+          "start_mode": { "enum": ["running", "resume"] },
+          "stop_ref": { "type": "string", "minLength": 1, "maxLength": 128 }
+        },
+        "if": { "properties": { "start_mode": { "const": "resume" } } },
+        "then": { "required": ["stop_ref"] },
+        "else": { "not": { "required": ["stop_ref"] } }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operation_id", "accepted"],
+        "properties": {
+          "operation_id": { "type": "string" },
+          "accepted": { "type": "boolean" },
+          "error_code": { "type": "string", "minLength": 1 }
+        },
+        "if": { "properties": { "accepted": { "const": false } } },
+        "then": { "required": ["error_code"] },
+        "else": { "not": { "required": ["error_code"] } }
+      },
+      "annotations": { "readOnlyHint": false, "idempotentHint": true }
+    },
+    {
+      "name": "memrw_csv_read",
+      "description": "Read a finalized capture or a GUI-authorized Chart CSV by ID. Select a half-open time window in milliseconds. Use summary for statistics over the whole window or rows for paginated samples. Times in rows are microseconds. Review quality and gaps before comparing runs.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["csv_id", "mode", "start_ms", "end_ms"],
+        "properties": {
+          "csv_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "mode": { "enum": ["summary", "rows"] },
+          "start_ms": { "type": "integer", "minimum": 0 },
+          "end_ms": { "type": "integer", "minimum": 1 },
+          "columns": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+          },
+          "offset": { "type": "integer", "minimum": 0, "default": 0 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 }
+        },
+        "if": { "properties": { "mode": { "const": "summary" } } },
+        "then": { "properties": { "offset": false, "limit": false } }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["csv_id", "mode"],
+        "properties": {
+          "csv_id": { "type": "string", "minLength": 1 },
+          "mode": { "enum": ["summary", "rows", "error"] },
+          "quality": { "enum": ["complete", "partial", "unverified"] },
+          "artifact_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "window_rows": { "type": "integer", "minimum": 0 },
+          "actual_hz": { "type": ["number", "null"], "minimum": 0 },
+          "max_gap_us": { "type": ["integer", "null"], "minimum": 0 },
+          "columns": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string" } },
+          "rows": {
+            "type": "array",
+            "maxItems": 1000,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["t_us", "values"],
+              "properties": {
+                "t_us": { "type": "integer", "minimum": 0 },
+                "values": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": ["number", "string", "null"] } }
+              }
+            }
+          },
+          "next_offset": { "type": ["integer", "null"], "minimum": 1 },
+          "stats": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["count", "missing", "min", "max", "mean", "rms"],
+              "properties": {
+                "count": { "type": "integer", "minimum": 0 },
+                "missing": { "type": "integer", "minimum": 0 },
+                "min": { "type": ["number", "string", "null"] },
+                "max": { "type": ["number", "string", "null"] },
+                "mean": { "type": ["number", "null"] },
+                "rms": { "type": ["number", "null"], "minimum": 0 }
+              }
+            }
+          },
+          "warnings": { "type": "array", "items": { "type": "string", "maxLength": 512 }, "maxItems": 16 },
+          "error_code": { "type": "string", "minLength": 1 }
+        },
+        "if": { "properties": { "mode": { "const": "error" } } },
+        "then": { "required": ["error_code"], "properties": { "rows": false, "stats": false, "next_offset": false } },
+        "else": {
+          "required": ["quality", "window_rows", "actual_hz", "max_gap_us", "columns", "warnings"],
+          "properties": { "error_code": false },
+          "if": { "properties": { "mode": { "const": "rows" } } },
+          "then": { "required": ["rows", "next_offset"], "properties": { "stats": false } },
+          "else": { "required": ["stats"], "properties": { "rows": false, "next_offset": false } }
+        }
+      },
+      "annotations": { "readOnlyHint": true }
+    }
+  ]
+}
