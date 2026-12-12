@@ -150,6 +150,7 @@ impl LatestValue {
 pub type StreamBuffer = RingBuffer<(f64, [u8; 8])>;
 
 pub struct PooledVariable {
+    pub unresolved: bool,
     pub id: usize,
     pub name: String,
     pub address: u64,
@@ -183,6 +184,9 @@ impl PooledVariable {
     }
 
     pub fn effective_demand(&self) -> Option<SamplingDemand> {
+        if self.unresolved {
+            return None;
+        }
         self.active().map(|request| request.demand).max()
     }
 
@@ -269,6 +273,7 @@ impl VariablePool {
         self.next_id += 1;
         let idx = self.variables.len();
         self.variables.push(PooledVariable {
+            unresolved: false,
             id,
             name: spec.name.clone(),
             address: spec.address,
@@ -330,7 +335,8 @@ impl VariablePool {
         size: u32,
     ) -> Option<&PooledVariable> {
         self.variables.iter().find(|variable| {
-            variable.name == name
+            !variable.unresolved
+                && variable.name == name
                 && variable.address == address
                 && &variable.ext_type == ext_type
                 && variable.size == size

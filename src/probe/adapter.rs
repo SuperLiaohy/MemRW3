@@ -11,6 +11,52 @@ pub(crate) fn available_chips() -> Vec<ChipEntry> {
     chips.into_iter().map(ChipEntry::new).collect()
 }
 
+pub(super) fn target_memory(target: &probe_rs::config::Target) -> crate::model::TargetMemory {
+    let Some(core) = target.cores.first() else {
+        return Default::default();
+    };
+    let mut memory = crate::model::TargetMemory::default();
+    for region in &target.memory_map {
+        if let Some(r) = region.as_ram_region()
+            && r.accessible_by(&core.name)
+            && r.is_readable()
+        {
+            memory.ram.push(r.range.clone());
+        }
+        if let Some(r) = region.as_nvm_region()
+            && !r.is_alias
+            && r.accessible_by(&core.name)
+            && r.is_executable()
+            && r.is_readable()
+            && target.flash_algorithms.iter().any(|a| {
+                let range = &a.flash_properties.address_range;
+                range.start <= r.range.start && r.range.end <= range.end
+            })
+        {
+            memory.flash.push(r.range.clone());
+        }
+    }
+    memory
+}
+
+#[test]
+fn h723_uses_application_flash_and_distinct_ram_banks_without_a_probe() {
+    let target = probe_rs::config::Registry::from_builtin_families()
+        .get_target_by_name("STM32H723VG")
+        .unwrap();
+    let memory = target_memory(&target);
+    assert_eq!(memory.flash.len(), 1);
+    assert_eq!(memory.flash[0], 0x08000000..0x08100000);
+    assert!(memory.ram.contains(&(0x20000000..0x20020000)));
+    assert!(memory.ram.contains(&(0x24000000..0x24050000)));
+    assert!(
+        !memory
+            .ram
+            .iter()
+            .any(|r| r.contains(&0x23000000) || r.contains(&0x40000000))
+    );
+}
+
 impl From<WireProtocol> for probe_rs::probe::WireProtocol {
     fn from(protocol: WireProtocol) -> Self {
         match protocol {

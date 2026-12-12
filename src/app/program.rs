@@ -20,6 +20,10 @@ pub(super) struct ProgramState {
 }
 
 impl ProgramState {
+    pub(super) fn adopt(&mut self, path: String, generation: u64) {
+        self.path = path;
+        self.generation = generation;
+    }
     pub(super) fn path(&self) -> &str {
         &self.path
     }
@@ -59,6 +63,7 @@ impl ProgramState {
 
         if let (Some(pool), Some(updates)) = (pool, updates) {
             for (variable, target) in pool.iter_mut().zip(updates) {
+                variable.unresolved = false;
                 variable.size = target.size;
                 variable.address = target.address;
                 variable.ext_type = target.scalar_type;
