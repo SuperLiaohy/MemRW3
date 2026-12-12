@@ -67,7 +67,7 @@ impl ProbeWorker {
         core.spill_registers()
             .map_err(|error| format!("保存窗口寄存器失败: {error}"))?;
         let runtime_isa = core.instruction_set().ok();
-        self.instruction_set = runtime_isa.map(TargetIsa::from_probe_rs);
+        self.instruction_set = runtime_isa.map(TargetIsa::from);
         let registers = DebugRegisters::from_core(core);
         let mut warnings = Vec::new();
         // The register snapshot is authoritative. Stepping helpers may report an

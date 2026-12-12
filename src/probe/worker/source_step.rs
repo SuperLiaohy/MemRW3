@@ -12,7 +12,7 @@ pub(super) fn target_state(status: CoreStatus) -> TargetState {
         CoreStatus::Running => TargetState::Running,
         CoreStatus::Sleeping => TargetState::Sleeping,
         CoreStatus::Halted(reason) => TargetState::Halted {
-            reason: ModelHaltReason::from_probe_rs(reason),
+            reason: ModelHaltReason::from(reason),
         },
         CoreStatus::LockedUp => TargetState::LockedUp,
         CoreStatus::Unknown => TargetState::Unknown,
@@ -49,7 +49,7 @@ pub(super) fn single_step_source(
         force_mask_primask,
     } = plan;
     let runtime_isa = core.instruction_set().ok();
-    let target_isa = runtime_isa.map(TargetIsa::from_probe_rs);
+    let target_isa = runtime_isa.map(TargetIsa::from);
     let normalized_origin_pc = normalize_code_address_for_isa(origin_pc, target_isa);
     let origin = debug_info
         .get_source_location(normalized_origin_pc)

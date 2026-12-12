@@ -21,24 +21,6 @@ pub enum HaltReason {
 }
 
 impl HaltReason {
-    pub fn from_probe_rs(reason: probe_rs::HaltReason) -> Self {
-        match reason {
-            probe_rs::HaltReason::Request => Self::Request,
-            probe_rs::HaltReason::Step => Self::Step,
-            probe_rs::HaltReason::Exception => Self::Exception,
-            probe_rs::HaltReason::Watchpoint => Self::Watchpoint,
-            probe_rs::HaltReason::Breakpoint(cause) => match cause {
-                probe_rs::BreakpointCause::Hardware => Self::HardwareBreakpoint,
-                probe_rs::BreakpointCause::Software => Self::SoftwareBreakpoint,
-                probe_rs::BreakpointCause::Semihosting(_) => Self::Semihosting,
-                probe_rs::BreakpointCause::Unknown => Self::Unknown,
-            },
-            probe_rs::HaltReason::External => Self::External,
-            probe_rs::HaltReason::Multiple => Self::Multiple,
-            probe_rs::HaltReason::Unknown => Self::Unknown,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Request => tr!("调试器暂停请求", "Debug halt request"),
@@ -90,17 +72,6 @@ pub enum TargetIsa {
 }
 
 impl TargetIsa {
-    pub fn from_probe_rs(isa: probe_rs::InstructionSet) -> Self {
-        match isa {
-            probe_rs::InstructionSet::Thumb2 => Self::Thumb2,
-            probe_rs::InstructionSet::A32 => Self::Arm32,
-            probe_rs::InstructionSet::A64 => Self::A64,
-            probe_rs::InstructionSet::RV32 => Self::Rv32,
-            probe_rs::InstructionSet::RV32C => Self::Rv32C,
-            probe_rs::InstructionSet::Xtensa => Self::Xtensa,
-        }
-    }
-
     pub const fn normalize_code_address(self, address: u64) -> u64 {
         match self {
             Self::Thumb2 | Self::Arm32 => address & !1,
@@ -409,7 +380,7 @@ pub struct DebugSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{HaltReason, TargetIsa};
+    use super::TargetIsa;
 
     #[test]
     fn target_isa_clears_thumb_bit_only_for_arm_architectures() {
@@ -432,20 +403,6 @@ mod tests {
         assert_eq!(
             TargetIsa::A64.normalize_code_address(0x0000_1004),
             0x0000_1004
-        );
-    }
-
-    #[test]
-    fn halt_reason_maps_probe_rs_variants() {
-        assert_eq!(
-            HaltReason::from_probe_rs(probe_rs::HaltReason::Breakpoint(
-                probe_rs::BreakpointCause::Hardware
-            )),
-            HaltReason::HardwareBreakpoint
-        );
-        assert_eq!(
-            HaltReason::from_probe_rs(probe_rs::HaltReason::Step),
-            HaltReason::Step
         );
     }
 }

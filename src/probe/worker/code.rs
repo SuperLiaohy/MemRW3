@@ -75,7 +75,7 @@ impl ProgramCode {
         runtime_isa: Option<InstructionSet>,
     ) -> Result<Vec<InstructionView>, String> {
         let instruction_set = self.effective_isa(runtime_isa);
-        let target_isa = Some(TargetIsa::from_probe_rs(instruction_set));
+        let target_isa = Some(TargetIsa::from(instruction_set));
         let normalized = around.map(|address| normalize_code_address_for_isa(address, target_isa));
         let section = match normalized {
             Some(address) => self
@@ -142,7 +142,7 @@ impl ProgramCode {
         address: u64,
         runtime_isa: Option<InstructionSet>,
     ) -> bool {
-        let isa = Some(TargetIsa::from_probe_rs(self.effective_isa(runtime_isa)));
+        let isa = Some(TargetIsa::from(self.effective_isa(runtime_isa)));
         let address = normalize_code_address_for_isa(address, isa);
         self.sections.iter().any(|section| {
             address >= section.address
@@ -159,7 +159,7 @@ impl ProgramCode {
         runtime_isa: Option<InstructionSet>,
     ) -> Option<DecodedInstruction> {
         let instruction_set = self.effective_isa(runtime_isa);
-        let isa = Some(TargetIsa::from_probe_rs(instruction_set));
+        let isa = Some(TargetIsa::from(instruction_set));
         let address = normalize_code_address_for_isa(address, isa);
         let section = self.sections.iter().find(|section| {
             address >= section.address
@@ -187,7 +187,7 @@ pub(super) fn disassemble_around_pc(
     let instruction_set = core
         .instruction_set()
         .map_err(|error| format!("读取指令集失败: {error}"))?;
-    let isa = Some(TargetIsa::from_probe_rs(instruction_set));
+    let isa = Some(TargetIsa::from(instruction_set));
     let normalized_pc = normalize_code_address_for_isa(pc, isa);
     let alignment = u64::from(instruction_set.get_minimum_instruction_size()).max(1);
     let region = core

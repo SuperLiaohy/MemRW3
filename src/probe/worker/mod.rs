@@ -434,8 +434,7 @@ impl ProbeWorker {
                     let active_session = session.as_mut().expect("checked session is Some");
                     match active_session.core(0) {
                         Ok(mut core) => {
-                            self.instruction_set =
-                                core.instruction_set().ok().map(TargetIsa::from_probe_rs);
+                            self.instruction_set = core.instruction_set().ok().map(TargetIsa::from);
                             let exit = self.run_connected(&mut core);
                             match exit {
                                 ConnectedExit::Disconnect
@@ -845,7 +844,7 @@ impl ProbeWorker {
                     .core(0)
                     .ok()
                     .and_then(|mut core| core.instruction_set().ok())
-                    .map(TargetIsa::from_probe_rs);
+                    .map(TargetIsa::from);
                 *session = Some(new_session);
                 (true, None)
             }

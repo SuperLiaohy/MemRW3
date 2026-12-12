@@ -199,7 +199,7 @@ impl ProbeWorker {
             }
         };
 
-        self.instruction_set = core.instruction_set().ok().map(TargetIsa::from_probe_rs);
+        self.instruction_set = core.instruction_set().ok().map(TargetIsa::from);
         self.breakpoint_capacity = core.available_breakpoint_units().ok();
         self.target_state = target_state(status);
         self.debug_active = true;
@@ -462,9 +462,7 @@ impl ProbeWorker {
             return Err("单步前必须先暂停目标".to_owned());
         }
         let runtime_isa = core.instruction_set().ok();
-        let target_isa = runtime_isa
-            .map(TargetIsa::from_probe_rs)
-            .or(self.instruction_set);
+        let target_isa = runtime_isa.map(TargetIsa::from).or(self.instruction_set);
         let origin_pc = core
             .read_core_reg(core.program_counter().id())
             .and_then(|value: RegisterValue| value.try_into())

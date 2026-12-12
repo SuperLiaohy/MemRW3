@@ -497,7 +497,7 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
     );
     assert!(connected, "hardware connect failed");
     let mut core = session.as_mut().unwrap().core(0).expect("open core 0");
-    let isa = core.instruction_set().ok().map(TargetIsa::from_probe_rs);
+    let isa = core.instruction_set().ok().map(TargetIsa::from);
 
     let was_halted = core.status().is_ok_and(|status| status.is_halted());
     let test_result = (|| -> Result<(), String> {

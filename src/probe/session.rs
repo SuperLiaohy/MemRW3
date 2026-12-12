@@ -205,7 +205,9 @@ impl ProbeSession {
         probe_rs::probe::list::Lister::new()
             .list_all()
             .iter()
-            .map(ProbeDescriptor::from_probe_info)
+            .map(|info| ProbeDescriptor {
+                selector: info.into(),
+            })
             .collect()
     }
 
@@ -230,7 +232,7 @@ impl ProbeSession {
     }
 
     pub fn connect(&self) -> Result<Session, String> {
-        let protocol = Some(self.protocol.as_probe_rs());
+        let protocol = Some(self.protocol.into());
 
         if let Some(target_selector) = &self.selected_probe {
             let lister = probe_rs::probe::list::Lister::new();
@@ -240,7 +242,7 @@ impl ProbeSession {
             }
             let probe_info = probes
                 .into_iter()
-                .find(|probe| target_selector.matches_probe_info(probe))
+                .find(|probe| ProbeSelector::from(probe) == *target_selector)
                 .ok_or_else(|| "连接失败: 找不到指定的调试器（可能已被拔出）".to_owned())?;
             let mut probe = probe_info
                 .open()

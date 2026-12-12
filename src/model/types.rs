@@ -22,13 +22,6 @@ impl WireProtocol {
             Self::Jtag => "JTAG",
         }
     }
-
-    pub const fn as_probe_rs(self) -> probe_rs::probe::WireProtocol {
-        match self {
-            Self::Swd => probe_rs::probe::WireProtocol::Swd,
-            Self::Jtag => probe_rs::probe::WireProtocol::Jtag,
-        }
-    }
 }
 
 impl std::fmt::Display for WireProtocol {
@@ -49,24 +42,6 @@ pub struct ProbeSelector {
 }
 
 impl ProbeSelector {
-    pub fn from_probe_info(info: &probe_rs::probe::DebugProbeInfo) -> Self {
-        Self {
-            vid: info.vendor_id,
-            pid: info.product_id,
-            serial_number: info.serial_number.clone(),
-            interface: info.interface,
-            identifier: info.identifier.clone(),
-        }
-    }
-
-    pub fn matches_probe_info(&self, info: &probe_rs::probe::DebugProbeInfo) -> bool {
-        self.vid == info.vendor_id
-            && self.pid == info.product_id
-            && self.serial_number == info.serial_number
-            && self.interface == info.interface
-            && self.identifier == info.identifier
-    }
-
     pub fn display_label(&self) -> String {
         let sn = self.serial_number.as_deref().unwrap_or("N/A");
         match self.interface {
@@ -88,12 +63,6 @@ pub struct ProbeDescriptor {
 }
 
 impl ProbeDescriptor {
-    pub fn from_probe_info(info: &probe_rs::probe::DebugProbeInfo) -> Self {
-        Self {
-            selector: ProbeSelector::from_probe_info(info),
-        }
-    }
-
     pub fn display_label(&self) -> String {
         self.selector.display_label()
     }
@@ -294,7 +263,7 @@ mod tests {
     use super::{ProbeSelector, RegisterWidth, ScalarType, WireProtocol};
 
     #[test]
-    fn wire_protocol_round_trips_and_maps_to_probe_rs() {
+    fn wire_protocol_round_trips() {
         for protocol in WireProtocol::ALL {
             let json = serde_json::to_string(&protocol).expect("serialize wire protocol");
             let parsed: WireProtocol =
@@ -304,10 +273,6 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&WireProtocol::Swd).unwrap(),
             "\"SWD\""
-        );
-        assert_eq!(
-            WireProtocol::Jtag.as_probe_rs(),
-            probe_rs::probe::WireProtocol::Jtag
         );
     }
 

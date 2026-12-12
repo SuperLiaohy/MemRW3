@@ -1,3 +1,5 @@
+mod adapter;
+pub(crate) use adapter::available_chips;
 mod session;
 mod worker;
 pub use session::*;
