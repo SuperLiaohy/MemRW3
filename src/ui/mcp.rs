@@ -1,5 +1,4 @@
-//! Native panel for the lifetime of one local MCP server. The UI never handles
-//! a bearer token, controller lock, or JSON result.
+//! Native MCP panel. Only the application starts the server and copies credentials.
 use super::{
     theme,
     widgets::{
@@ -8,12 +7,11 @@ use super::{
     },
 };
 use crate::{
-    model::{AgentLog, AgentState, AgentStatus, BearerMode},
+    model::{AgentLog, AgentState, AgentStatus, McpSettings},
     tr,
 };
 use eframe::egui::{self, Align, Button, Color32, Layout, RichText, Ui, vec2};
 
-const DEFAULT_PORT: u16 = 8765;
 const WINDOW_SIZE: [f32; 2] = [400.0, 450.0];
 mod activity;
 
@@ -45,7 +43,9 @@ pub struct View<'a> {
 pub struct Panel {
     pub open: bool,
     pub port_text: String,
-    pub bearer_mode: BearerMode,
+    pub bearer_token: String,
+    reveal_token: bool,
+    edit_generation: u64,
     pub error: String,
     focus: bool,
     pinned: bool,
@@ -58,8 +58,10 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             open: false,
-            port_text: DEFAULT_PORT.to_string(),
-            bearer_mode: BearerMode::default(),
+            port_text: McpSettings::DEFAULT_PORT.to_string(),
+            bearer_token: McpSettings::DEFAULT_TOKEN.into(),
+            reveal_token: false,
+            edit_generation: 0,
             error: String::new(),
             focus: false,
             pinned: false,
@@ -177,7 +179,32 @@ impl Panel {
         self.open = true;
     }
 
+    fn settings_valid(&self) -> bool {
+        self.port().is_ok() && McpSettings::validate_token(&self.bearer_token).is_ok()
+    }
+
+    pub fn settings(&self) -> Result<McpSettings, &'static str> {
+        let port = self.port()?;
+        McpSettings::validate_token(&self.bearer_token)?;
+        Ok(McpSettings {
+            port,
+            bearer_token: self.bearer_token.clone(),
+        })
+    }
+
+    pub fn apply_settings(&mut self, settings: McpSettings) {
+        self.port_text = settings.port.to_string();
+        self.bearer_token = settings.bearer_token;
+        self.reveal_token = false;
+        self.copied = None;
+        self.error.clear();
+        // Keep undo history from carrying credentials across configurations.
+        self.edit_generation = self.edit_generation.wrapping_add(1);
+    }
+
     pub fn on_started(&mut self, port: u16) {
+        self.reveal_token = false;
+        self.copied = None;
         self.port_text = port.to_string();
         self.last_log = Default::default();
         self.activity.reset();
@@ -211,21 +238,21 @@ impl Panel {
                 RichText::new(tr!("监听端口", "Port")).color(p.text_muted),
             );
             let edit = egui::TextEdit::singleline(&mut self.port_text)
-                .id_salt("mcp-port")
+                .id_salt(("mcp-port", self.edit_generation))
                 .font(egui::TextStyle::Monospace)
                 .desired_width(70.0);
             if ui.add(edit).changed() {
                 self.error.clear();
             }
-            let reset = tr!("恢复默认 ({})", "Reset to {}", DEFAULT_PORT);
+            let reset = tr!("恢复默认 ({})", "Reset to {}", McpSettings::DEFAULT_PORT);
             if ui
                 .add_enabled(
-                    self.port_text != DEFAULT_PORT.to_string(),
+                    self.port_text != McpSettings::DEFAULT_PORT.to_string(),
                     egui::Button::new(reset).small(),
                 )
                 .clicked()
             {
-                self.port_text = DEFAULT_PORT.to_string();
+                self.port_text = McpSettings::DEFAULT_PORT.to_string();
                 self.error.clear();
             }
         });
@@ -318,41 +345,26 @@ impl Panel {
         });
     }
 
-    fn bearer_options(&mut self, ui: &mut Ui, running: bool) {
-        let options = [
-            (
-                BearerMode::Fixed,
-                tr!("固定通用", "Fixed"),
-                tr!(
-                    "客户端只需配置一次，重启程序也能沿用。\n所有安装共用同一个公开令牌，本机其他程序也能控制 MCU。仅适合可信的单用户环境。",
-                    "Configure the client once, even across app restarts.\nAll installations share a public token. Other local programs can control the MCU. Use only on a trusted single-user machine."
-                ),
-            ),
-            (
-                BearerMode::PerApp,
-                tr!("每次启动程序", "Per app launch"),
-                tr!(
-                    "本次运行中可反复开关 MCP，无需重新配置。\n令牌泄露后，重开服务仍能使用旧值。重启 MemRW3 后需重新选择此模式并更新客户端。",
-                    "Restart MCP without updating the client during this app run.\nA leaked token still works after a server restart. Relaunch MemRW3, reselect this mode and update the client to rotate it."
-                ),
-            ),
-            (
-                BearerMode::PerServer,
-                tr!("每次开启服务", "Per server start"),
-                tr!(
-                    "每次开启 MCP 都生成新令牌，关闭服务即可让旧值失效。\n泄露的令牌在当前服务运行期间仍可使用，每次开启都要更新客户端。",
-                    "Each server start creates a fresh token. Stopping MCP invalidates it.\nA leaked token works while this server runs. Update the client on every start."
-                ),
-            ),
-        ];
+    fn token_editor(&mut self, ui: &mut Ui) {
+        let p = theme::palette(ui);
         ui.horizontal(|ui| {
-            if running {
-                ui.disable();
+            left_truncated_label(ui, vec2(98.0, 21.0), RichText::new("Bearer Token").color(p.text_muted));
+            let width = (ui.available_width() - 62.0).max(80.0);
+            let edit = ui.add_sized([width, 23.0], egui::TextEdit::singleline(&mut self.bearer_token)
+                .id_salt(("mcp-token", self.edit_generation))
+                .password(!self.reveal_token)
+                .font(egui::TextStyle::Monospace));
+            if edit.changed() {
+                self.error.clear();
+                self.copied = None;
             }
-            for (mode, label, tip) in options {
-                ui.radio_value(&mut self.bearer_mode, mode, label)
-                    .on_hover_text(tip)
-                    .on_disabled_hover_text(tip);
+            edit.on_hover_text(tr!(
+                "只填令牌值，不加 Bearer 前缀。可用英文字母、数字和 -._~+/，末尾可加 =。保存配置时令牌会以明文写入 JSON。",
+                "Enter only the token, without the Bearer prefix. Use letters, digits and -._~+/ with optional trailing =. Saving writes the token to JSON in plain text."
+            ));
+            let label = if self.reveal_token { tr!("隐藏", "Hide") } else { tr!("显示", "Show") };
+            if ui.add_sized([54.0, 23.0], Button::new(label)).clicked() {
+                self.reveal_token = !self.reveal_token;
             }
         });
     }
@@ -394,43 +406,65 @@ impl Panel {
                         RichText::new("MEMRW3_MCP_TOKEN").monospace(),
                     );
                 });
+                if !running {
+                    self.token_editor(ui);
+                }
                 ui.horizontal(|ui| {
-                    field(
-                        ui,
-                        tr!("认证方式", "Authentication"),
-                        RichText::new("Bearer Token").monospace(),
-                    );
                     if running {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let copied = self.copied.is_some_and(|t| t.elapsed().as_secs() < 2);
-                            let label = if copied {
-                                tr!("已复制", "Copied")
-                            } else {
-                                tr!("复制令牌", "Copy token")
-                            };
-                            if ui
-                                .add_sized([96.0, 24.0], Button::new(label))
-                                .on_hover_text(tr!(
-                                    "将令牌值放入客户端的 MEMRW3_MCP_TOKEN 环境变量。",
-                                    "Set MEMRW3_MCP_TOKEN in the client environment to this value."
-                                ))
-                                .clicked()
-                            {
-                                self.copied = Some(std::time::Instant::now());
-                                ui.ctx()
-                                    .request_repaint_after(std::time::Duration::from_secs(2));
-                                action = Some(Action::CopyToken);
-                            }
-                        });
-                    } else if self.bearer_mode == BearerMode::Fixed {
-                        ui.label(
-                            RichText::new(tr!("所有安装共用", "Public token"))
-                                .size(12.0)
-                                .color(p.warning),
+                        field(
+                            ui,
+                            tr!("认证方式", "Authentication"),
+                            RichText::new("Bearer Token").monospace(),
                         );
+                    } else {
+                        let is_default = self.bearer_token == McpSettings::DEFAULT_TOKEN;
+                        let (message, color) =
+                            if McpSettings::validate_token(&self.bearer_token).is_err() {
+                                (tr!("令牌格式无效", "Invalid token"), p.danger)
+                            } else if is_default {
+                                (tr!("默认令牌公开", "Public default"), p.warning)
+                            } else {
+                                (tr!("配置明文保存", "Saved as plain text"), p.text_muted)
+                            };
+                        ui.label(RichText::new(message).size(12.0).color(color));
+                        if ui
+                            .add_enabled(
+                                !is_default,
+                                Button::new(tr!("恢复默认令牌", "Reset token")),
+                            )
+                            .clicked()
+                        {
+                            self.bearer_token = McpSettings::DEFAULT_TOKEN.into();
+                            self.reveal_token = false;
+                            self.copied = None;
+                            self.error.clear();
+                        }
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let copied = self.copied.is_some_and(|t| t.elapsed().as_secs() < 2);
+                        let label = if copied {
+                            tr!("已复制", "Copied")
+                        } else {
+                            tr!("复制令牌", "Copy token")
+                        };
+                        if ui
+                            .add_enabled(
+                                running || self.settings_valid(),
+                                Button::new(label).min_size(vec2(96.0, 24.0)),
+                            )
+                            .on_hover_text(tr!(
+                                "将令牌值放入客户端的 MEMRW3_MCP_TOKEN 环境变量。",
+                                "Set MEMRW3_MCP_TOKEN in the client environment to this value."
+                            ))
+                            .clicked()
+                        {
+                            self.copied = Some(std::time::Instant::now());
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_secs(2));
+                            action = Some(Action::CopyToken);
+                        }
+                    });
                 });
-                self.bearer_options(ui, running);
             });
         action
     }
@@ -457,7 +491,7 @@ impl Panel {
                 ui,
                 label,
                 ui.available_width(),
-                !view.busy && self.port().is_ok(),
+                !view.busy && self.settings_valid(),
             )
             .then_some(Action::Start);
         };
@@ -576,6 +610,7 @@ impl Panel {
                     input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
                 }) {
                     self.open = false;
+                    self.reveal_token = false;
                     self.pinned = false;
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                     return None;

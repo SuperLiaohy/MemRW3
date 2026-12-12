@@ -125,6 +125,7 @@ fn all_session_states_leave_room_for_activity_at_minimum_size() {
         let (out, action) = render(&ctx, &mut panel, true, Some(&status), vec![]);
         assert!(action.is_none());
         assert!(text_bounds(&out, tr!("监听端口", "Port")).is_none());
+        assert!(text_bounds(&out, tr!("显示", "Show")).is_none());
         assert!(text_bounds(&out, "http://127.0.0.1:8765/mcp").is_some());
         let r = text_bounds(&out, tr!("Agent 操作日志", "Agent activity")).unwrap();
         assert!(r.bottom() < 335.0, "{state:?} {r:?}");
@@ -245,47 +246,68 @@ fn pointer(pos: Pos2, button: egui::PointerButton, pressed: bool) -> Event {
 }
 
 #[test]
-fn bearer_mode_is_editable_only_before_start() {
+fn token_is_masked_editable_and_resettable_before_start() {
     let ctx = Context::default();
     let mut panel = Panel::default();
-    assert_eq!(panel.bearer_mode, BearerMode::Fixed);
-    let status = AgentStatus {
-        state: AgentState::Ready,
-        contacted: false,
-        phase: None,
-        flash_count: 0,
-        csv_count: 0,
-        log: Default::default(),
-    };
-    let choose = |panel: &mut Panel, running: bool, label: &str| {
-        let view = running.then_some(&status);
-        let (out, _) = render(&ctx, panel, true, view, vec![]);
-        let pos = text_bounds(&out, label).unwrap().center();
+    let (out, _) = render(&ctx, &mut panel, false, None, vec![]);
+    assert!(text_bounds(&out, McpSettings::DEFAULT_TOKEN).is_none());
+    let click = |panel: &mut Panel, pos: Pos2| {
         for down in [true, false] {
-            let (_, action) = render(
+            render(
                 &ctx,
                 panel,
-                true,
-                view,
+                false,
+                None,
                 vec![
                     Event::PointerMoved(pos),
                     pointer(pos, egui::PointerButton::Primary, down),
                 ],
             );
-            assert!(action.is_none());
         }
     };
-    choose(&mut panel, false, tr!("每次启动程序", "Per app launch"));
-    assert_eq!(panel.bearer_mode, BearerMode::PerApp);
-    choose(&mut panel, false, tr!("每次开启服务", "Per server start"));
-    assert_eq!(panel.bearer_mode, BearerMode::PerServer);
+    click(
+        &mut panel,
+        text_bounds(&out, tr!("显示", "Show")).unwrap().center(),
+    );
+    let (out, _) = render(&ctx, &mut panel, false, None, vec![]);
+    click(
+        &mut panel,
+        text_bounds(&out, McpSettings::DEFAULT_TOKEN)
+            .unwrap()
+            .center(),
+    );
+    render(
+        &ctx,
+        &mut panel,
+        false,
+        None,
+        vec![
+            Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+            Event::Paste("custom-secret".into()),
+        ],
+    );
+    assert_eq!(panel.settings().unwrap().bearer_token, "custom-secret");
     panel.on_started(8765);
-    choose(&mut panel, true, tr!("固定通用", "Fixed"));
-    assert_eq!(panel.bearer_mode, BearerMode::PerServer);
+    assert!(!panel.reveal_token);
     panel.on_stopped(Default::default());
-    assert_eq!(panel.bearer_mode, BearerMode::PerServer);
-    choose(&mut panel, false, tr!("固定通用", "Fixed"));
-    assert_eq!(panel.bearer_mode, BearerMode::Fixed);
+    let (out, _) = render(&ctx, &mut panel, false, None, vec![]);
+    assert!(text_bounds(&out, "custom-secret").is_none());
+    click(
+        &mut panel,
+        text_bounds(&out, tr!("恢复默认令牌", "Reset token"))
+            .unwrap()
+            .center(),
+    );
+    assert_eq!(
+        panel.settings().unwrap().bearer_token,
+        McpSettings::DEFAULT_TOKEN
+    );
 }
 
 #[test]

@@ -3,7 +3,8 @@ use super::MemRW3App;
 use super::program::ProgramLoad;
 use crate::i18n::{self, Lang};
 use crate::model::{
-    ConnectionState, DebugSnapshot, ScalarType, VariablePool, VariableSpec, WireProtocol,
+    ConnectionState, DebugSnapshot, McpSettings, ProbeSettings, ScalarType, VariablePool,
+    VariableSpec, WireProtocol,
 };
 use crate::tr;
 use crate::ui::plugin::{MemRWPlugin, SavedPluginConfig};
@@ -20,6 +21,8 @@ struct SaveConfigV2 {
     probe_chip: String,
     probe_protocol: WireProtocol,
     probe_speed_khz: u32,
+    #[serde(default)]
+    mcp: McpSettings,
     variables: Vec<SavedVariableV2>,
     plugins: Vec<SavedPluginConfig>,
     #[serde(default)]
@@ -56,15 +59,19 @@ fn parse_config_v2(json: &str) -> Result<SaveConfigV2, String> {
             CONFIG_SCHEMA_VERSION
         ));
     }
-    serde_json::from_value(raw)
-        .map_err(|e| tr!("配置格式无效: {}", "Invalid configuration format: {}", e))
+    let config: SaveConfigV2 = serde_json::from_value(raw)
+        .map_err(|e| tr!("配置格式无效: {}", "Invalid configuration format: {}", e))?;
+    if config.mcp.port == 0 {
+        return Err(tr!("MCP 端口须为 1–65535", "MCP port must be 1–65535").into());
+    }
+    McpSettings::validate_token(&config.mcp.bearer_token)?;
+    Ok(config)
 }
 
 fn build_config_v2(
     elf_path: String,
-    probe_chip: String,
-    probe_protocol: WireProtocol,
-    probe_speed_khz: u32,
+    probe: &ProbeSettings,
+    mcp: McpSettings,
     pool: &VariablePool,
     plugins: &[Box<dyn MemRWPlugin>],
     lang: Lang,
@@ -72,9 +79,10 @@ fn build_config_v2(
     SaveConfigV2 {
         schema_version: CONFIG_SCHEMA_VERSION,
         elf_path,
-        probe_chip,
-        probe_protocol,
-        probe_speed_khz,
+        probe_chip: probe.chip_name.clone(),
+        probe_protocol: probe.protocol,
+        probe_speed_khz: probe.speed_khz,
+        mcp,
         variables: pool
             .iter()
             .map(|v| SavedVariableV2 {
@@ -136,6 +144,15 @@ fn stage_config_v2(
 
 impl MemRW3App {
     pub(super) fn save_config(&mut self) {
+        let mcp = match self.mcp.settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.toasts
+                    .error(tr!("请检查 MCP 设置。{}", "Check MCP settings. {}", error))
+                    .duration(Some(Duration::from_secs(5)));
+                return;
+            }
+        };
         let path = crate::ui::file_dialog()
             .add_filter("JSON", &["json"])
             .set_file_name("memrw3_config.json")
@@ -144,9 +161,8 @@ impl MemRW3App {
 
         let config = build_config_v2(
             self.program.path().to_owned(),
-            self.session.probe.chip_name.clone(),
-            self.session.probe.protocol,
-            self.session.probe.speed_khz,
+            &self.session.probe,
+            mcp,
             &self.session.pool,
             &self.plugins,
             i18n::lang(),
@@ -182,13 +198,14 @@ impl MemRW3App {
     }
 
     pub(super) fn load_config(&mut self) {
-        if self.session.connection != ConnectionState::Disconnected
+        if self.server.is_some()
+            || self.session.connection != ConnectionState::Disconnected
             || self.session.acquisition.is_requested()
         {
             self.toasts
                 .error(tr!(
-                    "请先停止采集并断开目标设备，再加载配置",
-                    "Stop acquisition and disconnect the target before loading a configuration"
+                    "加载配置前请关闭 MCP 服务、停止采集并断开目标设备",
+                    "Stop MCP and acquisition, then disconnect before loading a configuration"
                 ))
                 .duration(Some(Duration::from_secs(5)));
             return;
@@ -246,6 +263,7 @@ impl MemRW3App {
         };
 
         // Commit transaction atomically only after parsing, plugin staging, and ELF tracing succeed.
+        self.mcp.apply_settings(config.mcp);
         self.session.probe.chip_name = config.probe_chip;
         self.session.probe.protocol = config.probe_protocol;
         self.session.probe.speed_khz = config.probe_speed_khz;
@@ -281,7 +299,9 @@ mod tests {
     use eframe::egui;
 
     use crate::i18n::Lang;
-    use crate::model::{SamplingRequest, ScalarType, VariablePool, VariableSpec, WireProtocol};
+    use crate::model::{
+        McpSettings, ProbeSettings, SamplingRequest, ScalarType, VariablePool, VariableSpec,
+    };
     use crate::ui::chart_plugin::ChartPluginState;
     use crate::ui::debug_plugin::DebugPluginState;
     use crate::ui::plugin::{MemRWPlugin, VariableCandidate};
@@ -339,9 +359,15 @@ mod tests {
             vec![Box::new(chart), Box::new(table), Box::new(debug)];
         let saved = build_config_v2(
             String::new(),
-            "STM32H723VGTx".into(),
-            WireProtocol::Swd,
-            4000,
+            &ProbeSettings {
+                chip_name: "STM32H723VGTx".into(),
+                speed_khz: 4000,
+                ..Default::default()
+            },
+            McpSettings {
+                port: 18765,
+                bearer_token: "client.A-b_+~9/==".into(),
+            },
             &pool,
             &plugins,
             Lang::En,
@@ -356,12 +382,36 @@ mod tests {
             Box::new(DebugPluginState::default()),
         ];
         let (restored_pool, skipped) = stage_config_v2(&parsed, &mut restored_plugins).unwrap();
+        let mut panel = crate::ui::mcp::Panel::default();
+        panel.apply_settings(parsed.mcp);
+        let settings = panel.settings().unwrap();
+        assert_eq!(settings.port, 18765);
+        assert_eq!(settings.bearer_token, "client.A-b_+~9/==");
         assert!(skipped.is_empty());
         assert_eq!(restored_pool.iter().count(), 1);
         let restored_var = restored_pool.get(0).unwrap();
         assert_eq!(restored_var.name, "motor.speed");
         assert_eq!(restored_var.stream_readers(), 1);
         assert_eq!(restored_var.latest_readers(), 1);
+    }
+
+    #[test]
+    fn omitted_mcp_uses_defaults_but_invalid_settings_are_rejected() {
+        let mut raw = serde_json::json!({
+            "schema_version": 2, "elf_path": "", "probe_chip": "",
+            "probe_protocol": "SWD", "probe_speed_khz": 4000, "variables": [], "plugins": []
+        });
+        let defaults = parse_config_v2(&raw.to_string()).unwrap().mcp;
+        assert_eq!(defaults.port, 8765);
+        assert_eq!(defaults.bearer_token, "memrw3-local-fixed");
+        for port in [0, 65536, -1] {
+            raw["mcp"] = serde_json::json!({"port":port, "bearer_token":"test"});
+            assert!(parse_config_v2(&raw.to_string()).is_err());
+        }
+        for token in ["", " ", "abc def", "abc\r\n", "中文", "=foo", "a=b", "==="] {
+            raw["mcp"] = serde_json::json!({"port":8765,"bearer_token":token});
+            assert!(parse_config_v2(&raw.to_string()).is_err());
+        }
     }
 
     #[test]

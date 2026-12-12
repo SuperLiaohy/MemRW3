@@ -126,7 +126,7 @@ fn authorized_mcp_board_loop() {
     // This opt-in bench fixture is intentionally narrower than the chip map.
     app.target_memory = target.memory.clone();
     // The unattended hardware test should only accept its own client.
-    app.mcp.bearer_mode = crate::model::BearerMode::PerServer;
+    app.mcp.bearer_token = crate::automation::nonce();
     app.start_mcp(&Default::default()).unwrap();
     update(&mut app, |a| {
         a.server.as_ref().unwrap().controller.describe()["control"] == true

@@ -1,25 +1,14 @@
 use super::MemRW3App;
 use crate::{
-    automation::{Controller, Target, nonce},
+    automation::{Controller, Target},
     mcp::Server,
-    model::{BearerMode, ConnectionState},
+    model::ConnectionState,
     tr,
     ui::mcp::{Action, View},
 };
 use eframe::egui;
 
-// Public across all installations. This value cannot distinguish local clients.
-const FIXED_BEARER: &str = "memrw3-local-fixed";
-
 impl MemRW3App {
-    fn mcp_bearer(&self) -> String {
-        match self.mcp.bearer_mode {
-            BearerMode::Fixed => FIXED_BEARER.to_owned(),
-            BearerMode::PerApp => self.mcp_app_token.get_or_init(nonce).clone(),
-            BearerMode::PerServer => nonce(),
-        }
-    }
-
     pub(super) fn mcp_blocks_gui(&self) -> bool {
         self.server
             .as_ref()
@@ -40,7 +29,8 @@ impl MemRW3App {
         if self.server.is_some() {
             return Err(tr!("MCP 服务已开启。", "MCP is already running.").into());
         }
-        let port = self.mcp.port()?;
+        let settings = self.mcp.settings()?;
+        let port = settings.port;
         let ctx = ctx.clone();
         let c = Controller::new(
             Target {
@@ -52,7 +42,7 @@ impl MemRW3App {
             self.probe_worker.dispatch(),
             Box::new(move || ctx.request_repaint_of(egui::ViewportId::ROOT)),
         );
-        let server = Server::start(port, c.clone(), self.mcp_bearer()).map_err(|error| {
+        let server = Server::start(port, c.clone(), settings.bearer_token).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AddrInUse {
                 tr!(
                     "端口 {} 已被占用，请更换端口。",
@@ -141,9 +131,11 @@ impl MemRW3App {
                 }
             }
             Action::CopyToken => {
-                if let Some(s) = &self.server {
-                    ctx.copy_text(s.token.clone());
-                }
+                let token = match &self.server {
+                    Some(s) => s.token.clone(),
+                    None => self.mcp.settings()?.bearer_token,
+                };
+                ctx.copy_text(token);
             }
         }
         Ok(())
@@ -153,28 +145,6 @@ impl MemRW3App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bearer_lifetime_matches_the_selected_mode() {
-        let mut app = MemRW3App::new_for_test();
-        assert_eq!(app.mcp_bearer(), FIXED_BEARER);
-        app.mcp.bearer_mode = BearerMode::PerApp;
-        let first = app.mcp_bearer();
-        assert_ne!(first, FIXED_BEARER);
-        assert_eq!(app.mcp_bearer(), first);
-        app.mcp.bearer_mode = BearerMode::PerServer;
-        let single = app.mcp_bearer();
-        assert_ne!(single, first);
-        assert_ne!(single, FIXED_BEARER);
-        assert_ne!(app.mcp_bearer(), single);
-        app.mcp.bearer_mode = BearerMode::PerApp;
-        assert_eq!(app.mcp_bearer(), first);
-        drop(app);
-        let mut next = MemRW3App::new_for_test();
-        assert_eq!(next.mcp_bearer(), FIXED_BEARER);
-        next.mcp.bearer_mode = BearerMode::PerApp;
-        assert_ne!(next.mcp_bearer(), first);
-    }
 
     #[test]
     fn start_requires_a_connected_target_and_memory_map() {
@@ -210,13 +180,18 @@ mod tests {
         assert!(app.session.acquisition.is_running());
         assert_eq!(app.mcp.port(), Ok(port));
         drop(occupied);
+        app.mcp.bearer_token = "bad token".into();
+        assert!(app.start_mcp(&ctx).is_err());
+        assert!(app.server.is_none());
+        assert!(app.session.acquisition.is_running());
+        app.mcp.bearer_token = "custom.app-42".into();
         app.mcp_action(Action::Start, &ctx).unwrap();
         assert!(!app.session.acquisition.is_requested());
         assert!(app.start_mcp(&ctx).is_err());
         assert_eq!(app.server.as_ref().unwrap().port, port);
         let server = app.server.as_ref().unwrap();
         let token = server.token.clone();
-        assert_eq!(token, FIXED_BEARER);
+        assert_eq!(token, "custom.app-42");
         let status = server.controller.describe();
         assert_eq!(status["control"], false);
         assert_eq!(status["target"], "test");

@@ -850,14 +850,15 @@ fn config_buttons(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<Cont
                 .min_size(egui::vec2(0.0, TOOLBAR_BUTTON_HEIGHT)),
         )
         .on_hover_text(tr!(
-            "保存当前配置到 JSON 文件",
-            "Save current configuration to JSON"
+            "保存配置到 JSON，包含明文 MCP 令牌",
+            "Save configuration to JSON, including the MCP token in plain text"
         ))
         .clicked()
     {
         actions.push(ControlAction::SaveConfig);
     }
-    let can_load = !view.acquisition_requested && !view.connected && !view.busy;
+    let can_load =
+        view.agent.is_none() && !view.acquisition_requested && !view.connected && !view.busy;
     if ui
         .add_enabled(
             can_load,
@@ -866,8 +867,8 @@ fn config_buttons(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<Cont
         )
         .on_hover_text(tr!("从 JSON 文件加载配置", "Load configuration from JSON"))
         .on_disabled_hover_text(tr!(
-            "加载配置前请先停止采集并断开连接",
-            "Stop acquisition and disconnect before loading a configuration"
+            "加载配置前请关闭 MCP 服务、停止采集并断开连接",
+            "Stop MCP and acquisition, then disconnect before loading a configuration"
         ))
         .clicked()
     {

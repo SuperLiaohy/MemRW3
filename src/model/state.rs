@@ -3,6 +3,42 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct McpSettings {
+    pub port: u16,
+    pub bearer_token: String,
+}
+
+impl McpSettings {
+    pub const DEFAULT_PORT: u16 = 8765;
+    pub const DEFAULT_TOKEN: &'static str = "memrw3-local-fixed";
+
+    pub fn validate_token(token: &str) -> Result<(), &'static str> {
+        // Bearer b64token permits padding only at the end.
+        let body = token.trim_end_matches('=');
+        if body.is_empty()
+            || !body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+        {
+            return Err(crate::tr!(
+                "请输入有效的 Bearer Token",
+                "Enter a valid Bearer token"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            port: Self::DEFAULT_PORT,
+            bearer_token: Self::DEFAULT_TOKEN.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChipEntry {
     pub name: String,

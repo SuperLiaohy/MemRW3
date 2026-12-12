@@ -1,12 +1,4 @@
 //! Public UI projection of a shared session. No token, raw arguments or probe handles.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BearerMode {
-    #[default]
-    Fixed,
-    PerApp,
-    PerServer,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentState {
     Preparing,
