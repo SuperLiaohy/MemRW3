@@ -219,11 +219,12 @@ impl SvdPanelState {
         }
         if self.poll() {
             actions.push(PluginAction::ClearRegisterCache);
+        } else {
+            self.apply_results(register_data);
         }
         if self.task.is_some() {
             egui_ctx.request_repaint_after(Duration::from_millis(50));
         }
-        self.apply_results(register_data);
         if let Some(in_flight) = self.in_flight_request_id
             && register_data.last_completed_request_id() == Some(in_flight)
         {

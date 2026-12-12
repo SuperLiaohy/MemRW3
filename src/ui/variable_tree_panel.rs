@@ -103,6 +103,7 @@ impl VariableTreePanel {
         plugin: &mut dyn MemRWPlugin,
         pool: &mut dyn VariableBinder,
         actions: &mut Vec<PluginAction>,
+        enabled: bool,
     ) {
         let viewport_id = host_ui.ctx().viewport_id();
         let Some(target) = self.target.as_ref() else {
@@ -117,8 +118,7 @@ impl VariableTreePanel {
                 .ctx()
                 .input(|input| input.key_pressed(egui::Key::Escape))
         {
-            self.target = None;
-            self.drag_state = None;
+            self.close();
             return;
         }
 
@@ -145,7 +145,7 @@ impl VariableTreePanel {
                     .interact(viewport_rect, ui.next_auto_id(), egui::Sense::click())
                     .clicked()
                 {
-                    self.target = None;
+                    self.close();
                 }
             });
 
@@ -181,7 +181,9 @@ impl VariableTreePanel {
                                 bottom: 8,
                             })
                             .show(ui, |ui| {
-                                self.show_contents(ui, plugin, pool, actions);
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    self.show_contents(ui, plugin, pool, actions)
+                                });
                             });
                     });
             });
@@ -193,15 +195,17 @@ impl VariableTreePanel {
         plugins: &mut [Box<dyn MemRWPlugin>],
         pool: &mut dyn VariableBinder,
         actions: &mut Vec<PluginAction>,
+        enabled: impl FnOnce(&str) -> bool,
     ) -> Option<String> {
         let target = self.target.clone().filter(|target| target.popped)?;
         let Some(plugin) = plugins
             .iter_mut()
             .find(|plugin| plugin.id() == target.plugin_id)
         else {
-            self.target = None;
+            self.close();
             return None;
         };
+        let enabled = enabled(plugin.id());
         let viewport_id = egui::ViewportId::from_hash_of("variable_tree_popout");
         let host_viewport_id = host_ui.ctx().viewport_id();
         let title = variable_tree_window_title(plugin.native_window_title());
@@ -223,14 +227,14 @@ impl VariableTreePanel {
                     return;
                 }
                 egui::CentralPanel::default().show_inside(viewport_ui, |ui| {
-                    self.show_contents(ui, plugin.as_mut(), pool, actions);
+                    ui.add_enabled_ui(enabled, |ui| {
+                        self.show_contents(ui, plugin.as_mut(), pool, actions)
+                    });
                 });
             },
         );
         if close_requested {
-            self.target = None;
-            self.drag_state = None;
-            self.popout_always_on_top = false;
+            self.close();
             return None;
         }
 
@@ -358,9 +362,7 @@ impl VariableTreePanel {
             });
         });
         if close_requested {
-            self.target = None;
-            self.composite_dialog = None;
-            self.popout_always_on_top = false;
+            self.close();
         } else if let Some(popped) = pop_requested
             && let Some(target) = self.target.as_mut()
         {
@@ -410,11 +412,12 @@ impl VariableTreePanel {
         });
 
         // Handle double-click quick-add on readable scalar leaf nodes
-        if let Some(node_id) = activated_node {
-            self.try_quick_add_node(node_id, plugin, pool, actions);
+        if ui.is_enabled() {
+            if let Some(node_id) = activated_node {
+                self.try_quick_add_node(node_id, plugin, pool, actions);
+            }
+            self.show_composite_dialog(ui.ctx(), plugin, pool, actions);
         }
-
-        self.show_composite_dialog(ui.ctx(), plugin, pool, actions);
     }
 
     fn try_quick_add_node(
@@ -603,6 +606,7 @@ impl VariableTreePanel {
         self.composite_dialog = None;
         self.target = None;
         self.drag_state = None;
+        self.popout_always_on_top = false;
     }
 }
 

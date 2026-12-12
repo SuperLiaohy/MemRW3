@@ -438,7 +438,8 @@ fn show_plugin_docked(
                     );
                 });
             }
-            variable_tree.show(ui, plugin, pool, actions);
+            let enabled = interaction_enabled && !dock.is_plugin_paused(plugin.id());
+            variable_tree.show(ui, plugin, pool, actions, enabled);
         });
 }
 
@@ -522,7 +523,8 @@ fn show_popout_viewports(
                         );
                     });
                 });
-                variable_tree.show(viewport_ui, plugin.as_mut(), pool, actions);
+                let enabled = interaction_enabled && !dock.is_plugin_paused(plugin.id());
+                variable_tree.show(viewport_ui, plugin.as_mut(), pool, actions, enabled);
                 !pop_in
             },
         );

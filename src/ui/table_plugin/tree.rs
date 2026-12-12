@@ -354,12 +354,6 @@ pub struct SavedTableLeafV2 {
     pub pool_index: usize,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    // Keep schema v2 readable by earlier releases.
-    #[serde(
-        rename = "refresh_hz",
-        alias = "sample_hz",
-        default = "default_sample_hz"
-    )]
     pub sample_hz: u32,
 }
 
@@ -506,7 +500,7 @@ mod tests {
         restored_pool.add(&second.to_spec());
         let mut restored_id = 0;
         let json = serde_json::to_value(&saved).unwrap();
-        assert_eq!(json["children"][0]["leaf"]["refresh_hz"], 25);
+        assert_eq!(json["children"][0]["leaf"]["sample_hz"], 25);
         let saved = serde_json::from_value(json).unwrap();
         let restored = TableNode::from_saved(saved, &mut restored_pool, &mut restored_id).unwrap();
 
