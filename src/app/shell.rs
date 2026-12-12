@@ -1,56 +1,46 @@
-use super::*;
+use super::MemRW3App;
+use crate::model::ConnectionState;
 
 use crate::tr;
 use crate::ui;
 use crate::ui::plugin::PluginUpdateContext;
 use eframe::egui;
 use egui::Ui;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 impl eframe::App for MemRW3App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let _dialog_parent = ui::bind_native_dialog_parent(frame);
         self.system_theme_monitor.apply(ui.ctx());
         self.poll_probe_events();
-        self.sync_program_to_worker();
-        if self.is_flashing() {
+        if self.session.connection.is_flashing() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
-        let running = self.session.is_running();
-        if running {
-            ui.ctx().request_repaint();
-        }
-
-        let cycles = self.session.acq_cycle_count.load(Ordering::Relaxed);
-        let elapsed = self.session.hz_last_time.elapsed().as_secs_f64();
-        if elapsed >= 1.0 {
-            self.session.sampling_hz = (cycles - self.session.hz_last_cycles) as f64 / elapsed;
-            self.session.hz_last_cycles = cycles;
-            self.session.hz_last_time = Instant::now();
-        }
+        let running = self.session.acquisition.is_running();
+        self.session.update_sampling_rate();
 
         let mut frame_data = std::mem::take(&mut self.frame_data);
         frame_data.retain(|id, samples| {
             samples.clear();
-            self.session.config.pool.contains(*id)
+            self.session.pool.contains(*id)
         });
         if running {
-            for var in self.session.config.pool.iter() {
-                let samples = frame_data.entry(var.id).or_default();
-                var.incoming.drain_into(samples);
+            ui.ctx().request_repaint();
+            for var in self.session.pool.iter() {
+                var.incoming
+                    .drain_into(frame_data.entry(var.id).or_default());
             }
         }
-        let connected = self.session.connected;
-        let acquisition_requested = self.session.acquisition_requested.load(Ordering::Acquire);
-        let hardware_busy = self.is_flashing();
+        let connected = self.session.connection.is_connected();
+        let acquisition_requested = self.session.acquisition.is_requested();
+        let hardware_busy = self.session.connection.is_busy();
         let mut update_actions = Vec::new();
         for plugin in &mut self.plugins {
             if self.dock.is_plugin_paused(plugin.id()) {
                 continue;
             }
             update_actions.extend(plugin.update(PluginUpdateContext {
-                pool: &self.session.config.pool,
+                pool: &self.session.pool,
                 frame_data: &frame_data,
                 register_data: &self.register_data,
                 running,
@@ -73,8 +63,8 @@ impl eframe::App for MemRW3App {
             .variable_tree
             .is_open_in(ui.ctx().viewport_id(), self.dock.active_plugin_id());
         let dialog_open = self.plugins.iter().any(|plugin| plugin.is_dialog_open());
-        let running = self.session.is_running();
-        let interaction_enabled = !self.is_flashing();
+        let running = self.session.acquisition.is_running();
+        let interaction_enabled = !self.session.connection.is_flashing();
 
         let colors = ui::theme::palette(ui);
         egui::Frame::NONE.fill(colors.app_bg).show(ui, |ui| {
@@ -109,13 +99,13 @@ impl eframe::App for MemRW3App {
             right_ui.set_clip_rect(right_rect);
             right_ui.vertical(|ui| {
                 ui.add_enabled_ui(!bs_open && !dialog_open, |ui| {
-                    ui::control_bar(ui, self);
+                    self.show_controls(ui);
                 });
 
                 let dock_h = ui.available_height();
                 if dock_h > 0.0 {
                     let timer_started = self.session.timer_was_started;
-                    let pool = &mut self.session.config.pool;
+                    let pool = &mut self.session.pool;
                     let actions = ui::dock::show_active_plugin_content(
                         ui,
                         &mut self.dock,
@@ -131,7 +121,7 @@ impl eframe::App for MemRW3App {
             });
 
             let timer_started = self.session.timer_was_started;
-            let pool = &mut self.session.config.pool;
+            let pool = &mut self.session.pool;
             let popout_actions = ui::dock::show_plugin_popouts(
                 ui,
                 &mut self.dock,
@@ -148,7 +138,7 @@ impl eframe::App for MemRW3App {
             let pop_in_plugin = self.variable_tree.show_popout(
                 ui,
                 &mut self.plugins,
-                &mut self.session.config.pool,
+                &mut self.session.pool,
                 &mut variable_tree_actions,
             );
             self.handle_plugin_actions(variable_tree_actions);
@@ -157,7 +147,7 @@ impl eframe::App for MemRW3App {
             }
         });
         self.frame_data = frame_data;
-        if let Some(file_name) = self.flashing_file_name.as_deref() {
+        if let ConnectionState::Flashing { file_name, .. } = &self.session.connection {
             firmware_flash_modal(ui.ctx(), file_name);
         }
         self.toasts.show(ui.ctx());

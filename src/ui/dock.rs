@@ -5,7 +5,7 @@ use eframe::egui::{self, RichText, Ui};
 use crate::i18n::{self, Lang};
 use crate::model::VariablePool;
 use crate::tr;
-use crate::ui::plugin::{MemRWPlugin, PluginAction, PluginRenderContext};
+use crate::ui::plugin::{MemRWPlugin, PluginAction, PluginRenderContext, VariableBinder};
 use crate::ui::theme;
 use crate::ui::variable_tree_panel::VariableTreePanel;
 use crate::ui::widgets::{
@@ -99,7 +99,7 @@ pub fn show_active_plugin_content(
     ui: &mut Ui,
     dock: &mut DockLayoutState,
     plugins: &mut [Box<dyn MemRWPlugin>],
-    pool: &mut VariablePool,
+    pool: &mut dyn VariableBinder,
     running: bool,
     timer_started: bool,
     interaction_enabled: bool,
@@ -144,7 +144,7 @@ pub fn show_plugin_popouts(
     ui: &mut Ui,
     dock: &mut DockLayoutState,
     plugins: &mut [Box<dyn MemRWPlugin>],
-    pool: &mut VariablePool,
+    pool: &mut dyn VariableBinder,
     running: bool,
     timer_started: bool,
     interaction_enabled: bool,
@@ -385,7 +385,7 @@ fn show_plugin_docked(
     ui: &mut Ui,
     dock: &mut DockLayoutState,
     plugin: &mut dyn MemRWPlugin,
-    pool: &mut VariablePool,
+    pool: &mut dyn VariableBinder,
     running: bool,
     timer_started: bool,
     interaction_enabled: bool,
@@ -404,7 +404,7 @@ fn show_plugin_docked(
             let controls = unified_plugin_header(
                 ui,
                 plugin,
-                pool,
+                pool.variables(),
                 running,
                 timer_started,
                 tr!("↗ 弹出", "↗ Pop out"),
@@ -428,7 +428,14 @@ fn show_plugin_docked(
             } else {
                 let paused = dock.is_plugin_paused(plugin.id());
                 ui.add_enabled_ui(interaction_enabled && !overlay_open && !paused, |ui| {
-                    render_plugin_content(ui, plugin, pool, running, timer_started, actions);
+                    render_plugin_content(
+                        ui,
+                        plugin,
+                        pool.variables(),
+                        running,
+                        timer_started,
+                        actions,
+                    );
                 });
             }
             variable_tree.show(ui, plugin, pool, actions);
@@ -440,7 +447,7 @@ fn show_popout_viewports(
     ui: &mut Ui,
     dock: &mut DockLayoutState,
     plugins: &mut [Box<dyn MemRWPlugin>],
-    pool: &mut VariablePool,
+    pool: &mut dyn VariableBinder,
     running: bool,
     timer_started: bool,
     interaction_enabled: bool,
@@ -477,7 +484,7 @@ fn show_popout_viewports(
                     let controls = unified_plugin_header(
                         ui,
                         plugin.as_mut(),
-                        pool,
+                        pool.variables(),
                         running,
                         timer_started,
                         tr!("↙ 嵌入", "↙ Pop in"),
@@ -508,7 +515,7 @@ fn show_popout_viewports(
                         render_plugin_content(
                             ui,
                             plugin.as_mut(),
-                            pool,
+                            pool.variables(),
                             running,
                             timer_started,
                             actions,

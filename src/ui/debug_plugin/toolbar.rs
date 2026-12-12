@@ -96,6 +96,7 @@ pub(super) fn render_debug_header(
     {
         actions.push(PluginAction::LoadProgram {
             path: path.display().to_string(),
+            trace: false,
         });
     }
 

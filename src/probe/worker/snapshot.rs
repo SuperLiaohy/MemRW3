@@ -22,7 +22,7 @@ impl ProbeWorker {
         let changed = new_state != self.target_state;
         self.target_state = new_state;
         if became_halted {
-            self.running.store(false, Ordering::Release);
+            self.acquisition.suspend();
             self.clear_temporary_breakpoint(Some(core));
             self.stop_id = self.stop_id.wrapping_add(1);
             match self.refresh_halted_data(core) {
@@ -425,6 +425,6 @@ impl ProbeWorker {
 
     pub(super) fn emit(&self, event: ProbeEvent) {
         let _ = self.event_sender.send(event);
-        self.repaint_ctx.request_repaint();
+        (self.notify)();
     }
 }

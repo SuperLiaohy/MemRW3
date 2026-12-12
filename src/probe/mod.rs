@@ -1,18 +1,10 @@
+mod acquisition;
 mod adapter;
-pub(crate) use adapter::available_chips;
 mod session;
 mod worker;
-pub use session::*;
-pub use worker::*;
 
-#[cfg(test)]
-mod tests {
-    use super::ProbeCommand;
+use acquisition::AcqPlan;
+use session::{FirmwareImageKind, ProbeSession};
 
-    fn assert_send<T: Send>() {}
-
-    #[test]
-    fn probe_commands_are_send_to_the_worker_thread() {
-        assert_send::<ProbeCommand>();
-    }
-}
+pub(crate) use adapter::available_chips;
+pub(crate) use worker::{ProbeEvent, ProbeWorkerHandle, WriteKind};

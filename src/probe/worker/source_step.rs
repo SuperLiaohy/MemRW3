@@ -4,9 +4,6 @@ use super::code::DecodedInstruction;
 
 const SOURCE_STEP_UNWIND_LIMIT: usize = 128;
 
-#[allow(dead_code)]
-pub(super) fn _assert_worker_payloads_are_send(_buffer: Arc<RingBuffer<(f64, [u8; 8])>>) {}
-
 pub(super) fn target_state(status: CoreStatus) -> TargetState {
     match status {
         CoreStatus::Running => TargetState::Running,

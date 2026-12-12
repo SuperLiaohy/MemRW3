@@ -1,6 +1,7 @@
-use super::*;
+use super::MemRW3App;
+use crate::model::ConnectionState;
 
-use crate::probe::{ProbeCommand, WriteKind};
+use super::program::ProgramLoad;
 use crate::tr;
 use crate::ui::plugin::{PluginAction, ToastLevel};
 use std::time::Duration;
@@ -16,13 +17,28 @@ impl MemRW3App {
                 } => {
                     self.variable_tree.open(plugin_id, viewport_id);
                 }
-                PluginAction::LoadProgram { path } => {
-                    match self.variable_tree.load_program_path(path) {
-                        Ok(()) => {
-                            self.sync_program_to_worker();
-                            self.toasts
-                                .success(tr!("ELF 与调试信息已加载", "ELF and debug info loaded"))
-                                .duration(Some(Duration::from_secs(3)));
+                PluginAction::LoadProgram { path, trace } => {
+                    match self.program.load(
+                        &self.probe_worker,
+                        &path,
+                        if trace {
+                            ProgramLoad::Trace(&mut self.session.pool)
+                        } else {
+                            ProgramLoad::Symbols
+                        },
+                    ) {
+                        Ok(model) => {
+                            self.variable_tree.set_program(self.program.path(), model);
+                            rebuild_slots |= trace;
+                            let message = if trace {
+                                tr!(
+                                    "追踪完成，所有变量已更新",
+                                    "Trace complete. All variables updated."
+                                )
+                            } else {
+                                tr!("ELF 符号已加载", "ELF symbols loaded")
+                            };
+                            self.show_toast(ToastLevel::Success, message.to_owned());
                         }
                         Err(error) => {
                             self.toasts
@@ -33,63 +49,43 @@ impl MemRW3App {
                     }
                 }
                 PluginAction::RemoveVariable { binding_id } => {
-                    self.unbind_variable(binding_id);
+                    self.session.pool.unbind(binding_id);
                     rebuild_slots = true;
                 }
                 PluginAction::SetVariableEnabled {
                     binding_id,
                     enabled,
                 } => {
-                    let var_id = self.session.config.pool.binding_var_id(binding_id);
-                    if self
-                        .session
-                        .config
-                        .pool
-                        .set_binding_enabled(binding_id, enabled)
-                    {
-                        if !enabled
-                            && let Some(var_id) = var_id
-                            && let Some(variable) = self.session.config.pool.get(var_id)
-                            && variable.stream_readers() == 0
-                        {
-                            variable.incoming.discard_all();
-                        }
-                        rebuild_slots = true;
-                    }
+                    rebuild_slots |= self.session.pool.set_binding_enabled(binding_id, enabled);
                 }
                 PluginAction::WriteVariable { var_id, value } => {
-                    if self.is_flashing() {
-                        self.toasts
-                            .error(tr!(
-                                "固件烧录期间不能写变量",
-                                "Cannot write variables while flashing"
-                            ))
-                            .duration(Some(Duration::from_secs(3)));
+                    if let Err(error) = self.require_write_access() {
+                        self.show_toast(ToastLevel::Error, error);
                         continue;
                     }
-                    if !self.write_variable(var_id, value) {
-                        self.toasts
-                            .error(tr!(
-                                "无法提交写入请求",
-                                "Failed to submit the write request"
-                            ))
-                            .duration(Some(Duration::from_secs(3)));
+                    if let Some(var) = self.session.pool.get(var_id) {
+                        if let Err(error) = self.probe_worker.write_variable(var, value) {
+                            self.show_toast(ToastLevel::Error, error);
+                        }
+                    } else {
+                        self.show_toast(
+                            ToastLevel::Error,
+                            tr!("变量已移除", "Variable was removed").to_owned(),
+                        );
                     }
                 }
                 PluginAction::ReadRegisters {
                     request_id,
                     requests,
                 } => {
-                    if requests.is_empty() || !self.session.connected || self.is_flashing() {
+                    if requests.is_empty() || self.session.connection != ConnectionState::Connected
+                    {
                         self.register_data.mark_completed(request_id);
                         continue;
                     }
-                    if let Err(error) = self.probe_worker.send(ProbeCommand::ReadRegisters {
-                        request_id,
-                        requests,
-                    }) {
+                    if let Err(error) = self.probe_worker.read_registers(request_id, requests) {
                         self.register_data.mark_completed(request_id);
-                        self.show_plugin_toast(ToastLevel::Error, error);
+                        self.show_toast(ToastLevel::Error, error);
                     }
                 }
                 PluginAction::ClearRegisterCache => {
@@ -102,30 +98,12 @@ impl MemRW3App {
                     self.reset_acquisition_timer();
                 }
                 PluginAction::WriteRegister { request } => {
-                    if !self.session.connected {
-                        self.toasts
-                            .error(tr!("请先连接目标设备", "Connect the target device first"))
-                            .duration(Some(Duration::from_secs(3)));
+                    if let Err(error) = self.require_write_access() {
+                        self.show_toast(ToastLevel::Error, error);
                         continue;
                     }
-                    if self.is_flashing() {
-                        self.toasts
-                            .error(tr!(
-                                "固件烧录期间不能写寄存器",
-                                "Cannot write registers while flashing"
-                            ))
-                            .duration(Some(Duration::from_secs(3)));
-                        continue;
-                    }
-                    let request_id = self.next_request_id();
-                    if let Err(error) = self.probe_worker.send(ProbeCommand::WriteValue {
-                        request_id,
-                        address: request.address,
-                        size: request.width.bytes_u32(),
-                        value: request.value,
-                        kind: WriteKind::Register,
-                    }) {
-                        self.show_plugin_toast(ToastLevel::Error, error);
+                    if let Err(error) = self.probe_worker.write_register(request) {
+                        self.show_toast(ToastLevel::Error, error);
                     }
                 }
                 PluginAction::RebuildSlots => {
@@ -135,7 +113,7 @@ impl MemRW3App {
                     request_id,
                     command,
                 } => {
-                    if self.is_flashing() {
+                    if self.session.connection.is_flashing() {
                         let message = tr!(
                             "固件烧录期间不能执行调试命令",
                             "Cannot run debug commands while flashing"
@@ -148,30 +126,37 @@ impl MemRW3App {
                             .duration(Some(Duration::from_secs(3)));
                         continue;
                     }
-                    if let Err(error) = self.probe_worker.send(ProbeCommand::Debug {
-                        request_id,
-                        command,
-                    }) {
+                    if let Err(error) = self.probe_worker.debug(request_id, command) {
                         self.debug_snapshot.last_handled_request_id = Some(request_id);
                         self.debug_snapshot.last_error = Some(error.clone());
-                        self.show_plugin_toast(ToastLevel::Error, error);
+                        self.show_toast(ToastLevel::Error, error);
                     }
                 }
                 PluginAction::Toast { level, message } => {
-                    self.show_plugin_toast(level, message);
+                    self.show_toast(level, message);
                 }
             }
         }
         if rebuild_slots {
-            if self.is_flashing() {
-                self.rebuild_after_flash = true;
+            if let ConnectionState::Flashing { rebuild_slots, .. } = &mut self.session.connection {
+                *rebuild_slots = true;
             } else {
                 self.rebuild_slots();
             }
         }
     }
 
-    pub(super) fn show_plugin_toast(&mut self, level: ToastLevel, message: String) {
+    fn require_write_access(&self) -> Result<(), String> {
+        match self.session.connection {
+            ConnectionState::Connected => Ok(()),
+            ConnectionState::Flashing { .. } => {
+                Err(tr!("固件烧录期间不能写入", "Cannot write while flashing").to_owned())
+            }
+            _ => Err(tr!("请先连接目标设备", "Connect the target device first").to_owned()),
+        }
+    }
+
+    pub(super) fn show_toast(&mut self, level: ToastLevel, message: String) {
         match level {
             ToastLevel::Success => {
                 self.toasts

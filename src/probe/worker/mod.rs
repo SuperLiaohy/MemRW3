@@ -1,6 +1,8 @@
 mod breakpoints;
 mod code;
 mod debug;
+mod handle;
+pub use handle::ProbeWorkerHandle;
 mod snapshot;
 mod source_index;
 mod source_step;
@@ -17,12 +19,11 @@ mod tests;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
 use object::{Object, ObjectSection};
 use probe_rs::{
     BreakpointCause, CoreStatus, HaltReason, InstructionSet, MemoryInterface, RegisterId,
@@ -34,15 +35,15 @@ use probe_rs_debug::{
 };
 
 use crate::model::{
-    BreakpointRelocation, BreakpointSpec, BreakpointStatus, BreakpointView, CodeLocation,
-    DebugCommand, DebugSettings, DebugSnapshot, DebugStartMode, HaltReason as ModelHaltReason,
-    InlineDisassemblyResponse, InstructionView, ProbeDescriptor, ProbeSelector,
-    RegisterReadRequest, RegisterView, RingBuffer, SourceLocationView, StackFrameView,
+    Acquisition, BreakpointRelocation, BreakpointSpec, BreakpointStatus, BreakpointView,
+    CodeLocation, DebugCommand, DebugSettings, DebugSnapshot, DebugStartMode,
+    HaltReason as ModelHaltReason, InlineDisassemblyResponse, InstructionView, ProbeDescriptor,
+    ProbeSettings, RegisterReadRequest, RegisterView, SourceLocationView, StackFrameView,
     StackMemoryWord, StepExecutionMethod, StepKind, TargetIsa, TargetState, VariableView,
-    WireProtocol, canonical_source_path,
+    canonical_source_path,
 };
 
-use super::{AcqPlan, AcqSlot, FirmwareImageKind, ProbeSession, VarSlotMapping};
+use super::{AcqPlan, FirmwareImageKind, ProbeSession};
 
 const SOURCE_STEP_INSTRUCTION_LIMIT: usize = 16_384;
 const SOURCE_STEP_TIME_LIMIT: Duration = Duration::from_secs(10);
@@ -119,7 +120,7 @@ impl StepInterruptState {
 fn interrupt_kind_for_command(command: &ProbeCommand) -> Option<StepInterruptKind> {
     match command {
         ProbeCommand::Reset => Some(StepInterruptKind::Reset),
-        ProbeCommand::Disconnect | ProbeCommand::Flash { .. } => Some(StepInterruptKind::Stop),
+        ProbeCommand::Disconnect => Some(StepInterruptKind::Stop),
         ProbeCommand::Debug {
             command: DebugCommand::Interrupt | DebugCommand::Halt,
             ..
@@ -133,23 +134,15 @@ fn interrupt_kind_for_command(command: &ProbeCommand) -> Option<StepInterruptKin
     }
 }
 
-pub enum ProbeCommand {
+enum ProbeCommand {
     ListProbes,
-    Connect {
-        chip_name: String,
-        protocol: WireProtocol,
-        speed_khz: u32,
-        selected_probe: Option<ProbeSelector>,
-    },
+    Connect(ProbeSettings),
     Disconnect,
     Reset,
     Flash {
         path: PathBuf,
     },
-    ConfigureSlots {
-        slots: Vec<AcqSlot>,
-        mappings: Vec<VarSlotMapping>,
-    },
+    ConfigureSlots(AcqPlan),
     ResetTimer,
     WriteValue {
         request_id: u64,
@@ -162,12 +155,10 @@ pub enum ProbeCommand {
         request_id: u64,
         requests: Vec<RegisterReadRequest>,
     },
-    LoadProgram {
-        path: PathBuf,
+    SetProgram {
+        path: Option<PathBuf>,
         generation: u64,
-    },
-    ClearProgram {
-        generation: u64,
+        reset_debug: bool,
     },
     Debug {
         request_id: u64,
@@ -185,12 +176,8 @@ pub enum WriteKind {
 pub enum ProbeEvent {
     ProbesListed(Vec<ProbeDescriptor>),
     ConnectFinished {
-        connected: bool,
-        chip_name: String,
-        speed_khz: u32,
-        protocol: WireProtocol,
-        selected_probe: Option<ProbeSelector>,
-        error: Option<String>,
+        settings: ProbeSettings,
+        result: Result<(), String>,
     },
     Disconnected,
     ResetFinished(Result<(), String>),
@@ -215,95 +202,17 @@ pub enum ProbeEvent {
     },
 }
 
-pub struct ProbeWorkerHandle {
-    command_sender: Sender<ProbeCommand>,
-    pub event_receiver: Receiver<ProbeEvent>,
-    step_interrupt: Arc<StepInterruptState>,
-    join_handle: Option<JoinHandle<()>>,
-}
-
-impl ProbeWorkerHandle {
-    pub fn spawn(
-        acquisition_requested: Arc<AtomicBool>,
-        running: Arc<AtomicBool>,
-        delay_us: Arc<AtomicU64>,
-        cycle_count: Arc<AtomicU64>,
-        repaint_ctx: egui::Context,
-    ) -> Self {
-        let (command_sender, command_receiver) = std::sync::mpsc::channel();
-        let (event_sender, event_receiver) = std::sync::mpsc::channel();
-        let step_interrupt = Arc::new(StepInterruptState::default());
-        let worker_interrupt = Arc::clone(&step_interrupt);
-        let join_handle = thread::spawn(move || {
-            ProbeWorker::new(
-                running,
-                acquisition_requested,
-                delay_us,
-                cycle_count,
-                ProbeWorkerIo {
-                    command_receiver,
-                    event_sender,
-                    repaint_ctx,
-                    step_interrupt: worker_interrupt,
-                },
-            )
-            .run();
-        });
-        Self {
-            command_sender,
-            event_receiver,
-            step_interrupt,
-            join_handle: Some(join_handle),
-        }
-    }
-
-    pub fn send(&self, command: ProbeCommand) -> Result<(), String> {
-        let interrupt = interrupt_kind_for_command(&command);
-        if let Some(kind) = interrupt {
-            self.step_interrupt.push(kind);
-        }
-        if self.command_sender.send(command).is_err() {
-            if let Some(kind) = interrupt {
-                self.step_interrupt.ack(kind);
-            }
-            Err("Probe worker 已停止".to_owned())
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn shutdown(&mut self) {
-        let _ = self.send(ProbeCommand::Shutdown);
-        if let Some(handle) = self.join_handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for ProbeWorkerHandle {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
 struct ProbeWorkerIo {
     command_receiver: Receiver<ProbeCommand>,
     event_sender: Sender<ProbeEvent>,
-    repaint_ctx: egui::Context,
+    notify: Box<dyn Fn() + Send>,
     step_interrupt: Arc<StepInterruptState>,
-}
-
-struct ConnectRequest {
-    chip_name: String,
-    protocol: WireProtocol,
-    speed_khz: u32,
-    selected_probe: Option<ProbeSelector>,
 }
 
 enum ConnectedExit {
     ReacquireCore,
     Disconnect,
-    Reconnect(ConnectRequest),
+    Reconnect(ProbeSettings),
     Flash { path: PathBuf },
     LinkLost(String),
     Shutdown,
@@ -321,13 +230,10 @@ enum DisconnectedExit {
 
 struct ProbeWorker {
     probe: ProbeSession,
-    acquisition_requested: Arc<AtomicBool>,
-    running: Arc<AtomicBool>,
-    delay_us: Arc<AtomicU64>,
-    cycle_count: Arc<AtomicU64>,
+    acquisition: Arc<Acquisition>,
     command_receiver: Receiver<ProbeCommand>,
     event_sender: Sender<ProbeEvent>,
-    repaint_ctx: egui::Context,
+    notify: Box<dyn Fn() + Send>,
     step_interrupt: Arc<StepInterruptState>,
     last_link_check: Instant,
     link_failures: u8,
@@ -366,28 +272,19 @@ impl ProbeWorker {
     const IDLE_WAIT: Duration = Duration::from_millis(20);
     const FAILURE_LIMIT: u8 = 3;
 
-    fn new(
-        running: Arc<AtomicBool>,
-        acquisition_requested: Arc<AtomicBool>,
-        delay_us: Arc<AtomicU64>,
-        cycle_count: Arc<AtomicU64>,
-        io: ProbeWorkerIo,
-    ) -> Self {
+    fn new(acquisition: Arc<Acquisition>, io: ProbeWorkerIo) -> Self {
         let ProbeWorkerIo {
             command_receiver,
             event_sender,
-            repaint_ctx,
+            notify,
             step_interrupt,
         } = io;
         Self {
             probe: ProbeSession::default(),
-            acquisition_requested,
-            running,
-            delay_us,
-            cycle_count,
+            acquisition,
             command_receiver,
             event_sender,
-            repaint_ctx,
+            notify,
             step_interrupt,
             last_link_check: Instant::now(),
             link_failures: 0,
@@ -473,7 +370,7 @@ impl ProbeWorker {
                         self.finish_link_lost(error);
                     }
                     CoreLoopOutcome::Exit(ConnectedExit::Shutdown) => {
-                        self.running.store(false, Ordering::Release);
+                        self.acquisition.stop();
                         return;
                     }
                     CoreLoopOutcome::OpenCoreFailed(message) => {
@@ -489,7 +386,7 @@ impl ProbeWorker {
                 match self.run_disconnected(&mut session) {
                     DisconnectedExit::Connected => {}
                     DisconnectedExit::Shutdown => {
-                        self.running.store(false, Ordering::Release);
+                        self.acquisition.stop();
                         return;
                     }
                 }
@@ -534,21 +431,8 @@ impl ProbeWorker {
             ProbeCommand::ListProbes => {
                 self.emit(ProbeEvent::ProbesListed(ProbeSession::list_probes()));
             }
-            ProbeCommand::Connect {
-                chip_name,
-                protocol,
-                speed_khz,
-                selected_probe,
-            } => {
-                if self.handle_connect(
-                    session,
-                    ConnectRequest {
-                        chip_name,
-                        protocol,
-                        speed_khz,
-                        selected_probe,
-                    },
-                ) {
+            ProbeCommand::Connect(settings) => {
+                if self.handle_connect(session, settings) {
                     return Some(DisconnectedExit::Connected);
                 }
             }
@@ -565,9 +449,7 @@ impl ProbeWorker {
                     Err("请先连接目标设备".to_owned()),
                 ));
             }
-            ProbeCommand::ConfigureSlots { slots, mappings } => {
-                self.configure_slots(slots, mappings);
-            }
+            ProbeCommand::ConfigureSlots(plan) => self.probe.set_acq_plan(plan),
             ProbeCommand::ResetTimer => {
                 self.probe.timer = Instant::now();
             }
@@ -593,11 +475,12 @@ impl ProbeWorker {
                     results,
                 });
             }
-            ProbeCommand::LoadProgram { path, generation } => {
-                self.handle_load_program(&path, generation, None);
-            }
-            ProbeCommand::ClearProgram { generation } => {
-                self.handle_clear_program(generation, None);
+            ProbeCommand::SetProgram {
+                path,
+                generation,
+                reset_debug,
+            } => {
+                self.handle_set_program(path.as_deref(), generation, reset_debug, None);
             }
             ProbeCommand::Debug {
                 request_id,
@@ -635,7 +518,7 @@ impl ProbeWorker {
                 }
             }
 
-            let acquisition_running = self.running.load(Ordering::Acquire)
+            let acquisition_running = self.acquisition.is_running()
                 && matches!(
                     self.target_state,
                     TargetState::Running | TargetState::Sleeping | TargetState::Unknown
@@ -658,9 +541,9 @@ impl ProbeWorker {
 
             if performed_io_ok {
                 if acquisition_running {
-                    self.cycle_count.fetch_add(1, Ordering::Relaxed);
+                    self.acquisition.record_cycle();
                 } else {
-                    self.repaint_ctx.request_repaint();
+                    (self.notify)();
                 }
                 self.link_failures = 0;
             }
@@ -692,7 +575,7 @@ impl ProbeWorker {
             }
 
             if acquisition_running && !slots_empty && performed_io_ok {
-                let delay = self.delay_us.load(Ordering::Acquire);
+                let delay = self.acquisition.delay_us();
                 if delay > 0 {
                     // Interruptible wait so Disconnect/Halt/Shutdown react immediately.
                     match self
@@ -732,18 +615,8 @@ impl ProbeWorker {
             ProbeCommand::ListProbes => {
                 self.emit(ProbeEvent::ProbesListed(ProbeSession::list_probes()));
             }
-            ProbeCommand::Connect {
-                chip_name,
-                protocol,
-                speed_khz,
-                selected_probe,
-            } => {
-                return ConnectedCommandControl::Exit(ConnectedExit::Reconnect(ConnectRequest {
-                    chip_name,
-                    protocol,
-                    speed_khz,
-                    selected_probe,
-                }));
+            ProbeCommand::Connect(settings) => {
+                return ConnectedCommandControl::Exit(ConnectedExit::Reconnect(settings));
             }
             ProbeCommand::Disconnect => {
                 return ConnectedCommandControl::Exit(ConnectedExit::Disconnect);
@@ -758,14 +631,18 @@ impl ProbeWorker {
                     if self.debug_active {
                         self.reconcile_breakpoints(Some(core));
                     }
-                    if self.acquisition_requested.load(Ordering::Acquire) {
-                        self.running.store(true, Ordering::Release);
-                    }
+                    self.acquisition.resume();
                     self.publish_debug(None);
                 }
                 self.emit(ProbeEvent::ResetFinished(result));
             }
             ProbeCommand::Flash { path } => {
+                if self.acquisition.is_requested() {
+                    self.emit(ProbeEvent::FlashFinished(Err(
+                        "烧录固件前请先暂停采集".into()
+                    )));
+                    return ConnectedCommandControl::Continue;
+                }
                 // Validate image extension before dropping Core or invalidating state.
                 if let Err(error) = FirmwareImageKind::from_path(&path) {
                     self.emit(ProbeEvent::FlashFinished(Err(error)));
@@ -774,9 +651,7 @@ impl ProbeWorker {
                 self.clear_temporary_breakpoint(Some(core));
                 return ConnectedCommandControl::Exit(ConnectedExit::Flash { path });
             }
-            ProbeCommand::ConfigureSlots { slots, mappings } => {
-                self.configure_slots(slots, mappings);
-            }
+            ProbeCommand::ConfigureSlots(plan) => self.probe.set_acq_plan(plan),
             ProbeCommand::ResetTimer => {
                 self.probe.timer = Instant::now();
             }
@@ -805,11 +680,12 @@ impl ProbeWorker {
                     results,
                 });
             }
-            ProbeCommand::LoadProgram { path, generation } => {
-                self.handle_load_program(&path, generation, Some(core));
-            }
-            ProbeCommand::ClearProgram { generation } => {
-                self.handle_clear_program(generation, Some(core));
+            ProbeCommand::SetProgram {
+                path,
+                generation,
+                reset_debug,
+            } => {
+                self.handle_set_program(path.as_deref(), generation, reset_debug, Some(core));
             }
             ProbeCommand::Debug {
                 request_id,
@@ -824,7 +700,7 @@ impl ProbeWorker {
         ConnectedCommandControl::Continue
     }
 
-    fn handle_connect(&mut self, session: &mut Option<Session>, request: ConnectRequest) -> bool {
+    fn handle_connect(&mut self, session: &mut Option<Session>, request: ProbeSettings) -> bool {
         self.last_step_method = None;
         self.debug_active = false;
         self.instruction_set = None;
@@ -833,12 +709,7 @@ impl ProbeWorker {
         self.hw_breakpoints.clear_offline();
         self.invalidate_halted_data();
 
-        self.probe.chip_name = request.chip_name;
-        self.probe.protocol = request.protocol;
-        self.probe.speed_khz = request.speed_khz;
-        self.probe.selected_probe = request.selected_probe;
-
-        let (connected, error) = match self.probe.connect() {
+        let result = match ProbeSession::connect(&request) {
             Ok(mut new_session) => {
                 self.instruction_set = new_session
                     .core(0)
@@ -846,13 +717,14 @@ impl ProbeWorker {
                     .and_then(|mut core| core.instruction_set().ok())
                     .map(TargetIsa::from);
                 *session = Some(new_session);
-                (true, None)
+                Ok(())
             }
             Err(error) => {
                 *session = None;
-                (false, Some(error))
+                Err(error)
             }
         };
+        let connected = result.is_ok();
         self.link_failures = 0;
         self.last_link_check = Instant::now();
         self.target_state = if connected {
@@ -865,12 +737,8 @@ impl ProbeWorker {
         }
         self.publish_debug(None);
         self.emit(ProbeEvent::ConnectFinished {
-            connected,
-            chip_name: self.probe.chip_name.clone(),
-            speed_khz: self.probe.speed_khz,
-            protocol: self.probe.protocol,
-            selected_probe: self.probe.selected_probe.clone(),
-            error,
+            settings: request,
+            result,
         });
         connected
     }
@@ -899,32 +767,13 @@ impl ProbeWorker {
     }
 
     fn finish_disconnect(&mut self) {
-        self.last_step_method = None;
-        self.running.store(false, Ordering::Release);
-        self.acquisition_requested.store(false, Ordering::Release);
-        self.temporary_breakpoint = None;
-        self.hw_breakpoints.clear_offline();
-        self.debug_active = false;
-        self.instruction_set = None;
-        self.target_state = TargetState::Disconnected;
-        self.invalidate_halted_data();
-        self.breakpoint_capacity = None;
-        for breakpoint in self.breakpoints.values_mut() {
-            breakpoint.verified = false;
-            breakpoint.status = if breakpoint.enabled {
-                BreakpointStatus::PendingConnect
-            } else {
-                BreakpointStatus::Disabled
-            };
-        }
-        self.publish_debug(None);
+        self.clear_connection();
         self.emit(ProbeEvent::Disconnected);
     }
 
-    fn finish_link_lost(&mut self, error: String) {
+    fn clear_connection(&mut self) {
         self.last_step_method = None;
-        self.running.store(false, Ordering::Release);
-        self.acquisition_requested.store(false, Ordering::Release);
+        self.acquisition.stop();
         self.temporary_breakpoint = None;
         self.hw_breakpoints.clear_offline();
         self.debug_active = false;
@@ -941,6 +790,10 @@ impl ProbeWorker {
             };
         }
         self.publish_debug(None);
+    }
+
+    fn finish_link_lost(&mut self, error: String) {
+        self.clear_connection();
         self.emit(ProbeEvent::LinkLost(error));
     }
 
@@ -949,13 +802,22 @@ impl ProbeWorker {
         self.link_failures >= Self::FAILURE_LIMIT
     }
 
-    fn configure_slots(&mut self, slots: Vec<AcqSlot>, mappings: Vec<VarSlotMapping>) {
-        match AcqPlan::new(slots, mappings) {
-            Ok(plan) => self.probe.set_acq_plan(plan),
-            Err(error) => {
-                self.latest_debug_warnings
-                    .push(format!("无效采集槽位配置，已忽略: {error}"));
-            }
+    fn handle_set_program(
+        &mut self,
+        path: Option<&std::path::Path>,
+        generation: u64,
+        reset_debug: bool,
+        mut core: Option<&mut probe_rs::Core<'_>>,
+    ) {
+        // Restoring a project must not acknowledge a plugin's pending debug request.
+        if reset_debug {
+            self.last_handled_request_id = None;
+            self.debug_settings = DebugSettings::default();
+            let _ = self.replace_breakpoints(Vec::new(), core.as_deref_mut());
+        }
+        match path {
+            Some(path) => self.handle_load_program(path, generation, core),
+            None => self.handle_clear_program(generation, core),
         }
     }
 

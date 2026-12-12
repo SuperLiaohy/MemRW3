@@ -33,7 +33,7 @@ impl ProbeWorker {
             });
             return;
         }
-        if requires_active && !self.acquisition_requested.load(Ordering::Acquire) {
+        if requires_active && !self.acquisition.is_requested() {
             self.last_handled_request_id = Some(request_id);
             self.debug_revision = self.debug_revision.wrapping_add(1);
             let mut snapshot = self.build_snapshot();
@@ -140,7 +140,7 @@ impl ProbeWorker {
                     }
                 }
             }
-            DebugCommand::Refresh => match core.as_deref_mut() {
+            DebugCommand::Refresh => match core {
                 Some(active_core) => self.refresh_halted_data(active_core),
                 None => Err("请先连接目标设备".to_owned()),
             },
@@ -160,6 +160,17 @@ impl ProbeWorker {
         }
     }
 
+    fn sync_acquisition_with_target(&self) {
+        if matches!(
+            self.target_state,
+            TargetState::Running | TargetState::Sleeping
+        ) {
+            self.acquisition.resume();
+        } else {
+            self.acquisition.suspend();
+        }
+    }
+
     pub(super) fn debug_start(
         &mut self,
         core: &mut probe_rs::Core<'_>,
@@ -169,7 +180,7 @@ impl ProbeWorker {
         if self.debug_active {
             return Ok(());
         }
-        if !self.acquisition_requested.load(Ordering::Acquire) {
+        if !self.acquisition.is_requested() {
             return Err("请先点击全局“开始”，再启动 DebugPlugin".to_owned());
         }
 
@@ -205,7 +216,7 @@ impl ProbeWorker {
         self.debug_active = true;
         self.reconcile_breakpoints(Some(core));
         if self.target_state.is_halted() {
-            self.running.store(false, Ordering::Release);
+            self.acquisition.suspend();
             self.stop_id = self.stop_id.wrapping_add(1);
             if let Err(error) = self.refresh_halted_data_at(core, known_pc) {
                 // Roll back debug_active if initial halted snapshot failed so
@@ -260,7 +271,7 @@ impl ProbeWorker {
         if !new_state.is_halted() {
             return Err(format!("暂停命令完成后目标状态异常：{new_state:?}"));
         }
-        self.running.store(false, Ordering::Release);
+        self.acquisition.suspend();
         self.clear_temporary_breakpoint(Some(core));
         self.target_state = new_state;
         self.stop_id = self.stop_id.wrapping_add(1);
@@ -282,7 +293,7 @@ impl ProbeWorker {
                 .pc
         };
         self.clear_temporary_breakpoint(Some(core));
-        self.running.store(false, Ordering::Release);
+        self.acquisition.suspend();
         self.target_state = TargetState::Halted {
             reason: ModelHaltReason::UserInterrupt,
         };
@@ -302,21 +313,12 @@ impl ProbeWorker {
             .map_err(|error| format!("读取继续后状态失败: {error}"))?;
         self.target_state = target_state(status);
         if self.target_state.is_halted() {
-            self.running.store(false, Ordering::Release);
+            self.acquisition.suspend();
             self.stop_id = self.stop_id.wrapping_add(1);
             self.refresh_halted_data(core)
         } else {
             self.invalidate_halted_data();
-            if self.acquisition_requested.load(Ordering::Acquire)
-                && matches!(
-                    self.target_state,
-                    TargetState::Running | TargetState::Sleeping
-                )
-            {
-                self.running.store(true, Ordering::Release);
-            } else {
-                self.running.store(false, Ordering::Release);
-            }
+            self.sync_acquisition_with_target();
             Ok(())
         }
     }
@@ -351,22 +353,13 @@ impl ProbeWorker {
         };
         self.target_state = target_state(status);
         if self.target_state.is_halted() {
-            self.running.store(false, Ordering::Release);
+            self.acquisition.suspend();
             self.clear_temporary_breakpoint(Some(core));
             self.stop_id = self.stop_id.wrapping_add(1);
             self.refresh_halted_data(core)
         } else {
             self.invalidate_halted_data();
-            if self.acquisition_requested.load(Ordering::Acquire)
-                && matches!(
-                    self.target_state,
-                    TargetState::Running | TargetState::Sleeping
-                )
-            {
-                self.running.store(true, Ordering::Release);
-            } else {
-                self.running.store(false, Ordering::Release);
-            }
+            self.sync_acquisition_with_target();
             Ok(())
         }
     }
@@ -589,21 +582,12 @@ impl ProbeWorker {
                     },
                 };
             }
-            self.running.store(false, Ordering::Release);
+            self.acquisition.suspend();
             self.stop_id = self.stop_id.wrapping_add(1);
             self.refresh_halted_data_at(core, Some(actual_pc))
         } else {
             self.invalidate_halted_data();
-            if self.acquisition_requested.load(Ordering::Acquire)
-                && matches!(
-                    self.target_state,
-                    TargetState::Running | TargetState::Sleeping
-                )
-            {
-                self.running.store(true, Ordering::Release);
-            } else {
-                self.running.store(false, Ordering::Release);
-            }
+            self.sync_acquisition_with_target();
             Err(format!(
                 "单步命令结束后目标没有暂停，当前状态：{:?}",
                 self.target_state
@@ -631,7 +615,7 @@ impl ProbeWorker {
         match observed {
             Ok(status) => {
                 self.target_state = target_state(status);
-                self.running.store(false, Ordering::Release);
+                self.acquisition.suspend();
                 if status.is_halted() {
                     self.stop_id = self.stop_id.wrapping_add(1);
                     if let Err(refresh_error) = self.refresh_halted_data(core) {

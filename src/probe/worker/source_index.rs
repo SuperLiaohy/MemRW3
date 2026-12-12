@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::dwarf::extract::{DebugSourceIndex, SourceLineRecord};
 use crate::model::{SourceLocationView, canonical_source_path, split_canonical_root};
 
-/// Authoritative per-program source path index built once at `ProbeCommand::LoadProgram`.
+/// Authoritative per-program source path index built once at `ProbeCommand::SetProgram`.
 ///
 /// Reconciles toolchain path spellings (e.g., Keil MDK emitting `MDK\\\\../Core/Src/main.c`
 /// in DWARF line tables while `probe-rs-debug` reports `MDK/Core/Src/main.c`) on the Worker

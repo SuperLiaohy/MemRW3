@@ -83,6 +83,7 @@ pub enum PluginAction {
     },
     LoadProgram {
         path: String,
+        trace: bool,
     },
     RemoveVariable {
         binding_id: BindingId,

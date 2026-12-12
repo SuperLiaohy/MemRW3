@@ -1,253 +1,251 @@
-use super::*;
+use super::MemRW3App;
+use crate::model::ConnectionState;
 
-use crate::probe::{ProbeCommand, ProbeEvent, WriteKind};
+use crate::probe::{ProbeEvent, WriteKind};
 use crate::tr;
 use crate::ui::plugin::ToastLevel;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 impl MemRW3App {
-    pub fn sync_connect(&mut self) {
-        if self.connection_pending || self.is_flashing() {
+    pub(super) fn set_connected(&mut self, connected: bool) {
+        if connected == self.session.connection.is_connected() || self.session.connection.is_busy()
+        {
             return;
         }
-        let chip = self.session.config.probe_chip.clone();
-        let protocol = self.session.config.probe_protocol;
-        let speed = self.session.config.probe_speed_khz;
-        let probe_selector = self.session.probe_selector.clone();
-        let connected = self.session.connected;
-
-        if connected {
-            self.session
-                .acquisition_requested
-                .store(false, Ordering::Release);
-            self.session.set_running(false);
-            self.connection_pending = true;
-            if let Err(error) = self.probe_worker.send(ProbeCommand::Disconnect) {
-                self.connection_pending = false;
-                self.show_plugin_toast(ToastLevel::Error, error);
-            }
+        let result = if connected {
+            self.probe_worker.connect(&self.session.probe)
         } else {
-            for var in self.session.config.pool.iter() {
+            self.probe_worker.disconnect()
+        };
+        if let Err(error) = result {
+            self.show_toast(ToastLevel::Error, error);
+            return;
+        }
+        if connected {
+            self.session.connection = ConnectionState::Connecting;
+            for var in self.session.pool.iter() {
                 var.incoming.discard_all();
             }
-            self.connection_pending = true;
-            if let Err(error) = self.probe_worker.send(ProbeCommand::Connect {
-                chip_name: chip,
-                protocol,
-                speed_khz: speed,
-                selected_probe: probe_selector,
-            }) {
-                self.connection_pending = false;
-                self.show_plugin_toast(ToastLevel::Error, error);
-            }
+        } else {
+            self.session.connection = ConnectionState::Disconnecting;
+            self.session.acquisition.stop();
         }
     }
 
-    pub fn request_probe_list(&mut self) {
-        self.probe_settings.mark_loading();
-        if let Err(error) = self.probe_worker.send(ProbeCommand::ListProbes) {
-            self.probe_settings.set_probes(Vec::new());
-            self.show_plugin_toast(ToastLevel::Error, error);
+    pub(super) fn request_probe_list(&mut self) {
+        if let Err(error) = self.probe_worker.list_probes() {
+            self.control_bar.set_probes(Vec::new());
+            self.show_toast(ToastLevel::Error, error);
         }
     }
 
-    pub fn sync_reset(&mut self) {
-        if let Err(error) = self.probe_worker.send(ProbeCommand::Reset) {
-            self.show_plugin_toast(ToastLevel::Error, error);
+    pub(super) fn request_reset(&mut self) {
+        if self.session.connection != ConnectionState::Connected {
+            return;
         }
-    }
-
-    pub fn is_connection_pending(&self) -> bool {
-        self.connection_pending
-    }
-
-    pub fn is_target_halted(&self) -> bool {
-        self.debug_snapshot.target_state.is_halted()
+        if let Err(error) = self.probe_worker.reset() {
+            self.show_toast(ToastLevel::Error, error);
+        }
     }
 
     pub(super) fn poll_probe_events(&mut self) {
-        while let Ok(event) = self.probe_worker.event_receiver.try_recv() {
-            match event {
-                ProbeEvent::ProbesListed(probes) => {
-                    self.probe_settings.set_probes(probes);
-                }
-                ProbeEvent::ConnectFinished {
-                    connected,
+        while let Some(event) = self.probe_worker.try_event() {
+            self.handle_probe_event(event);
+        }
+    }
+
+    fn handle_probe_event(&mut self, event: ProbeEvent) {
+        match event {
+            ProbeEvent::ProbesListed(probes) => {
+                self.control_bar.set_probes(probes);
+            }
+            ProbeEvent::ConnectFinished { settings, result } => {
+                self.session.connection = if result.is_ok() {
+                    ConnectionState::Connected
+                } else {
+                    ConnectionState::Disconnected
+                };
+                let crate::model::ProbeSettings {
                     chip_name,
                     speed_khz,
                     protocol,
                     selected_probe,
-                    error,
-                } => {
-                    self.connection_pending = false;
-                    self.session.connected = connected;
-                    let probe_label = selected_probe
-                        .as_ref()
-                        .map(|selector| selector.display_label());
+                } = settings;
+                let probe_label = selected_probe
+                    .as_ref()
+                    .map(|selector| selector.display_label());
+                self.toasts
+                    .info(format!(
+                        "{}: chip:{chip_name},freq:{speed_khz},protocol:{protocol},id:{}",
+                        tr!("连接配置", "Connection"),
+                        probe_label.as_deref().unwrap_or("auto")
+                    ))
+                    .duration(Some(Duration::from_secs(5)))
+                    .closable(true);
+                if let Err(error) = result {
+                    self.session.acquisition.stop();
                     self.toasts
-                        .info(format!(
-                            "{}: chip:{chip_name},freq:{speed_khz},protocol:{protocol},id:{}",
-                            tr!("连接配置", "Connection"),
-                            probe_label.as_deref().unwrap_or("auto")
-                        ))
+                        .error(error)
                         .duration(Some(Duration::from_secs(5)))
                         .closable(true);
-                    if connected {
-                        self.toasts
-                            .success(tr!("连接成功", "Connected"))
-                            .duration(Some(Duration::from_secs(5)));
-                        self.rebuild_slots();
-                    } else {
-                        self.session.set_running(false);
-                        self.toasts
-                            .error(
-                                error.unwrap_or_else(|| {
-                                    tr!("连接失败", "Connection failed").to_owned()
-                                }),
-                            )
-                            .duration(Some(Duration::from_secs(5)))
-                            .closable(true);
-                    }
-                }
-                ProbeEvent::Disconnected => {
-                    self.connection_pending = false;
-                    self.session.connected = false;
-                    self.session.timer_was_started = false;
+                } else {
                     self.toasts
-                        .info(tr!("已断开连接", "Disconnected"))
+                        .success(tr!("连接成功", "Connected"))
+                        .duration(Some(Duration::from_secs(5)));
+                    self.rebuild_slots();
+                }
+            }
+            ProbeEvent::Disconnected => {
+                self.session.connection = ConnectionState::Disconnected;
+                self.session.timer_was_started = false;
+                self.toasts
+                    .info(tr!("已断开连接", "Disconnected"))
+                    .duration(Some(Duration::from_secs(5)));
+            }
+            ProbeEvent::ResetFinished(result) => match result {
+                Ok(()) => {
+                    self.toasts
+                        .success(tr!("目标已复位", "Target reset"))
+                        .duration(Some(Duration::from_secs(2)));
+                }
+                Err(error) => {
+                    self.toasts
+                        .error(error)
                         .duration(Some(Duration::from_secs(5)));
                 }
-                ProbeEvent::ResetFinished(result) => match result {
+            },
+            ProbeEvent::FlashFinished(result) => {
+                let Some((file_name, rebuild_slots)) = self.session.connection.finish_flash()
+                else {
+                    return;
+                };
+                for variable in self.session.pool.iter() {
+                    variable.incoming.discard_all();
+                }
+                match result {
                     Ok(()) => {
                         self.toasts
-                            .success(tr!("目标已复位", "Target reset"))
-                            .duration(Some(Duration::from_secs(2)));
-                    }
-                    Err(error) => {
-                        self.toasts
-                            .error(error)
+                            .success(tr!(
+                                "固件 {} 烧录并校验成功",
+                                "Firmware {} flashed and verified",
+                                file_name
+                            ))
                             .duration(Some(Duration::from_secs(5)));
                     }
-                },
-                ProbeEvent::FlashFinished(result) => {
-                    self.flashing = false;
-                    let file_name = self
-                        .flashing_file_name
-                        .take()
-                        .unwrap_or_else(|| "firmware".to_owned());
-                    for variable in self.session.config.pool.iter() {
-                        variable.incoming.discard_all();
-                    }
-                    match result {
-                        Ok(()) => {
-                            self.toasts
-                                .success(tr!(
-                                    "固件 {} 烧录并校验成功",
-                                    "Firmware {} flashed and verified",
-                                    file_name
-                                ))
-                                .duration(Some(Duration::from_secs(5)));
-                        }
-                        Err(error) => {
-                            self.toasts
-                                .error(error)
-                                .duration(Some(Duration::from_secs(8)))
-                                .closable(true);
-                        }
-                    }
-                    if self.rebuild_after_flash {
-                        self.rebuild_after_flash = false;
-                        self.rebuild_slots();
-                    }
-                }
-                ProbeEvent::WriteFinished {
-                    request_id,
-                    kind,
-                    result,
-                } => {
-                    let _ = request_id;
-                    match (kind, result) {
-                        (WriteKind::Variable, Ok(())) => {
-                            self.toasts
-                                .success(tr!("写入成功", "Write succeeded"))
-                                .duration(Some(Duration::from_secs(2)));
-                        }
-                        (WriteKind::Register, Ok(())) => {
-                            self.toasts
-                                .success(tr!("寄存器写入成功", "Register write succeeded"))
-                                .duration(Some(Duration::from_secs(2)));
-                        }
-                        (_, Err(error)) => {
-                            self.toasts
-                                .error(error)
-                                .duration(Some(Duration::from_secs(3)));
-                        }
-                    }
-                }
-                ProbeEvent::RegistersRead {
-                    request_id,
-                    results,
-                } => {
-                    self.register_sequence = self.register_sequence.wrapping_add(1).max(1);
-                    let sequence = self.register_sequence;
-                    self.register_data
-                        .record_batch(request_id, sequence, results);
-                }
-                ProbeEvent::LinkLost(error) => {
-                    self.session.set_running(false);
-                    self.session.connected = false;
-                    self.session.timer_was_started = false;
-                    self.connection_pending = false;
-                    self.toasts
-                        .error(tr!(
-                            "Probe 物理链路已断开：{}",
-                            "Probe link lost: {}",
-                            error
-                        ))
-                        .duration(Some(Duration::from_secs(8)))
-                        .closable(true);
-                }
-                ProbeEvent::ProgramLoaded { generation, result } => {
-                    if generation != self.variable_tree.program_generation() {
-                        continue;
-                    }
-                    if let Err(error) = result {
+                    Err(error) => {
                         self.toasts
                             .error(error)
                             .duration(Some(Duration::from_secs(8)))
                             .closable(true);
                     }
                 }
-                ProbeEvent::DebugUpdated {
-                    request_id,
-                    snapshot,
-                } => {
-                    let _ = request_id;
-                    let generation_matches = self.sent_program_generation == 0
-                        || snapshot.program_generation == self.sent_program_generation;
-                    if generation_matches && snapshot.revision >= self.debug_snapshot.revision {
-                        self.debug_snapshot = *snapshot;
+                if rebuild_slots {
+                    self.rebuild_slots();
+                }
+            }
+            ProbeEvent::WriteFinished {
+                request_id,
+                kind,
+                result,
+            } => {
+                let _ = request_id;
+                match (kind, result) {
+                    (WriteKind::Variable, Ok(())) => {
+                        self.toasts
+                            .success(tr!("写入成功", "Write succeeded"))
+                            .duration(Some(Duration::from_secs(2)));
                     }
+                    (WriteKind::Register, Ok(())) => {
+                        self.toasts
+                            .success(tr!("寄存器写入成功", "Register write succeeded"))
+                            .duration(Some(Duration::from_secs(2)));
+                    }
+                    (_, Err(error)) => {
+                        self.toasts
+                            .error(error)
+                            .duration(Some(Duration::from_secs(3)));
+                    }
+                }
+            }
+            ProbeEvent::RegistersRead {
+                request_id,
+                results,
+            } => {
+                self.register_sequence = self.register_sequence.wrapping_add(1).max(1);
+                let sequence = self.register_sequence;
+                self.register_data
+                    .record_batch(request_id, sequence, results);
+            }
+            ProbeEvent::LinkLost(error) => {
+                self.session.acquisition.stop();
+                self.session.connection = ConnectionState::Disconnected;
+                self.session.timer_was_started = false;
+                self.toasts
+                    .error(tr!(
+                        "Probe 物理链路已断开：{}",
+                        "Probe link lost: {}",
+                        error
+                    ))
+                    .duration(Some(Duration::from_secs(8)))
+                    .closable(true);
+            }
+            ProbeEvent::ProgramLoaded { generation, result } => {
+                if generation != self.program.generation() {
+                    return;
+                }
+                if let Err(error) = result {
+                    self.toasts
+                        .error(error)
+                        .duration(Some(Duration::from_secs(8)))
+                        .closable(true);
+                }
+            }
+            ProbeEvent::DebugUpdated {
+                request_id,
+                snapshot,
+            } => {
+                let _ = request_id;
+                let generation_matches = snapshot.program_generation == self.program.generation();
+                if generation_matches && snapshot.revision >= self.debug_snapshot.revision {
+                    self.debug_snapshot = *snapshot;
                 }
             }
         }
     }
+}
 
-    pub(super) fn sync_program_to_worker(&mut self) {
-        let generation = self.variable_tree.program_generation();
-        if generation == 0 || generation == self.sent_program_generation {
-            return;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::program::ProgramLoad;
+    use crate::model::DebugSnapshot;
+
+    fn snapshot_event(program_generation: u64, revision: u64) -> ProbeEvent {
+        ProbeEvent::DebugUpdated {
+            request_id: None,
+            snapshot: Box::new(DebugSnapshot {
+                program_generation,
+                revision,
+                ..Default::default()
+            }),
         }
-        let command = match self.variable_tree.loaded_elf_path() {
-            Some(path) => ProbeCommand::LoadProgram {
-                path: path.into(),
-                generation,
-            },
-            None => ProbeCommand::ClearProgram { generation },
-        };
-        if self.probe_worker.send(command).is_ok() {
-            self.sent_program_generation = generation;
-        }
+    }
+
+    #[test]
+    fn ignores_old_programs_and_out_of_order_debug_snapshots() {
+        let mut app = MemRW3App::new_for_test();
+        app.program
+            .load(
+                &app.probe_worker,
+                "",
+                ProgramLoad::Restore(&mut app.session.pool),
+            )
+            .unwrap();
+        let current = app.program.generation();
+        app.handle_probe_event(snapshot_event(current, 5));
+        app.handle_probe_event(snapshot_event(current - 1, 99));
+        app.handle_probe_event(snapshot_event(current, 4));
+        assert_eq!(app.debug_snapshot.program_generation, current);
+        assert_eq!(app.debug_snapshot.revision, 5);
     }
 }

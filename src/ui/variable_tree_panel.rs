@@ -2,14 +2,13 @@ use std::collections::HashMap;
 
 use eframe::egui::{self, Ui};
 
-use crate::dwarf;
-use crate::dwarf::model::{DwarfModel, NodeId, NodeKind, NodeLocation, SymbolPath};
-use crate::model::{ScalarType, VariablePool};
+use crate::dwarf::model::{DwarfModel, NodeId, NodeKind, NodeLocation};
+use crate::model::ScalarType;
 use crate::tr;
 use crate::ui::composite_add_dialog::{
     CompositeAddDialog, CompositeAddOutcome, MAX_COMPOSITE_ADD_LEAVES,
 };
-use crate::ui::plugin::{MemRWPlugin, PluginAction, ToastLevel, VariableCandidate};
+use crate::ui::plugin::{MemRWPlugin, PluginAction, ToastLevel, VariableBinder, VariableCandidate};
 use crate::ui::theme;
 use crate::ui::variable_tree_state::{NodeEditConfig, VariableTreeState};
 use crate::ui::widgets::{
@@ -29,15 +28,13 @@ struct VariableTreeTarget {
 }
 
 pub struct VariableTreePanel {
-    pub tree: VariableTreeState,
-    pub elf_path: String,
+    tree: VariableTreeState,
+    elf_path: String,
     target: Option<VariableTreeTarget>,
     drag_state: Option<(f32, f32)>,
     height: Option<f32>,
     edit_configs: HashMap<NodeId, NodeEditConfig>,
     composite_dialog: Option<CompositeAddDialog>,
-    loaded_elf_path: Option<String>,
-    program_generation: u64,
     popout_always_on_top: bool,
 }
 
@@ -51,8 +48,6 @@ impl VariableTreePanel {
             height: None,
             edit_configs: HashMap::new(),
             composite_dialog: None,
-            loaded_elf_path: None,
-            program_generation: 0,
             popout_always_on_top: false,
         }
     }
@@ -90,9 +85,7 @@ impl VariableTreePanel {
             .as_ref()
             .is_some_and(|target| !target.popped && target.viewport_id == viewport_id)
         {
-            self.target = None;
-            self.drag_state = None;
-            self.composite_dialog = None;
+            self.close();
         }
     }
 
@@ -100,9 +93,7 @@ impl VariableTreePanel {
         if self.target.as_ref().is_some_and(|target| {
             !target.popped && target.viewport_id == viewport_id && target.plugin_id != plugin_id
         }) {
-            self.target = None;
-            self.drag_state = None;
-            self.composite_dialog = None;
+            self.close();
         }
     }
 
@@ -110,7 +101,7 @@ impl VariableTreePanel {
         &mut self,
         host_ui: &mut Ui,
         plugin: &mut dyn MemRWPlugin,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
         actions: &mut Vec<PluginAction>,
     ) {
         let viewport_id = host_ui.ctx().viewport_id();
@@ -200,7 +191,7 @@ impl VariableTreePanel {
         &mut self,
         host_ui: &mut Ui,
         plugins: &mut [Box<dyn MemRWPlugin>],
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
         actions: &mut Vec<PluginAction>,
     ) -> Option<String> {
         let target = self.target.clone().filter(|target| target.popped)?;
@@ -262,7 +253,7 @@ impl VariableTreePanel {
         &mut self,
         ui: &mut Ui,
         plugin: &mut dyn MemRWPlugin,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
         actions: &mut Vec<PluginAction>,
     ) {
         let is_popped = self.target.as_ref().is_some_and(|target| target.popped);
@@ -300,16 +291,10 @@ impl VariableTreePanel {
                     .pick_file()
             {
                 self.elf_path = path.display().to_string();
-                match self.load_elf() {
-                    Ok(()) => actions.push(PluginAction::Toast {
-                        level: ToastLevel::Success,
-                        message: tr!("ELF 符号已加载", "ELF symbols loaded").to_owned(),
-                    }),
-                    Err(message) => actions.push(PluginAction::Toast {
-                        level: ToastLevel::Error,
-                        message,
-                    }),
-                }
+                actions.push(PluginAction::LoadProgram {
+                    path: self.elf_path.clone(),
+                    trace: false,
+                });
             }
             if ui
                 .add(
@@ -318,16 +303,10 @@ impl VariableTreePanel {
                 )
                 .clicked()
             {
-                match self.load_elf() {
-                    Ok(()) => actions.push(PluginAction::Toast {
-                        level: ToastLevel::Success,
-                        message: tr!("ELF 符号已加载", "ELF symbols loaded").to_owned(),
-                    }),
-                    Err(message) => actions.push(PluginAction::Toast {
-                        level: ToastLevel::Error,
-                        message,
-                    }),
-                }
+                actions.push(PluginAction::LoadProgram {
+                    path: self.elf_path.clone(),
+                    trace: false,
+                });
             }
             if ui
                 .add(
@@ -340,7 +319,10 @@ impl VariableTreePanel {
                 ))
                 .clicked()
             {
-                self.trace_variables(pool, actions);
+                actions.push(PluginAction::LoadProgram {
+                    path: self.elf_path.clone(),
+                    trace: true,
+                });
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -439,7 +421,7 @@ impl VariableTreePanel {
         &mut self,
         node_id: NodeId,
         plugin: &mut dyn MemRWPlugin,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
         actions: &mut Vec<PluginAction>,
     ) {
         let Some(node) = self.tree.model.node(node_id) else {
@@ -496,7 +478,7 @@ impl VariableTreePanel {
         &mut self,
         ctx: &egui::Context,
         plugin: &mut dyn MemRWPlugin,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
         actions: &mut Vec<PluginAction>,
     ) {
         let Some(dialog) = self.composite_dialog.as_mut() else {
@@ -534,7 +516,7 @@ impl VariableTreePanel {
         &mut self,
         ui: &mut Ui,
         plugin: &mut dyn MemRWPlugin,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
         actions: &mut Vec<PluginAction>,
     ) {
         let Some(node_id) = self.tree.selected_node else {
@@ -610,85 +592,17 @@ impl VariableTreePanel {
         }
     }
 
-    fn load_elf(&mut self) -> Result<(), String> {
-        let model = load_dwarf_model(&self.elf_path)?;
+    pub fn set_program(&mut self, path: &str, model: DwarfModel) {
+        self.elf_path = path.to_owned();
         self.tree = VariableTreeState::new(model);
-        self.loaded_elf_path = Some(self.elf_path.trim().to_owned());
-        self.program_generation = self.program_generation.wrapping_add(1).max(1);
         self.edit_configs.clear();
         self.composite_dialog = None;
-        Ok(())
     }
 
-    pub fn load_program_path(&mut self, path: String) -> Result<(), String> {
-        self.elf_path = path;
-        self.load_elf()
-    }
-
-    pub fn loaded_elf_path(&self) -> Option<&str> {
-        self.loaded_elf_path.as_deref()
-    }
-
-    pub fn program_generation(&self) -> u64 {
-        self.program_generation
-    }
-
-    pub fn prepare_config(elf_path: &str, pool: &mut VariablePool) -> Result<DwarfModel, String> {
-        if elf_path.trim().is_empty() && pool.iter().next().is_none() {
-            return Ok(DwarfModel::default());
-        }
-        let model = load_dwarf_model(elf_path)?;
-        let errors = trace_pool(&model, pool);
-        if errors.is_empty() {
-            Ok(model)
-        } else {
-            Err(tr!(
-                "配置中的变量追踪失败:\n{}",
-                "Variable tracing from the configuration failed:\n{}",
-                errors.join("\n")
-            ))
-        }
-    }
-
-    pub fn apply_config_source(&mut self, elf_path: String, model: DwarfModel) {
-        self.elf_path = elf_path;
-        self.loaded_elf_path =
-            (!self.elf_path.trim().is_empty()).then(|| self.elf_path.trim().to_owned());
-        self.program_generation = self.program_generation.wrapping_add(1).max(1);
-        self.tree = VariableTreeState::new(model);
-        self.edit_configs.clear();
+    pub fn close(&mut self) {
         self.composite_dialog = None;
         self.target = None;
         self.drag_state = None;
-    }
-
-    pub fn trace_variables(&mut self, pool: &mut VariablePool, actions: &mut Vec<PluginAction>) {
-        if let Err(message) = self.load_elf() {
-            actions.push(PluginAction::Toast {
-                level: ToastLevel::Error,
-                message,
-            });
-            return;
-        }
-
-        let errors = trace_pool(&self.tree.model, pool);
-
-        if errors.is_empty() {
-            actions.push(PluginAction::Toast {
-                level: ToastLevel::Success,
-                message: tr!(
-                    "追踪完成，所有变量已更新",
-                    "Trace complete. All variables updated."
-                )
-                .to_owned(),
-            });
-        } else {
-            actions.extend(errors.into_iter().map(|message| PluginAction::Toast {
-                level: ToastLevel::Error,
-                message,
-            }));
-        }
-        actions.push(PluginAction::RebuildSlots);
     }
 }
 
@@ -702,54 +616,6 @@ fn variable_tree_window_title(native_title: &str) -> String {
     let owner = owner.trim();
     let owner = if owner.is_empty() { "Plugin" } else { owner };
     format!("Variable Tree - {owner}")
-}
-
-fn load_dwarf_model(path: &str) -> Result<DwarfModel, String> {
-    let path = path.trim();
-    dwarf::extract::load_elf_model(path)
-}
-
-fn trace_pool(model: &DwarfModel, pool: &mut VariablePool) -> Vec<String> {
-    let mut errors = Vec::new();
-    for variable in pool.iter_mut() {
-        let name = variable.name.clone();
-        let path = match SymbolPath::parse(&name) {
-            Ok(path) => path,
-            Err(_) => {
-                errors.push(tr!(
-                    "\"{}\": 符号路径格式无效",
-                    "\"{}\": invalid symbol path syntax",
-                    name
-                ));
-                continue;
-            }
-        };
-        let matches = model.trace_exact(&path);
-        match matches.as_slice() {
-            [target] => {
-                if !target.scalar_type.is_readable() || target.size == 0 || target.size > 8 {
-                    errors.push(tr!(
-                        "\"{}\": 匹配节点不是可读取的标量类型（大小 {} 字节）",
-                        "\"{}\": matched node is not a readable scalar type ({} bytes)",
-                        name,
-                        target.size
-                    ));
-                    continue;
-                }
-                variable.size = target.size;
-                variable.address = target.address;
-                variable.ext_type = target.scalar_type;
-            }
-            [] => errors.push(tr!("\"{}\": 未找到匹配", "\"{}\": no match found", name)),
-            many => errors.push(tr!(
-                "\"{}\": 匹配到多个 ({}) 节点",
-                "\"{}\": matched multiple nodes ({})",
-                name,
-                many.len()
-            )),
-        }
-    }
-    errors
 }
 
 fn bottom_sheet_handle(ui: &mut Ui, drag_state: &mut Option<(f32, f32)>, height: f32) -> f32 {
@@ -950,12 +816,12 @@ mod tests {
     use crate::dwarf::model::{
         CompositeKind, DwarfModel, DwarfNode, ModelCuInfo, NodeId, NodeKind, NodeLocation,
     };
-    use crate::model::{ScalarType, VariablePool, VariableSpec};
+    use crate::model::ScalarType;
     use crate::ui::variable_tree_state::NodeEditConfig;
 
     use super::{
         BOTTOM_SHEET_HANDLE_HEIGHT, VARIABLE_TREE_LAYER_ORDER, VariableTreePanel,
-        bottom_sheet_handle, trace_pool, variable_candidate, variable_tree_window_title,
+        bottom_sheet_handle, variable_candidate, variable_tree_window_title,
     };
 
     #[test]
@@ -1153,43 +1019,6 @@ mod tests {
         panel.open("table", popout);
         assert!(!panel.is_open_in(root, Some("chart")));
         assert!(panel.is_open_in(popout, Some("table")));
-    }
-
-    #[test]
-    fn trace_pool_rejects_non_readable_types_without_corrupting_pool() {
-        let nodes = vec![DwarfNode {
-            parent: None,
-            name: "state".to_owned(),
-            type_name: "State".to_owned(),
-            kind: NodeKind::Composite {
-                kind: CompositeKind::Struct,
-            },
-            location: NodeLocation::Absolute(0x2000_0100),
-            size: 16,
-            children: Vec::new(),
-        }];
-        let model = DwarfModel::new(
-            vec![ModelCuInfo {
-                cu_name: "test.c".to_owned(),
-                variables: vec![NodeId(0)],
-            }],
-            nodes,
-        );
-        let mut pool = VariablePool::default();
-        let var_id = pool.add(&VariableSpec {
-            name: "state".to_owned(),
-            address: 0x2000_0000,
-            scalar_type: ScalarType::U32,
-            size: 4,
-        });
-
-        let errors = trace_pool(&model, &mut pool);
-        assert_eq!(errors.len(), 1);
-        let var = pool.get(var_id).unwrap();
-        // Original variable entry remained intact.
-        assert_eq!(var.address, 0x2000_0000);
-        assert_eq!(var.ext_type, ScalarType::U32);
-        assert_eq!(var.size, 4);
     }
 
     #[test]

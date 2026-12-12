@@ -1,6 +1,7 @@
-use crate::app::MemRW3App;
 use crate::i18n::{self, Lang};
-use crate::model::{ProbeDescriptor, ProbeSelector, WireProtocol};
+use crate::model::{
+    Acquisition, ChipEntry, ProbeDescriptor, ProbeSelector, ProbeSettings, WireProtocol,
+};
 use crate::tr;
 use crate::ui::theme;
 use crate::ui::widgets::{
@@ -8,13 +9,45 @@ use crate::ui::widgets::{
     pin_window_button, stable_list_row_truncated, stable_selectable_value, toolbar_divider,
 };
 use eframe::egui::{self, RichText, Ui};
-use std::sync::atomic::Ordering;
+use std::path::PathBuf;
 
 const CONTROL_BAR_STROKE_WIDTH: f32 = 1.0;
 
 #[derive(Default)]
-pub struct ProbeSettingsModal {
-    pub open: bool,
+pub struct ControlBar {
+    probe_settings: ProbeSettingsModal,
+    always_on_top: bool,
+}
+
+pub struct ControlBarView<'a> {
+    pub probe: &'a ProbeSettings,
+    pub all_chips: &'a [ChipEntry],
+    pub connected: bool,
+    pub busy: bool,
+    pub halted: bool,
+    pub running: bool,
+    pub acquisition_requested: bool,
+    pub delay_us: u64,
+    pub variable_count: usize,
+    pub slot_count: usize,
+    pub sampling_hz: f64,
+}
+
+pub enum ControlAction {
+    SetConnected(bool),
+    RefreshProbes,
+    ApplyProbeSettings(ProbeSettings),
+    SetAcquisition(bool),
+    SetDelay(u64),
+    Reset,
+    Flash(PathBuf),
+    SaveConfig,
+    LoadConfig,
+}
+
+#[derive(Default)]
+struct ProbeSettingsModal {
+    open: bool,
     edit_chip: String,
     edit_protocol: WireProtocol,
     edit_speed: u32,
@@ -27,12 +60,12 @@ pub struct ProbeSettingsModal {
 }
 
 impl ProbeSettingsModal {
-    pub fn open_from(&mut self, session: &crate::model::AppSession) {
+    fn open_from(&mut self, probe: &ProbeSettings) {
         self.open = true;
-        self.edit_chip = session.config.probe_chip.clone();
-        self.edit_protocol = session.config.probe_protocol;
-        self.edit_speed = session.config.probe_speed_khz;
-        self.edit_selector = session.probe_selector.clone();
+        self.edit_chip = probe.chip_name.clone();
+        self.edit_protocol = probe.protocol;
+        self.edit_speed = probe.speed_khz;
+        self.edit_selector = probe.selected_probe.clone();
         self.cached_probes = None;
         self.probes_loading = false;
         self.mcu_search.clear();
@@ -40,11 +73,11 @@ impl ProbeSettingsModal {
         self.filtered_chip_query = None;
     }
 
-    pub fn mark_loading(&mut self) {
+    fn mark_loading(&mut self) {
         self.probes_loading = true;
     }
 
-    pub fn set_probes(&mut self, probes: Vec<ProbeDescriptor>) {
+    fn set_probes(&mut self, probes: Vec<ProbeDescriptor>) {
         self.probes_loading = false;
         if let Some(selected) = &self.edit_selector
             && !probes.iter().any(|probe| &probe.selector == selected)
@@ -54,7 +87,7 @@ impl ProbeSettingsModal {
         self.cached_probes = Some(probes);
     }
 
-    pub fn close(&mut self) {
+    fn close(&mut self) {
         self.open = false;
         self.cached_probes = None;
         self.probes_loading = false;
@@ -82,50 +115,60 @@ impl ProbeSettingsModal {
     }
 }
 
-pub fn control_bar(ui: &mut Ui, app: &mut MemRW3App) {
-    let colors = theme::palette(ui);
-    let (bar_fill, bar_stroke) =
-        control_bar_appearance(colors, app.session.connected, app.session.is_running());
-    egui::Frame::NONE
-        .fill(bar_fill)
-        .stroke(bar_stroke)
-        .corner_radius(3)
-        .inner_margin(egui::Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
-                connect_button(ui, app);
-                run_control(ui, app);
-                settings_button(ui, app);
-                toolbar_divider(ui);
-                reset_button(ui, app);
-                flash_button(ui, app);
-                toolbar_divider(ui);
-                delay_control(ui, app);
-                toolbar_divider(ui);
-                config_buttons(ui, app);
-                // 右侧固定区：置顶/语言/主题按钮始终贴住右边缘，状态文字向左伸缩，
-                // 这样切换语言导致文案宽度变化时按钮位置不会跳动。
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
-                    main_pin_button(ui, app);
-                    language_button(ui);
-                    theme_button(ui);
+impl ControlBar {
+    pub fn set_probes(&mut self, probes: Vec<ProbeDescriptor>) {
+        self.probe_settings.set_probes(probes);
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, view: ControlBarView<'_>) -> Vec<ControlAction> {
+        let mut actions = Vec::new();
+        let colors = theme::palette(ui);
+        let (bar_fill, bar_stroke) = control_bar_appearance(colors, view.connected, view.running);
+        egui::Frame::NONE
+            .fill(bar_fill)
+            .stroke(bar_stroke)
+            .corner_radius(3)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                    connect_button(ui, &view, &mut actions);
+                    run_control(ui, &view, &mut actions);
+                    settings_button(ui, &view, &mut self.probe_settings);
                     toolbar_divider(ui);
-                    sampling_status(ui, app);
+                    reset_button(ui, &view, &mut actions);
+                    flash_button(ui, &view, &mut actions);
+                    toolbar_divider(ui);
+                    delay_control(ui, &view, &mut actions);
+                    toolbar_divider(ui);
+                    config_buttons(ui, &view, &mut actions);
+                    // 右侧固定区：置顶/语言/主题按钮始终贴住右边缘，状态文字向左伸缩，
+                    // 这样切换语言导致文案宽度变化时按钮位置不会跳动。
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
+                        main_pin_button(ui, &mut self.always_on_top);
+                        language_button(ui);
+                        theme_button(ui);
+                        toolbar_divider(ui);
+                        sampling_status(ui, &view);
+                    });
                 });
             });
-        });
 
-    if app.probe_settings.open {
-        settings_dialog(ui.ctx(), app);
+        settings_dialog(
+            ui.ctx(),
+            &mut self.probe_settings,
+            view.all_chips,
+            &mut actions,
+        );
+        actions
     }
 }
 
-fn main_pin_button(ui: &mut Ui, app: &mut MemRW3App) {
-    if pin_window_button(ui, app.always_on_top).clicked() {
-        app.always_on_top = !app.always_on_top;
-        apply_window_always_on_top(ui.ctx(), app.always_on_top);
+fn main_pin_button(ui: &mut Ui, always_on_top: &mut bool) {
+    if pin_window_button(ui, *always_on_top).clicked() {
+        *always_on_top = !*always_on_top;
+        apply_window_always_on_top(ui.ctx(), *always_on_top);
     }
 }
 
@@ -452,49 +495,53 @@ fn render_probe_settings_body(
     outcome
 }
 
-fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
-    if !app.probe_settings.open {
+fn settings_dialog(
+    ctx: &egui::Context,
+    modal: &mut ProbeSettingsModal,
+    all_chips: &[ChipEntry],
+    actions: &mut Vec<ControlAction>,
+) {
+    if !modal.open {
         return;
     }
 
-    if app.probe_settings.cached_probes.is_none() && !app.probe_settings.probes_loading {
-        app.request_probe_list();
+    if modal.cached_probes.is_none() && !modal.probes_loading {
+        modal.mark_loading();
+        actions.push(ControlAction::RefreshProbes);
     }
-    let probe_text = match &app.probe_settings.edit_selector {
+    let probe_text = match &modal.edit_selector {
         Some(selector) => selector.display_label(),
         None => tr!("自动 (Auto)", "Auto").to_owned(),
     };
 
     let modal_resp = egui::Modal::new(egui::Id::new("probe_settings_modal")).show(ctx, |ui| {
-        render_probe_settings_body(
-            ui,
-            &mut app.probe_settings,
-            &app.session.all_chips,
-            &probe_text,
-        )
+        render_probe_settings_body(ui, modal, all_chips, &probe_text)
     });
 
     let mut outcome = modal_resp.inner;
     if outcome.request_refresh {
-        app.request_probe_list();
+        modal.mark_loading();
+        actions.push(ControlAction::RefreshProbes);
     }
     if modal_dismissed(ctx, &modal_resp.backdrop_response) {
         outcome.close = true;
     }
 
     if outcome.confirm {
-        app.session.config.probe_chip = app.probe_settings.edit_chip.clone();
-        app.session.config.probe_protocol = app.probe_settings.edit_protocol;
-        app.session.config.probe_speed_khz = app.probe_settings.edit_speed;
-        app.session.probe_selector = app.probe_settings.edit_selector.clone();
+        actions.push(ControlAction::ApplyProbeSettings(ProbeSettings {
+            chip_name: modal.edit_chip.clone(),
+            protocol: modal.edit_protocol,
+            speed_khz: modal.edit_speed,
+            selected_probe: modal.edit_selector.clone(),
+        }));
     }
     if outcome.close {
-        app.probe_settings.close();
+        modal.close();
     }
 }
 
-fn connect_button(ui: &mut Ui, app: &mut MemRW3App) {
-    let label = if app.session.connected {
+fn connect_button(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<ControlAction>) {
+    let label = if view.connected {
         tr!("断开", "Disconnect")
     } else {
         tr!("连接", "Connect")
@@ -503,7 +550,7 @@ fn connect_button(ui: &mut Ui, app: &mut MemRW3App) {
         Lang::Zh => 46.0,
         Lang::En => 78.0,
     };
-    let enabled = !app.is_connection_pending() && !app.is_flashing();
+    let enabled = !view.busy;
     let resp = ui
         .add_enabled_ui(enabled, |ui| {
             ui.add_sized(
@@ -517,13 +564,13 @@ fn connect_button(ui: &mut Ui, app: &mut MemRW3App) {
             "Connection or firmware flash in progress"
         ));
     if resp.clicked() {
-        app.sync_connect();
+        actions.push(ControlAction::SetConnected(!view.connected));
     }
 }
 
-fn settings_button(ui: &mut Ui, app: &mut MemRW3App) {
-    let enabled = !app.session.connected && !app.is_connection_pending() && !app.is_flashing();
-    let chip = app.session.config.probe_chip.trim();
+fn settings_button(ui: &mut Ui, view: &ControlBarView<'_>, modal: &mut ProbeSettingsModal) {
+    let enabled = !view.connected && !view.busy;
+    let chip = view.probe.chip_name.trim();
     let chip_short = if chip.is_empty() {
         tr!("设置", "Settings").to_owned()
     } else if chip.chars().count() > 16 {
@@ -536,8 +583,8 @@ fn settings_button(ui: &mut Ui, app: &mut MemRW3App) {
         "目标芯片: {}\n协议: {} @ {} kHz\n点击修改 Probe 与芯片设置",
         "Target MCU: {}\nProtocol: {} @ {} kHz\nClick to edit Probe and MCU settings",
         if chip.is_empty() { "—" } else { chip },
-        app.session.config.probe_protocol.label(),
-        app.session.config.probe_speed_khz
+        view.probe.protocol.label(),
+        view.probe.speed_khz
     );
     let resp = ui
         .add_enabled(
@@ -553,8 +600,7 @@ fn settings_button(ui: &mut Ui, app: &mut MemRW3App) {
             hover_info
         ));
     if resp.clicked() {
-        app.probe_settings.open_from(&app.session);
-        app.request_probe_list();
+        modal.open_from(view.probe);
     }
 }
 
@@ -563,9 +609,9 @@ fn run_control_button(
     connected: bool,
     running: bool,
     target_halted: bool,
-    flashing: bool,
+    busy: bool,
 ) -> egui::Response {
-    let enabled = connected && !target_halted && !flashing;
+    let enabled = connected && !target_halted && !busy;
     let label = if target_halted {
         tr!("断点中", "Halted")
     } else if !enabled {
@@ -583,7 +629,10 @@ fn run_control_button(
             "Target is halted in Debug; resume it from the Debug panel"
         )
     } else {
-        tr!("固件烧录期间不可操作", "Unavailable while flashing")
+        tr!(
+            "连接操作或固件烧录进行中",
+            "Connection or firmware flash in progress"
+        )
     };
     let width = match i18n::lang() {
         Lang::Zh => 64.0,
@@ -614,17 +663,11 @@ fn run_control_button(
     }
 }
 
-fn run_control(ui: &mut Ui, app: &mut MemRW3App) {
-    let resp = run_control_button(
-        ui,
-        app.session.connected,
-        app.session.is_running(),
-        app.is_target_halted(),
-        app.is_flashing(),
-    );
+fn run_control(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<ControlAction>) {
+    let resp = run_control_button(ui, view.connected, view.running, view.halted, view.busy);
     if resp.clicked() {
-        let new_running = !app.session.is_running();
-        app.set_acquisition_running(new_running);
+        let new_running = !view.running;
+        actions.push(ControlAction::SetAcquisition(new_running));
     }
 }
 
@@ -651,39 +694,39 @@ fn control_bar_appearance(
     }
 }
 
-fn delay_control(ui: &mut Ui, app: &mut MemRW3App) {
-    let enabled = !app.session.is_running();
+fn delay_control(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<ControlAction>) {
+    let enabled = !view.running;
     ui.add_enabled_ui(enabled, |ui| {
         ui.label(
             RichText::new(tr!("延迟", "Delay"))
                 .size(11.5)
                 .color(theme::muted_text(ui)),
         );
-        let mut val = app.session.config.delay_us.load(Ordering::Acquire);
+        let mut val = view.delay_us;
         let resp = ui
             .add_sized(
                 [68.0, TOOLBAR_BUTTON_HEIGHT],
                 egui::DragValue::new(&mut val)
-                    .range(0..=10000)
+                    .range(0..=Acquisition::MAX_DELAY_US)
                     .speed(50.0)
                     .suffix(" μs"),
             )
             .on_hover_text(tr!(
-                "每轮采集后的额外休眠延迟（0–10000 μs），拖拽或双击输入",
-                "Extra sleep delay after each acquisition cycle (0–10000 μs); drag or double-click to edit"
+                "每轮全速采集后的额外等待（0–10000 μs），仅周期采集时不生效",
+                "Extra delay after each full-speed round (0–10000 μs). Periodic-only sampling ignores this delay."
             ))
             .on_disabled_hover_text(tr!(
                 "请先暂停采集后再调整采样延迟",
                 "Pause acquisition before changing the delay"
             ));
         if resp.changed() {
-            app.session.config.delay_us.store(val, Ordering::Release);
+            actions.push(ControlAction::SetDelay(val));
         }
     });
 }
 
-fn reset_button(ui: &mut Ui, app: &mut MemRW3App) {
-    let enabled = app.session.connected && !app.is_connection_pending() && !app.is_flashing();
+fn reset_button(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<ControlAction>) {
+    let enabled = view.connected && !view.busy;
     let resp = ui
         .add_enabled(
             enabled,
@@ -693,18 +736,14 @@ fn reset_button(ui: &mut Ui, app: &mut MemRW3App) {
         .on_hover_text(tr!("复位目标 MCU", "Reset target MCU"))
         .on_disabled_hover_text(tr!("请先连接目标设备", "Connect to a target first"));
     if resp.clicked() {
-        app.sync_reset();
+        actions.push(ControlAction::Reset);
     }
 }
 
-fn flash_button(ui: &mut Ui, app: &mut MemRW3App) {
-    let acquisition_active =
-        app.session.is_running() || app.session.acquisition_requested.load(Ordering::Acquire);
-    let enabled = app.session.connected
-        && !acquisition_active
-        && !app.is_connection_pending()
-        && !app.is_flashing();
-    let disabled_hint = if !app.session.connected {
+fn flash_button(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<ControlAction>) {
+    let acquisition_active = view.acquisition_requested;
+    let enabled = view.connected && !acquisition_active && !view.busy;
+    let disabled_hint = if !view.connected {
         tr!("请先连接目标设备", "Connect to a target first")
     } else if acquisition_active {
         tr!(
@@ -753,7 +792,7 @@ fn flash_button(ui: &mut Ui, app: &mut MemRW3App) {
             "将 {} 烧录到 {}。此操作会修改目标芯片的 Flash，是否继续？",
             "Flash {} to {}? This modifies the target's Flash. Continue?",
             path.display(),
-            app.session.config.probe_chip
+            view.probe.chip_name
         ))
         .set_buttons(rfd::MessageButtons::YesNo)
         .show()
@@ -762,15 +801,10 @@ fn flash_button(ui: &mut Ui, app: &mut MemRW3App) {
         return;
     }
 
-    if let Err(error) = app.start_flash_firmware(path) {
-        app.toasts
-            .error(error)
-            .duration(Some(std::time::Duration::from_secs(5)))
-            .closable(true);
-    }
+    actions.push(ControlAction::Flash(path));
 }
 
-fn config_buttons(ui: &mut Ui, app: &mut MemRW3App) {
+fn config_buttons(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<ControlAction>) {
     if ui
         .add(
             egui::Button::new(RichText::new(tr!("保存", "Save")).size(12.0))
@@ -782,12 +816,9 @@ fn config_buttons(ui: &mut Ui, app: &mut MemRW3App) {
         ))
         .clicked()
     {
-        app.save_config();
+        actions.push(ControlAction::SaveConfig);
     }
-    let can_load = !app.session.is_running()
-        && !app.session.connected
-        && !app.is_connection_pending()
-        && !app.is_flashing();
+    let can_load = !view.acquisition_requested && !view.connected && !view.busy;
     if ui
         .add_enabled(
             can_load,
@@ -801,14 +832,14 @@ fn config_buttons(ui: &mut Ui, app: &mut MemRW3App) {
         ))
         .clicked()
     {
-        app.load_config();
+        actions.push(ControlAction::LoadConfig);
     }
 }
 
-fn sampling_status(ui: &mut Ui, app: &MemRW3App) {
+fn sampling_status(ui: &mut Ui, view: &ControlBarView<'_>) {
     let colors = theme::palette(ui);
-    let pool_n = app.session.config.pool.iter().count();
-    let slot_n = app.session.slot_count.load(Ordering::Relaxed);
+    let pool_n = view.variable_count;
+    let slot_n = view.slot_count;
     ui.label(
         RichText::new(format!("V:{pool_n} S:{slot_n}"))
             .size(11.5)
@@ -822,12 +853,15 @@ fn sampling_status(ui: &mut Ui, app: &MemRW3App) {
         slot_n
     ));
     ui.label(
-        RichText::new(format!("{:.1} Hz", app.session.sampling_hz))
+        RichText::new(format!("{:.1} Hz", view.sampling_hz))
             .size(12.0)
             .monospace()
             .color(colors.accent_hover),
-    );
-    acquisition_status(ui, app.session.is_running(), colors);
+    ).on_hover_text(tr!(
+        "每秒完成的采集轮次。单个变量的实测供样率请查看 Table 的采集率提示。",
+        "Completed acquisition rounds per second. Hover over a Table rate for that variable's measured delivery rate."
+    ));
+    acquisition_status(ui, view.running, colors);
 }
 
 fn acquisition_status(ui: &mut Ui, running: bool, colors: theme::Palette) -> egui::Response {
@@ -864,8 +898,10 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
         let chips = vec![ChipEntry::new("STM32H723VG".into())];
-        let mut modal = ProbeSettingsModal::default();
-        modal.open = true;
+        let mut modal = ProbeSettingsModal {
+            open: true,
+            ..Default::default()
+        };
 
         let mut auto_width = 0.0;
         let _ = ctx.run_ui(

@@ -1,14 +1,12 @@
-use super::*;
+use super::MemRW3App;
 
+use super::program::ProgramLoad;
 use crate::i18n::{self, Lang};
 use crate::model::{
-    DebugCommand, DebugSettings, DebugSnapshot, ScalarType, VariablePool, VariableSpec,
-    WireProtocol,
+    ConnectionState, DebugSnapshot, ScalarType, VariablePool, VariableSpec, WireProtocol,
 };
-use crate::probe::ProbeCommand;
 use crate::tr;
 use crate::ui::plugin::{MemRWPlugin, SavedPluginConfig};
-use crate::ui::variable_tree_panel::VariableTreePanel;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -137,7 +135,7 @@ fn stage_config_v2(
 }
 
 impl MemRW3App {
-    pub fn save_config(&mut self) {
+    pub(super) fn save_config(&mut self) {
         let path = crate::ui::file_dialog()
             .add_filter("JSON", &["json"])
             .set_file_name("memrw3_config.json")
@@ -145,11 +143,11 @@ impl MemRW3App {
         let Some(path) = path else { return };
 
         let config = build_config_v2(
-            self.variable_tree.elf_path.clone(),
-            self.session.config.probe_chip.clone(),
-            self.session.config.probe_protocol,
-            self.session.config.probe_speed_khz,
-            &self.session.config.pool,
+            self.program.path().to_owned(),
+            self.session.probe.chip_name.clone(),
+            self.session.probe.protocol,
+            self.session.probe.speed_khz,
+            &self.session.pool,
             &self.plugins,
             i18n::lang(),
         );
@@ -183,11 +181,9 @@ impl MemRW3App {
         }
     }
 
-    pub fn load_config(&mut self) {
-        if self.session.connected
-            || self.session.is_running()
-            || self.is_flashing()
-            || self.is_connection_pending()
+    pub(super) fn load_config(&mut self) {
+        if self.session.connection != ConnectionState::Disconnected
+            || self.session.acquisition.is_requested()
         {
             self.toasts
                 .error(tr!(
@@ -234,44 +230,35 @@ impl MemRW3App {
             }
         };
 
-        let new_dwarf_state =
-            match VariableTreePanel::prepare_config(&config.elf_path, &mut new_pool) {
-                Ok(dwarf_state) => dwarf_state,
-                Err(error) => {
-                    self.toasts
-                        .error(error)
-                        .duration(Some(Duration::from_secs(10)))
-                        .closable(true);
-                    return;
-                }
-            };
+        let new_dwarf_state = match self.program.load(
+            &self.probe_worker,
+            &config.elf_path,
+            ProgramLoad::Restore(&mut new_pool),
+        ) {
+            Ok(dwarf_state) => dwarf_state,
+            Err(error) => {
+                self.toasts
+                    .error(error)
+                    .duration(Some(Duration::from_secs(10)))
+                    .closable(true);
+                return;
+            }
+        };
 
         // Commit transaction atomically only after parsing, plugin staging, and ELF tracing succeed.
-        self.session.config.probe_chip = config.probe_chip;
-        self.session.config.probe_protocol = config.probe_protocol;
-        self.session.config.probe_speed_khz = config.probe_speed_khz;
-        self.session.config.pool = new_pool;
+        self.session.probe.chip_name = config.probe_chip;
+        self.session.probe.protocol = config.probe_protocol;
+        self.session.probe.speed_khz = config.probe_speed_khz;
+        self.session.pool = new_pool;
         i18n::set_lang(config.lang);
         self.dock.reset_paused();
         self.debug_snapshot = DebugSnapshot::default();
-        self.sent_program_generation = 0;
         self.register_data.clear_results();
-
-        let bp_req = self.next_request_id();
-        let _ = self.probe_worker.send(ProbeCommand::Debug {
-            request_id: bp_req,
-            command: DebugCommand::ReplaceBreakpoints(Vec::new()),
-        });
-        let settings_req = self.next_request_id();
-        let _ = self.probe_worker.send(ProbeCommand::Debug {
-            request_id: settings_req,
-            command: DebugCommand::UpdateSettings(DebugSettings::default()),
-        });
 
         self.plugins = new_plugins;
         self.variable_tree
-            .apply_config_source(config.elf_path, new_dwarf_state);
-        self.sync_program_to_worker();
+            .set_program(self.program.path(), new_dwarf_state);
+        self.variable_tree.close();
         self.rebuild_slots();
 
         for plugin_id in skipped_plugins {

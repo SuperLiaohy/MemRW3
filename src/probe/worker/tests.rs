@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -17,7 +16,7 @@ use super::variables::{
     cpp_type_name, encode_cpp_scalar_write, format_cpp_raw_value, is_cpp_language,
     is_signed_cpp_integer, sign_extend_bits,
 };
-use super::{ConnectRequest, DebugStartMode, ProbeWorker, StepInterruptKind, StepInterruptState};
+use super::{DebugStartMode, ProbeSettings, ProbeWorker, StepInterruptKind, StepInterruptState};
 use crate::dwarf::extract::{DebugSourceIndex, SourceLineRecord};
 use crate::model::{
     HaltReason as ModelHaltReason, LogicalBreakpoint, SourceLocationView, TargetIsa, TargetState,
@@ -469,26 +468,23 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
         "JTAG" => WireProtocol::Jtag,
         _ => WireProtocol::Swd,
     };
-    let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let acquisition_requested = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let acquisition = Arc::new(crate::model::Acquisition::default());
+    acquisition.start();
     let (_command_sender, command_receiver) = mpsc::channel();
     let (event_sender, _event_receiver) = mpsc::channel();
     let mut worker = ProbeWorker::new(
-        running,
-        acquisition_requested,
-        Arc::new(AtomicU64::new(0)),
-        Arc::new(AtomicU64::new(0)),
+        acquisition,
         super::ProbeWorkerIo {
             command_receiver,
             event_sender,
-            repaint_ctx: eframe::egui::Context::default(),
+            notify: Box::new(|| {}),
             step_interrupt: Arc::new(StepInterruptState::default()),
         },
     );
     let mut session = None;
     let connected = worker.handle_connect(
         &mut session,
-        ConnectRequest {
+        ProbeSettings {
             chip_name: string("probe_chip"),
             protocol,
             speed_khz,
@@ -746,10 +742,10 @@ fn hardware_acquires_live_stream_latest_and_registers() {
         true,
         crate::model::VariableReadClass::Stream,
     );
-    let _bind_a_latest = pool
+    let _bind_a = pool
         .bind(id_a, true, crate::model::VariableReadClass::Latest)
         .unwrap();
-    let (id_b, _) = pool.intern_and_bind(
+    let (id_b, _bind_b) = pool.intern_and_bind(
         &crate::model::VariableSpec {
             name: "s_abc.b".into(),
             address: var_b.address,
@@ -759,7 +755,7 @@ fn hardware_acquires_live_stream_latest_and_registers() {
         true,
         crate::model::VariableReadClass::Latest,
     );
-    let (id_c, _) = pool.intern_and_bind(
+    let (id_c, _bind_c) = pool.intern_and_bind(
         &crate::model::VariableSpec {
             name: "s_abc.c".into(),
             address: var_c.address,
@@ -770,48 +766,18 @@ fn hardware_acquires_live_stream_latest_and_registers() {
         crate::model::VariableReadClass::Latest,
     );
 
-    // Build validated AcqPlan from VariablePool.
-    let mut slot_map = std::collections::HashMap::new();
-    let mut slots = Vec::new();
-    let mut mappings = Vec::new();
-    for var in pool.iter() {
-        let addrs = crate::probe::ProbeSession::slot_addresses(var.address, var.size);
-        let byte_offset = (var.address & 3) as usize;
-        let mut slot_indices = Vec::new();
-        for addr in addrs {
-            let idx = *slot_map.entry(addr).or_insert_with(|| {
-                let i = slots.len();
-                slots.push(crate::probe::AcqSlot {
-                    address: addr,
-                    needed_for_latest: var.latest_readers() > 0,
-                });
-                i
-            });
-            if var.latest_readers() > 0 {
-                slots[idx].needed_for_latest = true;
-            }
-            slot_indices.push(idx);
-        }
-        mappings.push(crate::probe::VarSlotMapping {
-            slot_indices,
-            size: var.size,
-            byte_offset,
-            incoming: var.incoming.clone(),
-            latest: var.latest.clone(),
-            stream_enabled: var.stream_readers() > 0,
-            latest_enabled: var.latest_readers() > 0,
-        });
-    }
-    let plan = crate::probe::session::AcqPlan::new(slots, mappings).expect("valid AcqPlan");
+    let plan = crate::probe::AcqPlan::from_pool(&pool).expect("valid AcqPlan");
 
     // 2. Connect to live STM32 and ensure MCU is running.
     let mut probe_session = crate::probe::ProbeSession::default();
-    probe_session.chip_name = chip_name;
-    probe_session.protocol = protocol;
-    probe_session.speed_khz = speed_khz;
-    probe_session.selected_probe = None;
     probe_session.set_acq_plan(plan);
-    let mut session = probe_session.connect().expect("connect live STM32");
+    let settings = ProbeSettings {
+        chip_name,
+        protocol,
+        speed_khz,
+        selected_probe: None,
+    };
+    let mut session = crate::probe::ProbeSession::connect(&settings).expect("connect live STM32");
     let mut core = session.core(0).expect("open core 0");
     if core.status().is_ok_and(|s| s.is_halted()) {
         core.run().expect("resume core 0");
