@@ -66,6 +66,7 @@ src/
 │       ├── handle.rs          # 应用层可调用的方法与事件接收接口
 │       ├── debug.rs           # 调试命令、单步执行与确定性 request_id 回执
 │       ├── snapshot.rs        # 目标状态、Halt 快照与寄存器/局部变量刷新
+│       ├── unwind.rs          # 停机快照和源码步进共用的栈展开与诊断处理
 │       ├── breakpoints.rs     # 引用计数 HwBreakpointTable 与临时断点管理
 │       ├── source_index.rs    # 统一 DWARF 可执行行索引与多段后缀路径归并
 │       ├── source_step.rs     # 源码步进、DecodedInstruction 与中断屏蔽（DHCSR / PRIMASK）
@@ -261,7 +262,7 @@ enum TargetState {
 - Step Into 在 DWARF 规范化文件路径或行号首次变化时停止；列号变化不算源码级前进。
 - Step Over 在源位置变化且 unwind 调用栈深度不大于起始深度时停止，因此会跨过被调
   函数。
-- Step Out 在 unwind 调用栈深度小于起始深度时停止。
+- Step Out 在 unwind 调用栈深度小于起始深度时停止。如果只解析到当前帧，则直接报告缺少调用者，避免执行到步进上限。
 - Step Over 执行到与目标内存字节一致的直接调用指令（通过结构化 `DecodedInstruction` 解码）时，使用引用计数的 `HwBreakpointTable` 安装临时硬件断点运行到返回地址；Step Out 优先运行到 unwind 得到的调用者地址。没有空闲硬件断点或无法可靠确定地址时自动回退到 `Core::step()`。
 - Fault、数据 watchpoint、软件断点、外部暂停或非预期硬件断点会立即结束源码步进，不会继续执行下一条指令。
 - 源码步进期间暂时卸载用户硬件断点，结束后通过 `HwBreakpointTable` 恢复，避免目标指令同时命中用户 comparator 干扰单步停止原因。
@@ -349,7 +350,7 @@ Debug 工作区底部拆分为局部变量和 CPU 寄存器两个可调整面板
 
 ## 配置和失效规则
 
-配置文件采用 **Config Schema v2**（`schema_version: 2`），包含 Probe 设置、ELF 路径、界面语言、作者态 `VariablePool` 变量表以及各插件 payload：
+配置文件采用 **Config Schema v2**（`schema_version: 2`），包含 Probe 设置、MCP 端口与令牌、ELF 路径、界面语言、作者态 `VariablePool` 变量表以及各插件 payload：
 
 - Chart 与 Table 的变量绑定通过 `pool_index` 指向顶层 `variables` 数组。Table 叶节点通过必填的 `sample_hz` 保存实际请求的采集频率。
 - Table 的 SVD 配置采用稀疏持久化（仅保存勾选或非默认频率的寄存器），并在加载时延迟至事务提交后才启动后台解析线程。
@@ -360,17 +361,19 @@ Debug 工作区底部拆分为局部变量和 CPU 寄存器两个可调整面板
 ELF。重新连接不会自动启动调试；用户选择 Attach 或 Reset 并启动后，Worker 才查询
 硬件断点容量并安装逻辑断点。异步 UI 使用 `request_id` / `revision` / `program_generation` 确定性对账，防止过期结果覆盖新状态或命令被拒时永久锁死待决状态。
 
+Worker 在构造停机快照和计算源码步进深度时统一处理 probe-rs 的栈展开诊断。展开失败时保留有效帧，剔除诊断占位帧。MCP 载入的映像在两条路径上均受 RAM 分区约束。GUI 显示具体警告，`memrw_inspect` 查询 `frames` 时只额外返回 `unwind_incomplete` 标记。
+
 ## MCP 共享调试
 
 [使用指南](docs/mcp/README.md)说明客户端接入和硬件边界。主窗口管理芯片和连接。`src/app/mcp.rs` 使用已连接的芯片名和内存分区创建会话。`src/ui/mcp.rs` 在独立的原生 viewport 中显示状态、服务地址、认证方式和操作日志。默认与最小窗口尺寸均为 400 × 450。服务启动前可修改本机端口，默认 8765。绑定失败时保留原采集和调试状态。关闭子窗口后服务继续运行。各窗口独立控制置顶。`src/linux_window.rs` 在混合桌面上探测 XWayland，使用原生 Wayland 时禁用应用内图钉。
 
-认证模式由窗口选择，服务运行时锁定。每次启动 MemRW3 都默认选中公开的固定通用令牌。`src/app/mcp.rs` 在启动服务时按模式提供固定值、当前应用实例缓存的随机值或单次服务的随机值。`src/mcp/` 仅接受本次传入的 Bearer Token。界面只持有模式，复制时由应用读取运行中的令牌。模式和随机值均不写入配置，作业的 `state_token` 独立轮换。
+MCP 窗口在服务启动前编辑端口和 Bearer Token，服务运行时锁定。`src/app/mcp.rs` 将验证过的配置交给 HTTP 服务，复制时优先读取运行中的令牌。配置以 `mcp.port` 和 `mcp.bearer_token` 明文保存。缺少整个 `mcp` 节时采用默认值，存在但无效时拒绝加载。服务关闭后，加载配置在插件和 ELF 恢复成功时一并应用 MCP 设置，不会自动启动服务。作业的 `state_token` 独立轮换。
 
 1. `src/mcp/` 在独立 Tokio 运行时监听本机 HTTP，用 rmcp 发布 [tools.json](docs/mcp/tools.json)。请求通过 Host、Origin、Bearer、大小和并发检查后进入 `automation::Controller`。传输层不持有 GUI 或探针。
 2. `src/automation/` 管理作业和取消信号，同时只执行一个硬件作业。保留最近 512 项结果，同 ID 同参数返回已有受理记录。提交和结束时都轮换状态令牌，已淘汰的原始请求无法再次执行。`files.rs` 校验 Agent 提供的绝对路径和文件类型。后台预检核对固件摘要、映像和符号，再通过 `ProbeWorkerHandle` 提交作业。HTTP 查询等待条件变量，GUI 仍是 `ProbeEvent` 队列的唯一消费者。作业在移交或执行中被丢弃时发布失败终态。
 3. `src/probe/worker/automation.rs` 在已有 Session 中独占执行。从已连接目标取得 core 0 可访问的程序 Flash 和 RAM 分区，每次提交前再次检查目标、载荷和完整页及扇区。分区之间的空洞不可读写。载荷、静态符号、调试信息、源码行和反汇编来自同一份字节。通过 `ImageChanged` 更新 GUI 代次并重新追踪原绑定，未解析或类型不符时禁止采集和写入。写入结果未知时使旧映像失效。
 4. 复位停机后重装用户源码断点，禁用原绝对地址断点。临时检查点复用引用计数表。Cortex-M 仅报告断点而不区分类型时，额外检查硬件比较器、目标非 BKPT 指令和 PC。普通未知停因不能判通过。只在本次命中后直接读 RAM。清理失败会覆盖成功结论。
-5. Worker 给 GUI 发布快照的同时更新控制器，MCP 只读查询无需 GUI 重绘。独立调试不启动 Chart、Table 或日志。接管取消后续动作，已提交烧录等到安全边界。交还时轮换状态令牌，连接和 Bearer Token 不变。断链或写入状态未知时禁止交还。Agent 释放、用户接管或关闭服务后，GUI 需先消费到最后一次 Agent 快照的 `revision`。由于 `ImageChanged` 在同一队列中先于快照到达，下一次采集会用已更新的地址。SVD 保留独立请求路径。
+5. 会话通过 `target_state` 表达 MCU 状态，通过同一次原子读取生成 GUI 采集的 `acquisition_requested` 和 `acquisition_running`。Worker 给 GUI 发布快照的同时更新控制器，MCP 只读查询无需 GUI 重绘。独立调试不启动 Chart、Table 或日志。接管取消后续动作，已提交烧录等到安全边界。交还时轮换状态令牌，连接和 Bearer Token 不变。断链或写入状态未知时禁止交还。Agent 释放、用户接管或关闭服务后，GUI 需先消费到最后一次 Agent 快照的 `revision`。由于 `ImageChanged` 在同一队列中先于快照到达，下一次采集会用已更新的地址。SVD 保留独立请求路径。
 6. `src/automation/capture.rs` 在继续运行之前独占新建目标 CSV，按绝对截止时间采集，通过有界队列在专用线程写盘并计算 SHA-256。查询按路径读入有大小限制的文件，只有与当前会话中最近一次同路径录制摘要匹配的数据会关联固件和录制质量。文件 I/O 和统计都在控制器锁外完成。
 7. `src/automation/log.rs` 维护最近 1024 条事件，排除凭据、完整文件路径和请求正文。窗口通过 `AgentStatus` 读取快照，日志滚动独立于采集和调试。密钥和控制状态不写入工程配置。
 
