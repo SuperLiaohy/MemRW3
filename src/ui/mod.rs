@@ -3,6 +3,7 @@ pub mod composite_add_dialog;
 mod control_bar;
 pub mod debug_plugin;
 pub mod dock;
+pub mod mcp;
 mod native_dialog;
 pub mod plugin;
 pub mod table_plugin;
