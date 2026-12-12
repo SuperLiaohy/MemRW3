@@ -5,6 +5,8 @@ mod control;
 mod flash;
 mod fonts;
 mod mcp;
+#[cfg(test)]
+mod mcp_board;
 mod probe;
 mod program;
 mod shell;

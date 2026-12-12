@@ -27,7 +27,7 @@ fn check_module(directory: &Path, forbidden: &[&str]) {
 #[test]
 fn hardware_dependencies_stay_in_probe() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for layer in ["model", "dwarf", "app", "ui"] {
+    for layer in ["model", "dwarf", "app", "ui", "automation", "mcp"] {
         check_module(&root.join(layer), &["probe_rs::", "probe_rs_debug::"]);
     }
 }
@@ -35,15 +35,45 @@ fn hardware_dependencies_stay_in_probe() {
 #[test]
 fn ui_and_worker_only_communicate_through_the_application() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for layer in ["model", "dwarf", "probe"] {
+    for layer in ["model", "dwarf", "probe", "automation", "mcp"] {
         check_module(
             &root.join(layer),
             &["crate::ui", "crate::app", "eframe::", "egui::"],
         );
     }
-    for layer in ["model", "dwarf", "ui"] {
+    for layer in ["model", "dwarf", "ui", "automation", "mcp"] {
         check_module(&root.join(layer), &["crate::probe"]);
     }
     check_module(&root.join("ui"), &["crate::app", "crate::dwarf::extract"]);
     check_module(&root.join("model"), &["crate::dwarf"]);
+}
+
+#[test]
+fn transport_and_shared_session_logic_stay_separate() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    check_module(&root.join("mcp"), &["crate::dwarf", "crate::model"]);
+    for layer in ["automation", "probe", "ui"] {
+        check_module(&root.join(layer), &["crate::mcp", "rmcp::", "axum::"]);
+    }
+}
+
+#[test]
+fn app_routes_sampling_transitions_through_the_lifecycle_module() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() && path.file_name().unwrap() != "acquisition.rs" {
+            let source = fs::read_to_string(&path).unwrap();
+            let source = source.replace("\r\n", "\n");
+            let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let code: String = production.split_whitespace().collect();
+            for raw in [".acquisition.stop(", ".acquisition.start("] {
+                assert!(
+                    !code.contains(raw),
+                    "{} bypasses app acquisition cleanup via {raw}",
+                    path.display()
+                );
+            }
+        }
+    }
 }
