@@ -4,9 +4,9 @@ use eframe::egui::{self, RichText, Ui};
 use serde::{Deserialize, Serialize};
 
 use super::svd_panel::{SavedSvdRegister, SvdPanelState, render_svd_panel};
-use super::tree::{CheckState, SavedTableNodeV2, TableNode};
+use super::tree::{CheckState, MAX_SAMPLE_HZ, SavedTableNodeV2, TableLeaf, TableNode, sample_rate};
 use crate::model::ScalarType;
-use crate::model::{BindingId, VariablePool};
+use crate::model::{BindingId, SamplingDemand, VariablePool};
 use crate::tr;
 use crate::ui::plugin::{
     MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, ToastLevel,
@@ -21,7 +21,7 @@ use crate::ui::widgets::{
 const TABLE_SPLITTER_WIDTH: f32 = 5.0;
 const DEFAULT_SVD_SPLIT_RATIO: f32 = 0.56;
 const VALUE_COL_WIDTH: f32 = 128.0;
-const REFRESH_COL_WIDTH: f32 = 76.0;
+const RATE_COL_WIDTH: f32 = 76.0;
 const WRITE_INPUT_WIDTH: f32 = 68.0;
 const WRITE_BTN_WIDTH: f32 = 34.0;
 const WRITE_COL_WIDTH: f32 = WRITE_INPUT_WIDTH + WRITE_BTN_WIDTH + 4.0;
@@ -33,7 +33,7 @@ const MIN_NAME_COL_WIDTH: f32 = 170.0;
 struct TableColumns {
     name_w: f32,
     value_w: f32,
-    refresh_w: f32,
+    rate_w: f32,
     write_w: f32,
     delete_w: f32,
     total_w: f32,
@@ -41,16 +41,13 @@ struct TableColumns {
 
 impl TableColumns {
     fn compute(available_width: f32) -> Self {
-        let fixed = VALUE_COL_WIDTH
-            + REFRESH_COL_WIDTH
-            + WRITE_COL_WIDTH
-            + DELETE_COL_WIDTH
-            + COL_GAP * 4.0;
+        let fixed =
+            VALUE_COL_WIDTH + RATE_COL_WIDTH + WRITE_COL_WIDTH + DELETE_COL_WIDTH + COL_GAP * 4.0;
         let name_w = (available_width - fixed).max(MIN_NAME_COL_WIDTH);
         Self {
             name_w,
             value_w: VALUE_COL_WIDTH,
-            refresh_w: REFRESH_COL_WIDTH,
+            rate_w: RATE_COL_WIDTH,
             write_w: WRITE_COL_WIDTH,
             delete_w: DELETE_COL_WIDTH,
             total_w: name_w + fixed,
@@ -63,7 +60,7 @@ pub struct TablePluginState {
     next_node_id: u64,
     pending_removals: Vec<BindingId>,
     pending_enabled: Vec<(BindingId, bool)>,
-    pending_writes: Vec<(usize, u64)>,
+    pending_variable_actions: Vec<PluginAction>,
     pending_svd_actions: Vec<PluginAction>,
     errors: Vec<String>,
     svd: SvdPanelState,
@@ -78,7 +75,7 @@ impl Default for TablePluginState {
             next_node_id: 1,
             pending_removals: Vec::new(),
             pending_enabled: Vec::new(),
-            pending_writes: Vec::new(),
+            pending_variable_actions: Vec::new(),
             pending_svd_actions: Vec::new(),
             errors: Vec::new(),
             svd: SvdPanelState::default(),
@@ -140,7 +137,7 @@ impl MemRWPlugin for TablePluginState {
 
     fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
         for root in &mut self.roots {
-            root.update_values(ctx.pool, ctx.frame_data, format_value_into);
+            root.update_values(ctx.pool, format_value_into);
         }
         self.svd.update(
             ctx.register_data,
@@ -251,11 +248,7 @@ impl MemRWPlugin for TablePluginState {
                 .drain(..)
                 .map(|binding_id| PluginAction::RemoveVariable { binding_id }),
         );
-        actions.extend(
-            self.pending_writes
-                .drain(..)
-                .map(|(var_id, value)| PluginAction::WriteVariable { var_id, value }),
-        );
+        actions.append(&mut self.pending_variable_actions);
         actions.extend(self.errors.drain(..).map(|message| PluginAction::Toast {
             level: ToastLevel::Error,
             message,
@@ -505,8 +498,10 @@ fn render_variable_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &Varia
                 );
                 left_truncated_label(
                     ui,
-                    egui::vec2(cols.refresh_w, 18.0),
-                    RichText::new(tr!("刷新率", "Rate")).strong().size(11.5),
+                    egui::vec2(cols.rate_w, 18.0),
+                    RichText::new(tr!("采集率", "Sample Hz"))
+                        .strong()
+                        .size(11.5),
                 );
                 left_truncated_label(
                     ui,
@@ -564,7 +559,7 @@ fn render_variable_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &Varia
                     &mut row_counter,
                     pool,
                     &mut state.pending_enabled,
-                    &mut state.pending_writes,
+                    &mut state.pending_variable_actions,
                     &mut state.errors,
                 ) {
                     remove_root = Some(index);
@@ -578,6 +573,53 @@ fn render_variable_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &Varia
     open_tree
 }
 
+fn sampling_tooltip(ui: &mut Ui, leaf: &TableLeaf, pool: &VariablePool) {
+    ui.label(tr!(
+        "目标采集率：{} Hz",
+        "Target sampling rate: {} Hz",
+        leaf.sample_hz
+    ));
+    if !leaf.enabled {
+        ui.label(tr!("未启用", "Disabled"));
+        return;
+    }
+    match pool
+        .get(leaf.variable_id)
+        .and_then(|v| v.effective_demand())
+    {
+        Some(SamplingDemand::FullSpeed) => {
+            ui.label(tr!(
+                "复用全速采样，按设定频率取值",
+                "Using the full-speed stream at the requested rate"
+            ));
+        }
+        Some(SamplingDemand::Periodic(hz)) => {
+            ui.label(tr!(
+                "变量池周期请求：{} Hz",
+                "Pooled periodic request: {} Hz",
+                hz
+            ));
+        }
+        None => {
+            ui.label(tr!("未启用", "Disabled"));
+        }
+    }
+    if let Some(rate) = leaf.measured_hz {
+        ui.label(tr!(
+            "最近实测供样率：{:.2} Hz",
+            "Last measured delivery rate: {:.2} Hz",
+            rate
+        ));
+    }
+    if let Some(last) = leaf.last_sample_at {
+        ui.label(tr!(
+            "最近样本：{} ms 前",
+            "Last sample: {} ms ago",
+            last.elapsed().as_millis()
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_node(
     ui: &mut Ui,
@@ -588,7 +630,7 @@ fn render_node(
     row_counter: &mut usize,
     pool: &VariablePool,
     enabled_changes: &mut Vec<(BindingId, bool)>,
-    pending_writes: &mut Vec<(usize, u64)>,
+    pending_variable_actions: &mut Vec<PluginAction>,
     errors: &mut Vec<String>,
 ) -> bool {
     let mut remove = false;
@@ -691,22 +733,26 @@ fn render_node(
                                 }),
                         );
                         ui.allocate_ui_with_layout(
-                            egui::vec2(cols.refresh_w, 22.0),
+                            egui::vec2(cols.rate_w, 22.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                ui.set_min_size(egui::vec2(cols.refresh_w, 22.0));
-                                ui.set_max_size(egui::vec2(cols.refresh_w, 22.0));
-                                ui.add_sized(
-                                    [cols.refresh_w, 20.0],
-                                    egui::DragValue::new(&mut leaf.refresh_hz)
-                                        .range(1..=60)
+                                ui.set_min_size(egui::vec2(cols.rate_w, 22.0));
+                                ui.set_max_size(egui::vec2(cols.rate_w, 22.0));
+                                let response = ui.add_sized(
+                                    [cols.rate_w, 20.0],
+                                    egui::DragValue::new(&mut leaf.sample_hz)
+                                        .range(1..=MAX_SAMPLE_HZ)
                                         .speed(1)
                                         .suffix(" Hz"),
-                                )
-                                .on_hover_text(tr!(
-                                    "仅控制 Table 当前值文本的刷新频率，不改变底层采集率",
-                                    "Only controls how often the Table current-value text refreshes; it does not change the underlying acquisition rate."
-                                ));
+                                );
+                                if response.changed() {
+                                    leaf.reset_rate();
+                                    pending_variable_actions.push(PluginAction::SetPeriodicRate {
+                                        binding_id: leaf.binding_id,
+                                        hz: sample_rate(leaf.sample_hz),
+                                    });
+                                }
+                                response.on_hover_ui(|ui| sampling_tooltip(ui, leaf, pool));
                             },
                         );
                         ui.allocate_ui_with_layout(
@@ -740,7 +786,7 @@ fn render_node(
                                     && let Some(variable) = pool.get(leaf.variable_id)
                                 {
                                     match validate_write(&leaf.edit_buffer, &variable.ext_type) {
-                                        Ok(value) => pending_writes.push((leaf.variable_id, value)),
+                                        Ok(value) => pending_variable_actions.push(PluginAction::WriteVariable { var_id: leaf.variable_id, value }),
                                         Err(error) => errors.push(error),
                                     }
                                 }
@@ -754,7 +800,7 @@ fn render_node(
                                 .size(11.0)
                                 .color(theme::muted_text(ui)),
                         );
-                        ui.allocate_space(egui::vec2(cols.refresh_w, 22.0));
+                        ui.allocate_space(egui::vec2(cols.rate_w, 22.0));
                         ui.allocate_space(egui::vec2(cols.write_w, 22.0));
                     }
 
@@ -803,7 +849,7 @@ fn render_node(
                 row_counter,
                 pool,
                 enabled_changes,
-                pending_writes,
+                pending_variable_actions,
                 errors,
             );
         }
@@ -919,7 +965,7 @@ mod tests {
         let narrow = TableColumns::compute(300.0);
         assert!(wide.name_w > narrow.name_w);
         assert_eq!(wide.value_w, narrow.value_w);
-        assert_eq!(wide.refresh_w, narrow.refresh_w);
+        assert_eq!(wide.rate_w, narrow.rate_w);
         assert_eq!(wide.write_w, narrow.write_w);
         assert_eq!(wide.delete_w, narrow.delete_w);
         assert!(narrow.name_w >= 170.0);

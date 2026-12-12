@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use eframe::egui;
 
-use crate::model::{ScalarType, VariablePool, VariableReadClass, VariableSpec};
+use crate::model::{SamplingRequest, ScalarType, VariablePool, VariableSpec};
 use crate::ui::plugin::{MemRWPlugin, PluginAction, ToastLevel};
 
 use super::data::{
@@ -581,7 +581,7 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
             size: 1,
         },
         true,
-        VariableReadClass::Stream,
+        SamplingRequest::FULL_SPEED_STREAM,
     );
     let mut state = ChartPluginState::default();
     state.add_legend(

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::model::{
     BindingId, DebugCommand, DebugSnapshot, RegisterData, RegisterReadRequest,
-    RegisterWriteRequest, ScalarType, VariablePool, VariableReadClass, VariableSpec,
+    RegisterWriteRequest, SamplingRequest, ScalarType, VariablePool, VariableSpec,
 };
 
 pub type FrameData = HashMap<usize, Vec<(f64, [u8; 8])>>;
@@ -44,7 +44,7 @@ pub trait VariableBinder {
         &mut self,
         candidate: &VariableCandidate,
         enabled: bool,
-        request: VariableReadClass,
+        request: SamplingRequest,
     ) -> (usize, BindingId);
 }
 
@@ -57,7 +57,7 @@ impl VariableBinder for VariablePool {
         &mut self,
         candidate: &VariableCandidate,
         enabled: bool,
-        request: VariableReadClass,
+        request: SamplingRequest,
     ) -> (usize, BindingId) {
         self.intern_and_bind(&candidate.to_spec(), enabled, request)
     }
@@ -91,6 +91,10 @@ pub enum PluginAction {
     SetVariableEnabled {
         binding_id: BindingId,
         enabled: bool,
+    },
+    SetPeriodicRate {
+        binding_id: BindingId,
+        hz: std::num::NonZeroU32,
     },
     WriteVariable {
         var_id: usize,

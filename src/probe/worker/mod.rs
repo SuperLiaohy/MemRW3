@@ -523,11 +523,13 @@ impl ProbeWorker {
                     self.target_state,
                     TargetState::Running | TargetState::Sleeping | TargetState::Unknown
                 );
-            let slots_empty = self.probe.slots_empty();
-            let acquisition_result = if acquisition_running && !slots_empty {
+            let full_speed = acquisition_running && self.probe.has_full_speed();
+            let sampling_halted = self.acquisition.is_requested()
+                && self.target_state.is_halted()
+                && self.probe.has_latest_slots();
+            let acquisition_result = if acquisition_running {
                 Some(self.probe.acquire_from_slots(core))
-            } else if self.target_state.is_halted()
-                && self.probe.has_latest_slots()
+            } else if sampling_halted
                 && self.last_latest_acquisition.elapsed() >= Duration::from_secs(1)
             {
                 self.last_latest_acquisition = Instant::now();
@@ -542,9 +544,11 @@ impl ProbeWorker {
             if performed_io_ok {
                 if acquisition_running {
                     self.acquisition.record_cycle();
-                } else {
+                }
+                if !full_speed {
                     (self.notify)();
                 }
+                self.last_link_check = Instant::now();
                 self.link_failures = 0;
             }
 
@@ -561,7 +565,7 @@ impl ProbeWorker {
             }
 
             let health_check_due = self.last_link_check.elapsed() >= Self::LINK_CHECK_INTERVAL;
-            if health_check_due && (!acquisition_running || slots_empty) {
+            if health_check_due && !performed_io_ok {
                 self.last_link_check = Instant::now();
                 match ProbeSession::check_link(core) {
                     Ok(()) => self.link_failures = 0,
@@ -574,31 +578,36 @@ impl ProbeWorker {
                 }
             }
 
-            if acquisition_running && !slots_empty && performed_io_ok {
-                let delay = self.acquisition.delay_us();
-                if delay > 0 {
-                    // Interruptible wait so Disconnect/Halt/Shutdown react immediately.
-                    match self
-                        .command_receiver
-                        .recv_timeout(Duration::from_micros(delay))
-                    {
-                        Ok(command) => match self.handle_connected_command(core, command) {
-                            ConnectedCommandControl::Continue => {}
-                            ConnectedCommandControl::Exit(exit) => return exit,
-                        },
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => return ConnectedExit::Shutdown,
-                    }
-                }
+            // With Table alone sleep until the next deadline, not a fixed 20 ms
+            // poll. Commands (including reconfiguration) always interrupt this wait.
+            let now = Instant::now();
+            let mut wait = if full_speed {
+                Duration::from_micros(self.acquisition.delay_us())
+            } else if acquisition_running {
+                self.probe
+                    .next_periodic()
+                    .map_or(Self::IDLE_WAIT, |due| due.saturating_duration_since(now))
+            } else if sampling_halted {
+                Duration::from_secs(1).saturating_sub(self.last_latest_acquisition.elapsed())
             } else {
-                match self.command_receiver.recv_timeout(Self::IDLE_WAIT) {
-                    Ok(command) => match self.handle_connected_command(core, command) {
-                        ConnectedCommandControl::Continue => {}
-                        ConnectedCommandControl::Exit(exit) => return exit,
-                    },
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return ConnectedExit::Shutdown,
-                }
+                Self::IDLE_WAIT
+            };
+            if wait.is_zero() {
+                continue;
+            }
+            if self.debug_active {
+                wait = wait
+                    .min(Duration::from_millis(50).saturating_sub(self.last_status_poll.elapsed()));
+            }
+            wait =
+                wait.min(Self::LINK_CHECK_INTERVAL.saturating_sub(self.last_link_check.elapsed()));
+            match self.command_receiver.recv_timeout(wait) {
+                Ok(command) => match self.handle_connected_command(core, command) {
+                    ConnectedCommandControl::Continue => {}
+                    ConnectedCommandControl::Exit(exit) => return exit,
+                },
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return ConnectedExit::Shutdown,
             }
         }
     }

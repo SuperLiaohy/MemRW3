@@ -3,7 +3,7 @@ use super::legend::{
     ChartLegend, DEFAULT_TD_LINE_WIDTH, LegendId, MAX_LINE_WIDTH, MIN_LINE_WIDTH, preset_colors,
 };
 use crate::model::ScalarType;
-use crate::model::{BindingId, VariablePool, VariableReadClass};
+use crate::model::{BindingId, SamplingRequest, VariablePool};
 use crate::tr;
 use crate::ui::plugin::{
     MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, ToastLevel,
@@ -522,7 +522,7 @@ impl MemRWPlugin for ChartPluginState {
         if added && !self.logging_active {
             let candidate = candidate()?;
             let (variable_id, binding_id) =
-                pool.bind_candidate(&candidate, !self.paused, VariableReadClass::Stream);
+                pool.bind_candidate(&candidate, !self.paused, SamplingRequest::FULL_SPEED_STREAM);
             self.add_legend(
                 variable_id,
                 Some(binding_id),
@@ -551,7 +551,7 @@ impl MemRWPlugin for ChartPluginState {
         let color = preset_colors()[self.legends.len() % preset_colors().len()];
         let curve_name = candidate.name.clone();
         let (variable_id, binding_id) =
-            pool.bind_candidate(&candidate, !self.paused, VariableReadClass::Stream);
+            pool.bind_candidate(&candidate, !self.paused, SamplingRequest::FULL_SPEED_STREAM);
         self.add_legend(
             variable_id,
             Some(binding_id),
@@ -641,7 +641,7 @@ impl MemRWPlugin for ChartPluginState {
                 )
             })?;
             let binding_id = pool
-                .bind(var_id, true, VariableReadClass::Stream)
+                .bind(var_id, true, SamplingRequest::FULL_SPEED_STREAM)
                 .ok_or_else(|| {
                     tr!(
                         "图表变量 \"{}\" 绑定失败",

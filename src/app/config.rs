@@ -282,7 +282,7 @@ mod tests {
     use eframe::egui;
 
     use crate::i18n::Lang;
-    use crate::model::{ScalarType, VariablePool, VariableReadClass, VariableSpec, WireProtocol};
+    use crate::model::{SamplingRequest, ScalarType, VariablePool, VariableSpec, WireProtocol};
     use crate::ui::chart_plugin::ChartPluginState;
     use crate::ui::debug_plugin::DebugPluginState;
     use crate::ui::plugin::{MemRWPlugin, VariableCandidate};
@@ -307,7 +307,7 @@ mod tests {
                 size: 4,
             },
             true,
-            VariableReadClass::Stream,
+            SamplingRequest::FULL_SPEED_STREAM,
         );
         pool.remove(removed_id);
 

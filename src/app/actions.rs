@@ -58,6 +58,9 @@ impl MemRW3App {
                 } => {
                     rebuild_slots |= self.session.pool.set_binding_enabled(binding_id, enabled);
                 }
+                PluginAction::SetPeriodicRate { binding_id, hz } => {
+                    rebuild_slots |= self.session.pool.set_periodic_rate(binding_id, hz);
+                }
                 PluginAction::WriteVariable { var_id, value } => {
                     if let Err(error) = self.require_write_access() {
                         self.show_toast(ToastLevel::Error, error);
@@ -169,5 +172,86 @@ impl MemRW3App {
                     .duration(Some(Duration::from_secs(3)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{SamplingDemand, ScalarType};
+    use crate::ui::plugin::VariableCandidate;
+
+    #[test]
+    fn table_rate_survives_chart_promotion_pause_and_removal() {
+        let mut app = MemRW3App::new_for_test();
+        let candidate = VariableCandidate {
+            label: "speed".into(),
+            name: "motor.speed".into(),
+            address: 0x2000_0010,
+            ext_type: ScalarType::Float,
+            size: 4,
+            children: vec![],
+        };
+        let table = app.plugins.iter().position(|p| p.id() == "table").unwrap();
+        let chart = app.plugins.iter().position(|p| p.id() == "chart").unwrap();
+        let demand = |app: &MemRW3App| app.session.pool.iter().next().unwrap().effective_demand();
+        let rate = |hz| {
+            Some(SamplingDemand::Periodic(
+                std::num::NonZeroU32::new(hz).unwrap(),
+            ))
+        };
+
+        app.plugins[table]
+            .quick_add_scalar(candidate.clone(), &mut app.session.pool)
+            .unwrap();
+        app.handle_plugin_actions(vec![PluginAction::RebuildSlots]);
+        assert_eq!(app.session.slot_count, 1);
+        assert_eq!(demand(&app), rate(10));
+
+        app.plugins[chart]
+            .quick_add_scalar(candidate, &mut app.session.pool)
+            .unwrap();
+        app.handle_plugin_actions(vec![PluginAction::RebuildSlots]);
+        assert_eq!(app.session.pool.iter().count(), 1);
+        assert_eq!(demand(&app), Some(SamplingDemand::FullSpeed));
+        let actions = app.plugins[table].on_enabled_changed(false);
+        let PluginAction::SetVariableEnabled { binding_id, .. } = actions[0] else {
+            panic!("expected table binding")
+        };
+        app.handle_plugin_actions(actions);
+        app.handle_plugin_actions(vec![PluginAction::SetPeriodicRate {
+            binding_id,
+            hz: 25.try_into().unwrap(),
+        }]);
+        let actions = app.plugins[table].on_enabled_changed(true);
+        app.handle_plugin_actions(actions);
+        assert_eq!(demand(&app), Some(SamplingDemand::FullSpeed));
+
+        let actions = app.plugins[chart].on_enabled_changed(false);
+        let PluginAction::SetVariableEnabled {
+            binding_id: chart_id,
+            ..
+        } = actions[0]
+        else {
+            panic!("expected chart binding")
+        };
+        app.handle_plugin_actions(actions);
+        assert_eq!(demand(&app), rate(25));
+        app.handle_plugin_actions(vec![PluginAction::SetPeriodicRate {
+            binding_id,
+            hz: 7.try_into().unwrap(),
+        }]);
+        assert_eq!(demand(&app), rate(7));
+        let actions = app.plugins[chart].on_enabled_changed(true);
+        app.handle_plugin_actions(actions);
+        assert_eq!(demand(&app), Some(SamplingDemand::FullSpeed));
+        app.handle_plugin_actions(vec![PluginAction::RemoveVariable {
+            binding_id: chart_id,
+        }]);
+        assert_eq!(demand(&app), rate(7));
+        let actions = app.plugins[table].on_enabled_changed(false);
+        app.handle_plugin_actions(actions);
+        assert_eq!(app.session.slot_count, 0);
+        assert_eq!(demand(&app), None);
     }
 }

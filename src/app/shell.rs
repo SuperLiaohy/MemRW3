@@ -22,13 +22,25 @@ impl eframe::App for MemRW3App {
         let mut frame_data = std::mem::take(&mut self.frame_data);
         frame_data.retain(|id, samples| {
             samples.clear();
-            self.session.pool.contains(*id)
+            self.session
+                .pool
+                .get(*id)
+                .is_some_and(|var| var.stream_buffer().is_some())
         });
         if running {
-            ui.ctx().request_repaint();
+            let mut streaming = false;
             for var in self.session.pool.iter() {
-                var.incoming
-                    .drain_into(frame_data.entry(var.id).or_default());
+                if let Some(buffer) = var.stream_buffer() {
+                    streaming = true;
+                    buffer.drain_into(frame_data.entry(var.id).or_default());
+                }
+            }
+            if streaming {
+                ui.ctx().request_repaint();
+            } else {
+                // The worker wakes Table on delivery. Keep the rate display
+                // current even when all rows have been disabled.
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
         }
         let connected = self.session.connection.is_connected();

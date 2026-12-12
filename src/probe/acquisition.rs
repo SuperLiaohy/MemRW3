@@ -1,197 +1,186 @@
-use crate::model::{LatestValue, RingBuffer, VariablePool};
+//! Compile the pool once per configuration change. The worker owns all clocks
+//! and reuses the slot storage and work list across sampling rounds.
 use probe_rs::{Core, MemoryInterface};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// A single 32-bit aligned probe read slot.
-/// Deduplicated: multiple variables may share the same address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AcqSlot {
-    pub address: u64,
-    pub needed_for_latest: bool,
+use crate::model::{LatestValue, SamplingDemand, StreamBuffer, VariablePool};
+
+#[derive(Default)]
+struct AcqSlot {
+    address: u64,
+    bytes: [u8; 4],
+    read_round: u64,
 }
 
-/// Maps one PooledVariable to its set of AcqSlots.
-pub struct VarSlotMapping {
-    pub slot_indices: Vec<usize>,
-    pub size: u32,
-    /// Byte offset of the variable's address within the first 32-bit slot.
-    pub byte_offset: usize,
-    pub incoming: Arc<RingBuffer<(f64, [u8; 8])>>,
-    pub latest: Arc<LatestValue>,
-    pub stream_enabled: bool,
-    pub latest_enabled: bool,
+/// Retain phase even if a slow probe or a debug command missed several ticks.
+/// Skip elapsed ticks in constant time instead of generating catch-up samples.
+fn next_tick(due: Instant, period: Duration, now: Instant) -> Instant {
+    let late = now.saturating_duration_since(due);
+    if late < period {
+        due + period
+    } else {
+        let remainder = late.as_nanos() % period.as_nanos();
+        now + (period - Duration::from_nanos(remainder as u64))
+    }
 }
 
-/// Validated acquisition schedule pairing deduplicated 32-bit read slots with
-/// per-variable assembly mappings.
+struct Output<T> {
+    sink: Arc<T>,
+    // The fastest consumer already follows the physical read schedule.
+    slower_period: Option<Duration>,
+    next: Option<Instant>,
+}
+
+impl<T> Output<T> {
+    fn new(sink: &Arc<T>, demand: SamplingDemand, effective: SamplingDemand) -> Self {
+        Self {
+            sink: sink.clone(),
+            slower_period: if demand < effective {
+                demand.period()
+            } else {
+                None
+            },
+            next: None,
+        }
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        let Some(period) = self.slower_period else {
+            return true;
+        };
+        let due = self.next.unwrap_or(now);
+        if now < due {
+            return false;
+        }
+        self.next = Some(next_tick(due, period, now));
+        true
+    }
+}
+
+struct VarSlotMapping {
+    slot_indices: Vec<usize>,
+    size: usize,
+    byte_offset: usize,
+    stream: Option<Output<StreamBuffer>>,
+    latest: Vec<Output<LatestValue>>,
+}
+
+impl VarSlotMapping {
+    fn assemble(&self, slots: &[AcqSlot]) -> [u8; 8] {
+        let mut value = [0; 8];
+        let mut written = 0;
+        for (i, &index) in self.slot_indices.iter().enumerate() {
+            let offset = if i == 0 { self.byte_offset } else { 0 };
+            let count = (4 - offset).min(self.size - written);
+            value[written..written + count]
+                .copy_from_slice(&slots[index].bytes[offset..offset + count]);
+            written += count;
+        }
+        value
+    }
+}
+
+#[derive(Default)]
+struct PeriodicGroup {
+    mappings: Vec<usize>,
+    next: Option<Instant>,
+}
+
 #[derive(Default)]
 pub(super) struct AcqPlan {
     slots: Vec<AcqSlot>,
-    slot_values: Vec<[u8; 4]>,
-    var_mappings: Vec<VarSlotMapping>,
-    has_latest_slots: bool,
+    mappings: Vec<VarSlotMapping>,
+    full_speed: Vec<usize>,
+    // (period, phase offset). A group is visited only when a deadline expires.
+    periodic: BTreeMap<(Duration, Duration), PeriodicGroup>,
+    next_periodic: Option<Instant>,
+    halted: Vec<usize>,
+    selected: Vec<usize>,
+    round: u64,
 }
 
 impl AcqPlan {
-    pub fn new(slots: Vec<AcqSlot>, var_mappings: Vec<VarSlotMapping>) -> Result<Self, String> {
-        for mapping in &var_mappings {
-            if mapping.byte_offset > 3 {
-                return Err(format!("非法采集字节偏移: {}", mapping.byte_offset));
-            }
-            for &slot_index in &mapping.slot_indices {
-                let Some(slot) = slots.get(slot_index) else {
-                    return Err(format!(
-                        "采集槽位索引 {slot_index} 越界（共 {} 个槽位）",
-                        slots.len()
-                    ));
-                };
-                if mapping.latest_enabled && !slot.needed_for_latest {
-                    return Err(format!(
-                        "Latest 映射引用的槽位 {slot_index} 未标记 needed_for_latest"
-                    ));
-                }
-            }
-        }
-        let has_latest_slots = slots.iter().any(|slot| slot.needed_for_latest);
-        let slot_values = vec![[0; 4]; slots.len()];
-        Ok(Self {
-            slots,
-            slot_values,
-            var_mappings,
-            has_latest_slots,
-        })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-
-    pub fn has_latest_slots(&self) -> bool {
-        self.has_latest_slots
-    }
-
-    /// Two-phase acquisition using a live borrowed `Core`:
-    /// 1. Read all required 32-bit slots into the reusable `slot_values` array.
-    /// 2. Assemble per-variable values from slots and push to stream / latest sinks.
-    ///
-    /// Returns `Ok(true)` only when at least one probe read actually succeeded,
-    /// and `Ok(false)` when no probe I/O was needed (e.g. halted target with
-    /// stream-only slots).
-    pub fn acquire(
-        &mut self,
-        core: &mut Core<'_>,
-        timer: &Instant,
-        publish_stream: bool,
-    ) -> Result<bool, String> {
-        if self.slots.is_empty() || (!publish_stream && !self.has_latest_slots) {
-            return Ok(false);
-        }
-        let ts = timer.elapsed().as_secs_f64();
-        let mut performed_read = false;
-        for (index, slot) in self.slots.iter().enumerate() {
-            if !publish_stream && !slot.needed_for_latest {
+    pub fn from_pool(pool: &VariablePool) -> Result<Self, String> {
+        let mut plan = Self::default();
+        let mut slot_map = HashMap::new();
+        let mut by_period = BTreeMap::<Duration, Vec<usize>>::new();
+        for var in pool.iter() {
+            let Some(demand) = var.effective_demand() else {
                 continue;
+            };
+            if !(1..=8).contains(&var.size)
+                || var.address.checked_add(u64::from(var.size - 1)).is_none()
+            {
+                return Err(format!("变量 {} 的采集范围无效", var.name));
             }
-            match core.read_word_32(slot.address) {
-                Ok(value) => {
-                    self.slot_values[index] = value.to_le_bytes();
-                    performed_read = true;
-                }
-                Err(error) => {
-                    return Err(format!("读取 {:#010x} 失败: {error}", slot.address));
-                }
+            let mut slot_indices = Vec::new();
+            for address in Self::slot_addresses(var.address, var.size) {
+                let index = *slot_map.entry(address).or_insert_with(|| {
+                    let index = plan.slots.len();
+                    plan.slots.push(AcqSlot {
+                        address,
+                        ..Default::default()
+                    });
+                    index
+                });
+                slot_indices.push(index);
             }
-        }
-        if !performed_read {
-            return Ok(false);
+            let index = plan.mappings.len();
+            let latest: Vec<_> = var
+                .latest_subscribers()
+                .map(|(rate, sink)| Output::new(sink, rate, demand))
+                .collect();
+            if !latest.is_empty() {
+                plan.halted.push(index);
+            }
+            plan.mappings.push(VarSlotMapping {
+                slot_indices,
+                size: var.size as usize,
+                byte_offset: (var.address & 3) as usize,
+                stream: var
+                    .stream_demand()
+                    .zip(var.stream_buffer())
+                    .map(|(rate, buffer)| Output::new(buffer, rate, demand)),
+                latest,
+            });
+            match demand.period() {
+                Some(period) => by_period.entry(period).or_default().push(index),
+                None => plan.full_speed.push(index),
+            }
         }
 
-        for mapping in &self.var_mappings {
-            if !(mapping.latest_enabled || (publish_stream && mapping.stream_enabled)) {
-                continue;
-            }
-            let mut val = [0u8; 8];
-            let mut pos: usize = 0;
-            let size = (mapping.size as usize).min(8);
-            for (i, &slot_index) in mapping.slot_indices.iter().enumerate() {
-                let sv = &self.slot_values[slot_index];
-                if i == 0 {
-                    let start = mapping.byte_offset.min(3);
-                    let copy_len = (4 - start).min(size - pos);
-                    val[pos..pos + copy_len].copy_from_slice(&sv[start..start + copy_len]);
-                    pos += copy_len;
-                } else {
-                    let copy_len = 4.min(size - pos);
-                    val[pos..pos + copy_len].copy_from_slice(&sv[..copy_len]);
-                    pos += copy_len;
-                }
-                if pos >= size {
-                    break;
-                }
-            }
-            if publish_stream && mapping.stream_enabled {
-                let _ = mapping.incoming.push((ts, val));
-            }
-            if mapping.latest_enabled {
-                mapping.latest.store(val);
+        for (period, indices) in by_period {
+            // Spread large independent tables over multiple Chart rounds. With
+            // Table alone, coalesce wakeups. Adjacent fields sharing a word
+            // retain the same phase.
+            let phases = if plan.full_speed.is_empty() {
+                1
+            } else {
+                (indices.len() / 8).clamp(1, 16)
+            };
+            for index in indices {
+                let word = plan.mappings[index].slot_indices[0];
+                let phase = (period / phases as u32) * (word % phases) as u32;
+                plan.periodic
+                    .entry((period, phase))
+                    .or_default()
+                    .mappings
+                    .push(index);
             }
         }
-        Ok(true)
+        plan.selected.reserve(plan.mappings.len());
+        Ok(plan)
     }
-}
 
-impl AcqPlan {
     pub fn slot_count(&self) -> usize {
         self.slots.len()
     }
 
-    pub fn from_pool(pool: &VariablePool) -> Result<Self, String> {
-        let mut slot_map: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-        let mut slots: Vec<AcqSlot> = Vec::new();
-        let mut mappings: Vec<VarSlotMapping> = Vec::new();
-
-        for var in pool.iter() {
-            if var.active_readers() == 0 {
-                continue;
-            }
-            let addrs = Self::slot_addresses(var.address, var.size);
-            let byte_offset = (var.address & 3) as usize;
-            let mut slot_indices: Vec<usize> = Vec::with_capacity(addrs.len());
-            for addr in addrs {
-                let slot_index = if let Some(&index) = slot_map.get(&addr) {
-                    index
-                } else {
-                    let index = slots.len();
-                    slots.push(AcqSlot {
-                        address: addr,
-                        needed_for_latest: var.latest_readers() > 0,
-                    });
-                    slot_map.insert(addr, index);
-                    index
-                };
-                if var.latest_readers() > 0 {
-                    slots[slot_index].needed_for_latest = true;
-                }
-                slot_indices.push(slot_index);
-            }
-            mappings.push(VarSlotMapping {
-                slot_indices,
-                size: var.size,
-                byte_offset,
-                incoming: var.incoming.clone(),
-                latest: var.latest.clone(),
-                stream_enabled: var.stream_readers() > 0,
-                latest_enabled: var.latest_readers() > 0,
-            });
-        }
-
-        Self::new(slots, mappings)
-    }
-
     /// Calculate the set of 32-bit aligned addresses covering `[address, address + size)`.
     /// Size is capped at 8 bytes (the maximum pooled scalar width).
-    pub fn slot_addresses(address: u64, size: u32) -> Vec<u64> {
+    fn slot_addresses(address: u64, size: u32) -> Vec<u64> {
         let clamped_size = u64::from(size.min(8));
         if clamped_size == 0 {
             return Vec::new();
@@ -208,53 +197,156 @@ impl AcqPlan {
         }
         addrs
     }
+
+    pub fn has_full_speed(&self) -> bool {
+        !self.full_speed.is_empty()
+    }
+
+    pub fn has_latest_slots(&self) -> bool {
+        !self.halted.is_empty()
+    }
+
+    pub fn next_periodic(&self) -> Option<Instant> {
+        self.next_periodic
+    }
+
+    /// Editing one leaf should not force every other frequency to sample again.
+    pub fn replace(&mut self, mut plan: Self) {
+        // Slower subscribers sharing a faster read have independent deadlines.
+        // Match by mailbox identity, which survives pool edits and swap_remove.
+        let mut deadlines: HashMap<_, _> = self
+            .mappings
+            .iter()
+            .flat_map(|mapping| &mapping.latest)
+            .filter_map(|output| {
+                Some((
+                    (Arc::as_ptr(&output.sink), output.slower_period?),
+                    output.next?,
+                ))
+            })
+            .collect();
+        // A Table binding can move between owning the physical clock and
+        // following Chart. Transfer its deadline in both directions.
+        for (&(period, _), group) in &self.periodic {
+            if let Some(next) = group.next {
+                for &id in &group.mappings {
+                    for output in &self.mappings[id].latest {
+                        if output.slower_period.is_none() {
+                            deadlines.insert((Arc::as_ptr(&output.sink), period), next);
+                        }
+                    }
+                }
+            }
+        }
+        for (&key, group) in &mut plan.periodic {
+            let (period, _) = key;
+            group.next = self
+                .periodic
+                .get(&key)
+                .and_then(|old| old.next)
+                .or_else(|| {
+                    group
+                        .mappings
+                        .iter()
+                        .flat_map(|&id| &plan.mappings[id].latest)
+                        .filter(|output| output.slower_period.is_none())
+                        .filter_map(|output| deadlines.get(&(Arc::as_ptr(&output.sink), period)))
+                        .copied()
+                        .min()
+                });
+        }
+        for output in plan
+            .mappings
+            .iter_mut()
+            .flat_map(|mapping| &mut mapping.latest)
+        {
+            if let Some(period) = output.slower_period {
+                output.next = deadlines.get(&(Arc::as_ptr(&output.sink), period)).copied();
+            }
+        }
+        *self = plan;
+    }
+
+    fn select(&mut self, now: Instant, running: bool) {
+        self.selected.clear();
+        if !running {
+            self.selected.extend_from_slice(&self.halted);
+            return;
+        }
+        self.selected.extend_from_slice(&self.full_speed);
+        if self.periodic.is_empty() || self.next_periodic.is_some_and(|next| now < next) {
+            return;
+        }
+        self.next_periodic = None;
+        for (&(period, phase), group) in &mut self.periodic {
+            let next = group.next.get_or_insert_with(|| now + phase);
+            if now >= *next {
+                self.selected.extend_from_slice(&group.mappings);
+                *next = next_tick(*next, period, now);
+            }
+            self.next_periodic = Some(self.next_periodic.map_or(*next, |old| old.min(*next)));
+        }
+    }
+
+    pub(super) fn acquire(
+        &mut self,
+        core: &mut Core<'_>,
+        timer: &Instant,
+        running: bool,
+    ) -> Result<bool, String> {
+        let now = Instant::now();
+        self.acquire_at(
+            now,
+            now.saturating_duration_since(*timer).as_secs_f64(),
+            running,
+            |address| {
+                core.read_word_32(address)
+                    .map_err(|error| format!("读取 {address:#010x} 失败: {error}"))
+            },
+        )
+    }
+
+    /// Resolve the union of due slots once. No value is published until every
+    /// word of this round is available, including unaligned multi-word values.
+    fn acquire_at(
+        &mut self,
+        now: Instant,
+        timestamp: f64,
+        running: bool,
+        mut read: impl FnMut(u64) -> Result<u32, String>,
+    ) -> Result<bool, String> {
+        self.select(now, running);
+        if self.selected.is_empty() {
+            return Ok(false);
+        }
+        self.round = self.round.wrapping_add(1);
+        for &id in &self.selected {
+            for &slot_id in &self.mappings[id].slot_indices {
+                let slot = &mut self.slots[slot_id];
+                if slot.read_round != self.round {
+                    slot.bytes = read(slot.address)?.to_le_bytes();
+                    slot.read_round = self.round;
+                }
+            }
+        }
+        for &id in &self.selected {
+            let mapping = &mut self.mappings[id];
+            let bytes = mapping.assemble(&self.slots);
+            if running
+                && let Some(stream) = &mut mapping.stream
+                && stream.due(now)
+            {
+                stream.sink.push((timestamp, bytes));
+            }
+            for latest in &mut mapping.latest {
+                if !running || latest.due(now) {
+                    latest.sink.store(bytes, now);
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn slot_addresses_handles_zero_size_and_high_addresses_without_wrapping() {
-        assert!(AcqPlan::slot_addresses(0x2000_0001, 0).is_empty());
-        assert_eq!(
-            AcqPlan::slot_addresses(0x2000_0003, 4),
-            vec![0x2000_0000, 0x2000_0004]
-        );
-        assert_eq!(AcqPlan::slot_addresses(u64::MAX - 2, 4), vec![u64::MAX - 3]);
-    }
-
-    #[test]
-    fn acq_plan_validates_slot_indices_and_latest_flags() {
-        let valid_mapping = || VarSlotMapping {
-            slot_indices: vec![0],
-            size: 4,
-            byte_offset: 0,
-            incoming: Arc::new(RingBuffer::new()),
-            latest: Arc::new(LatestValue::default()),
-            stream_enabled: true,
-            latest_enabled: true,
-        };
-
-        assert!(AcqPlan::new(Vec::new(), vec![valid_mapping()]).is_err());
-        assert!(
-            AcqPlan::new(
-                vec![AcqSlot {
-                    address: 0x2000_0000,
-                    needed_for_latest: false,
-                }],
-                vec![valid_mapping()],
-            )
-            .is_err()
-        );
-        let plan = AcqPlan::new(
-            vec![AcqSlot {
-                address: 0x2000_0000,
-                needed_for_latest: true,
-            }],
-            vec![valid_mapping()],
-        )
-        .expect("valid acquisition plan");
-        assert!(plan.has_latest_slots());
-        assert!(!plan.is_empty());
-    }
-}
+mod tests;

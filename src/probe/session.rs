@@ -61,11 +61,15 @@ impl ProbeSession {
     }
 
     pub fn set_acq_plan(&mut self, plan: AcqPlan) {
-        self.acq_plan = plan;
+        self.acq_plan.replace(plan);
     }
 
-    pub fn slots_empty(&self) -> bool {
-        self.acq_plan.is_empty()
+    pub fn has_full_speed(&self) -> bool {
+        self.acq_plan.has_full_speed()
+    }
+
+    pub fn next_periodic(&self) -> Option<Instant> {
+        self.acq_plan.next_periodic()
     }
 
     pub fn has_latest_slots(&self) -> bool {

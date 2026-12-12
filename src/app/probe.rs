@@ -24,7 +24,7 @@ impl MemRW3App {
         if connected {
             self.session.connection = ConnectionState::Connecting;
             for var in self.session.pool.iter() {
-                var.incoming.discard_all();
+                var.discard_stream();
             }
         } else {
             self.session.connection = ConnectionState::Disconnecting;
@@ -120,7 +120,7 @@ impl MemRW3App {
                     return;
                 };
                 for variable in self.session.pool.iter() {
-                    variable.incoming.discard_all();
+                    variable.discard_stream();
                 }
                 match result {
                     Ok(()) => {

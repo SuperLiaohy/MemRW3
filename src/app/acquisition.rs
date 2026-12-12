@@ -40,8 +40,8 @@ impl MemRW3App {
                 return;
             }
             for variable in self.session.pool.iter() {
-                variable.incoming.discard_all();
-                variable.latest.clear();
+                variable.discard_stream();
+                variable.clear_latest();
             }
             self.pending_stream_clear_vars.clear();
             self.reset_active_plugin_data();
@@ -49,7 +49,7 @@ impl MemRW3App {
         } else if !self.pending_stream_clear_vars.is_empty() {
             for var_id in self.pending_stream_clear_vars.drain() {
                 if let Some(variable) = self.session.pool.get(var_id) {
-                    variable.incoming.discard_all();
+                    variable.discard_stream();
                 }
             }
         }
@@ -59,7 +59,7 @@ impl MemRW3App {
     pub(super) fn clear_stream_buffers(&mut self, var_ids: &[usize]) {
         for &var_id in var_ids {
             if let Some(variable) = self.session.pool.get(var_id) {
-                variable.incoming.discard_all();
+                variable.discard_stream();
             }
             if let Some(samples) = self.frame_data.get_mut(&var_id) {
                 samples.clear();
@@ -77,7 +77,7 @@ impl MemRW3App {
             return;
         }
         for variable in self.session.pool.iter() {
-            variable.incoming.discard_all();
+            variable.discard_stream();
         }
         for samples in self.frame_data.values_mut() {
             samples.clear();
@@ -114,7 +114,7 @@ impl MemRW3App {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{ScalarType, VariableReadClass, VariableSpec};
+    use crate::model::{SamplingRequest, ScalarType, VariableSpec};
 
     use super::{ConnectionState, MemRW3App};
 
@@ -135,11 +135,11 @@ mod tests {
                 size: 4,
             },
             true,
-            VariableReadClass::Stream,
+            SamplingRequest::FULL_SPEED_STREAM,
         );
         let var = app.session.pool.get(var_id).unwrap();
-        var.incoming.push((1.0, [1; 8]));
-        var.incoming.push((2.0, [2; 8]));
+        var.stream_buffer().unwrap().push((1.0, [1; 8]));
+        var.stream_buffer().unwrap().push((2.0, [2; 8]));
 
         // Clearing while paused discards existing buffered samples immediately.
         app.clear_stream_buffers(&[var_id]);
@@ -148,7 +148,8 @@ mod tests {
             .pool
             .get(var_id)
             .unwrap()
-            .incoming
+            .stream_buffer()
+            .unwrap()
             .drain_into(&mut drained);
         assert!(drained.is_empty());
 
@@ -157,7 +158,8 @@ mod tests {
             .pool
             .get(var_id)
             .unwrap()
-            .incoming
+            .stream_buffer()
+            .unwrap()
             .push((2.1, [9; 8]));
 
         // Starting acquisition flushes any trailing samples before running begins.
@@ -166,7 +168,8 @@ mod tests {
             .pool
             .get(var_id)
             .unwrap()
-            .incoming
+            .stream_buffer()
+            .unwrap()
             .drain_into(&mut drained);
         assert!(drained.is_empty());
         assert!(app.session.acquisition.is_running());
@@ -185,13 +188,14 @@ mod tests {
                 size: 4,
             },
             true,
-            VariableReadClass::Stream,
+            SamplingRequest::FULL_SPEED_STREAM,
         );
         app.session
             .pool
             .get(var_id)
             .unwrap()
-            .incoming
+            .stream_buffer()
+            .unwrap()
             .push((5.0, [5; 8]));
 
         app.reset_acquisition_timer();
@@ -202,7 +206,8 @@ mod tests {
             .pool
             .get(var_id)
             .unwrap()
-            .incoming
+            .stream_buffer()
+            .unwrap()
             .drain_into(&mut drained);
         assert!(drained.is_empty());
 

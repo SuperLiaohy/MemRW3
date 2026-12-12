@@ -740,12 +740,16 @@ fn hardware_acquires_live_stream_latest_and_registers() {
             size: var_a.size,
         },
         true,
-        crate::model::VariableReadClass::Stream,
+        crate::model::SamplingRequest::FULL_SPEED_STREAM,
     );
-    let _bind_a = pool
-        .bind(id_a, true, crate::model::VariableReadClass::Latest)
+    let bind_a = pool
+        .bind(
+            id_a,
+            true,
+            crate::model::SamplingRequest::periodic_latest(10.try_into().unwrap()),
+        )
         .unwrap();
-    let (id_b, _bind_b) = pool.intern_and_bind(
+    let (id_b, bind_b) = pool.intern_and_bind(
         &crate::model::VariableSpec {
             name: "s_abc.b".into(),
             address: var_b.address,
@@ -753,9 +757,9 @@ fn hardware_acquires_live_stream_latest_and_registers() {
             size: var_b.size,
         },
         true,
-        crate::model::VariableReadClass::Latest,
+        crate::model::SamplingRequest::periodic_latest(10.try_into().unwrap()),
     );
-    let (id_c, _bind_c) = pool.intern_and_bind(
+    let (id_c, bind_c) = pool.intern_and_bind(
         &crate::model::VariableSpec {
             name: "s_abc.c".into(),
             address: var_c.address,
@@ -763,7 +767,7 @@ fn hardware_acquires_live_stream_latest_and_registers() {
             size: var_c.size,
         },
         true,
-        crate::model::VariableReadClass::Latest,
+        crate::model::SamplingRequest::periodic_latest(10.try_into().unwrap()),
     );
 
     let plan = crate::probe::AcqPlan::from_pool(&pool).expect("valid AcqPlan");
@@ -797,7 +801,11 @@ fn hardware_acquires_live_stream_latest_and_registers() {
     }
 
     let mut samples_a = Vec::new();
-    pool.get(id_a).unwrap().incoming.drain_into(&mut samples_a);
+    pool.get(id_a)
+        .unwrap()
+        .stream_buffer()
+        .unwrap()
+        .drain_into(&mut samples_a);
     assert!(
         samples_a.len() >= 10,
         "expected >= 10 streamed samples for s_abc.a, got {}",
@@ -822,35 +830,37 @@ fn hardware_acquires_live_stream_latest_and_registers() {
         "expected live s_abc.a to increment during 40ms acquisition"
     );
 
-    let (ver_a, latest_a_raw) = pool
+    let latest_a = pool
         .get(id_a)
         .unwrap()
-        .latest
+        .latest(bind_a)
+        .unwrap()
         .load()
-        .expect("LatestValue for s_abc.a");
-    assert!(ver_a >= cycles as u64);
-    let latest_a = i32::from_le_bytes(latest_a_raw[..4].try_into().unwrap());
-    assert_eq!(latest_a, *values_a.last().unwrap());
+        .unwrap();
+    assert!(latest_a.version < cycles as u64);
+    let val_a = i32::from_le_bytes(latest_a.bytes[..4].try_into().unwrap());
+    assert!(values_a.contains(&val_a));
 
-    let (_, latest_b_raw) = pool
+    let latest_b = pool
         .get(id_b)
         .unwrap()
-        .latest
+        .latest(bind_b)
+        .unwrap()
         .load()
-        .expect("LatestValue for s_abc.b");
-    let val_b = f32::from_le_bytes(latest_b_raw[..4].try_into().unwrap());
+        .unwrap();
+    let val_b = f32::from_le_bytes(latest_b.bytes[..4].try_into().unwrap());
     assert!(
         (val_b - 0.1_f32).abs() < 1e-5,
         "expected s_abc.b ≈ 0.1, got {val_b}"
     );
-
-    let (_, latest_c_raw) = pool
+    let latest_c = pool
         .get(id_c)
         .unwrap()
-        .latest
+        .latest(bind_c)
+        .unwrap()
         .load()
-        .expect("LatestValue for s_abc.c");
-    assert_eq!(latest_c_raw[0], 2, "expected s_abc.c == 2");
+        .unwrap();
+    assert_eq!(latest_c.bytes[0], 2, "expected s_abc.c == 2");
 
     // 4. Read Cortex-M CPUID register (0xE000_ED00) via ProbeSession::read_registers.
     let reg_results = crate::probe::ProbeSession::read_registers(
@@ -874,8 +884,8 @@ fn hardware_acquires_live_stream_latest_and_registers() {
         "expected ARM implementer 0x41 in CPUID 0x{cpuid:08X}"
     );
     println!(
-        "Live STM32 acquisition OK: {cycles} cycles, s_abc.a range [{min_a}..{max_a}] (latest={latest_a}), s_abc.b={val_b}, s_abc.c={}, CPUID=0x{cpuid:08X}",
-        latest_c_raw[0]
+        "Live STM32 acquisition OK: {cycles} cycles, s_abc.a range [{min_a}..{max_a}] (latest={val_a}), s_abc.b={val_b}, s_abc.c={}, CPUID=0x{cpuid:08X}",
+        latest_c.bytes[0]
     );
 }
 

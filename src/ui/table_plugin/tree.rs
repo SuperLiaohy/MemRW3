@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-use crate::model::{BindingId, VariablePool, VariableReadClass};
+use crate::model::{BindingId, LatestSample, SamplingRequest, VariablePool};
 use crate::tr;
-use crate::ui::plugin::{FrameData, VariableBinder, VariableCandidate};
+use crate::ui::plugin::{VariableBinder, VariableCandidate};
+use std::num::NonZeroU32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckState {
@@ -19,9 +20,39 @@ pub struct TableLeaf {
     pub enabled: bool,
     pub current_value: String,
     pub edit_buffer: String,
-    pub refresh_hz: u32,
-    last_value_update: Option<Instant>,
+    pub sample_hz: u32,
+    pub last_sample_at: Option<Instant>,
+    pub measured_hz: Option<f64>,
+    rate_window: Option<(u64, Instant)>,
     last_seen_version: u64,
+}
+
+pub const MAX_SAMPLE_HZ: u32 = 60;
+
+pub fn sample_rate(hz: u32) -> NonZeroU32 {
+    NonZeroU32::new(hz.clamp(1, MAX_SAMPLE_HZ)).unwrap()
+}
+
+impl TableLeaf {
+    pub fn reset_rate(&mut self) {
+        self.rate_window = None;
+        self.measured_hz = None;
+        self.last_sample_at = None;
+    }
+
+    // Version counts all deliveries, even when egui skips frames.
+    fn observe(&mut self, sample: LatestSample) {
+        self.last_seen_version = sample.version;
+        self.last_sample_at = Some(sample.sampled_at);
+        if let Some((version, start)) = self.rate_window {
+            let elapsed = sample.sampled_at.saturating_duration_since(start);
+            if elapsed < Duration::from_secs(1) {
+                return;
+            }
+            self.measured_hz = Some((sample.version - version) as f64 / elapsed.as_secs_f64());
+        }
+        self.rate_window = Some((sample.version, sample.sampled_at));
+    }
 }
 
 pub struct TableNode {
@@ -62,16 +93,21 @@ impl TableNode {
         *next_id = next_id.saturating_add(1);
 
         let leaf = candidate.is_readable().then(|| {
-            let (variable_id, binding_id) =
-                pool.bind_candidate(candidate, true, VariableReadClass::Latest);
+            let (variable_id, binding_id) = pool.bind_candidate(
+                candidate,
+                true,
+                SamplingRequest::periodic_latest(sample_rate(default_sample_hz())),
+            );
             TableLeaf {
                 variable_id,
                 binding_id,
                 enabled: true,
                 current_value: "--".to_owned(),
                 edit_buffer: String::new(),
-                refresh_hz: default_refresh_hz(),
-                last_value_update: None,
+                sample_hz: default_sample_hz(),
+                last_sample_at: None,
+                measured_hz: None,
+                rate_window: None,
                 last_seen_version: 0,
             }
         });
@@ -116,7 +152,11 @@ impl TableNode {
                     source_address = variable.address;
                 }
                 let binding_id = pool
-                    .bind(variable_id, saved_leaf.enabled, VariableReadClass::Latest)
+                    .bind(
+                        variable_id,
+                        saved_leaf.enabled,
+                        SamplingRequest::periodic_latest(sample_rate(saved_leaf.sample_hz)),
+                    )
                     .ok_or_else(|| {
                         tr!(
                             "表格变量 \"{}\" 绑定失败",
@@ -130,8 +170,10 @@ impl TableNode {
                     enabled: saved_leaf.enabled,
                     current_value: "--".to_owned(),
                     edit_buffer: String::new(),
-                    refresh_hz: saved_leaf.refresh_hz.clamp(1, 60),
-                    last_value_update: None,
+                    sample_hz: sample_rate(saved_leaf.sample_hz).get(),
+                    last_sample_at: None,
+                    measured_hz: None,
+                    rate_window: None,
                     last_seen_version: 0,
                 })
             }
@@ -160,7 +202,7 @@ impl TableNode {
             Some(SavedTableLeafV2 {
                 pool_index,
                 enabled: leaf.enabled,
-                refresh_hz: leaf.refresh_hz,
+                sample_hz: leaf.sample_hz,
             })
         });
         SavedTableNodeV2 {
@@ -258,36 +300,21 @@ impl TableNode {
     pub fn update_values(
         &mut self,
         pool: &VariablePool,
-        frame_data: &FrameData,
         formatter: fn(&[u8], &crate::model::ScalarType, &mut String),
     ) {
         if let Some(leaf) = &mut self.leaf {
-            if leaf.enabled {
-                let interval = Duration::from_secs_f64(1.0 / f64::from(leaf.refresh_hz.max(1)));
-                let due = leaf
-                    .last_value_update
-                    .is_none_or(|last_update| last_update.elapsed() >= interval);
-                if due {
-                    if let Some(variable) = pool.get(leaf.variable_id) {
-                        if let Some((version, raw)) = variable.latest.load() {
-                            if version > leaf.last_seen_version {
-                                leaf.last_seen_version = version;
-                                formatter(&raw, &variable.ext_type, &mut leaf.current_value);
-                                leaf.last_value_update = Some(Instant::now());
-                            }
-                        } else if let Some((_, raw)) = frame_data
-                            .get(&leaf.variable_id)
-                            .and_then(|samples| samples.last())
-                        {
-                            formatter(raw, &variable.ext_type, &mut leaf.current_value);
-                            leaf.last_value_update = Some(Instant::now());
-                        }
-                    }
-                }
+            if !leaf.enabled {
+                leaf.reset_rate();
+            } else if let Some(variable) = pool.get(leaf.variable_id)
+                && let Some(sample) = variable.latest(leaf.binding_id).and_then(|v| v.load())
+                && sample.version > leaf.last_seen_version
+            {
+                leaf.observe(sample);
+                formatter(&sample.bytes, &variable.ext_type, &mut leaf.current_value);
             }
         }
         for child in &mut self.children {
-            child.update_values(pool, frame_data, formatter);
+            child.update_values(pool, formatter);
         }
     }
 
@@ -295,7 +322,7 @@ impl TableNode {
         if let Some(leaf) = &mut self.leaf {
             leaf.current_value.clear();
             leaf.current_value.push_str("--");
-            leaf.last_value_update = None;
+            leaf.reset_rate();
             // Preserve `last_seen_version` so already-consumed seqlock snapshots
             // cannot resurrect on the next update frame before a fresh write arrives.
         }
@@ -327,8 +354,13 @@ pub struct SavedTableLeafV2 {
     pub pool_index: usize,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    #[serde(default = "default_refresh_hz")]
-    pub refresh_hz: u32,
+    // Keep schema v2 readable by earlier releases.
+    #[serde(
+        rename = "refresh_hz",
+        alias = "sample_hz",
+        default = "default_sample_hz"
+    )]
+    pub sample_hz: u32,
 }
 
 fn default_enabled() -> bool {
@@ -339,7 +371,7 @@ fn default_expanded() -> bool {
     true
 }
 
-fn default_refresh_hz() -> u32 {
+fn default_sample_hz() -> u32 {
     10
 }
 
@@ -349,7 +381,7 @@ mod tests {
 
     use crate::model::ScalarType;
     use crate::model::VariablePool;
-    use crate::ui::plugin::{FrameData, VariableCandidate};
+    use crate::ui::plugin::VariableCandidate;
 
     use super::{CheckState, TableNode};
 
@@ -390,83 +422,62 @@ mod tests {
     }
 
     #[test]
-    fn disabled_leaf_ignores_shared_frame_data() {
-        let candidate = leaf("value", 0x2000_0000);
+    fn leaf_only_consumes_its_own_mailbox_when_enabled() {
         let mut pool = VariablePool::default();
-        let mut next_id = 0;
-        let mut root =
-            TableNode::from_candidate(&candidate, "value".to_owned(), &mut pool, &mut next_id)
-                .unwrap();
-        let variable_id = root.leaf.as_ref().unwrap().variable_id;
-        let mut frame_data = FrameData::default();
-        frame_data.insert(variable_id, vec![(1.0, [7; 8])]);
-        root.leaf.as_mut().unwrap().enabled = false;
-
-        root.update_values(&pool, &frame_data, |_, _, output| {
-            output.clear();
-            output.push_str("updated");
-        });
+        let mut root = TableNode::from_candidate(
+            &leaf("value", 0x2000_0000),
+            "value".into(),
+            &mut pool,
+            &mut 0,
+        )
+        .unwrap();
+        let row = root.leaf.as_mut().unwrap();
+        pool.bind(
+            row.variable_id,
+            true,
+            crate::model::SamplingRequest::FULL_SPEED_STREAM,
+        )
+        .unwrap();
+        let variable = pool.get(row.variable_id).unwrap();
+        let latest = variable.latest(row.binding_id).unwrap();
+        variable.stream_buffer().unwrap().push((0.0, [99; 8]));
+        let formatter =
+            |raw: &[u8], _: &ScalarType, output: &mut String| *output = raw[0].to_string();
+        root.update_values(&pool, formatter);
         assert_eq!(root.leaf.as_ref().unwrap().current_value, "--");
-
+        root.leaf.as_mut().unwrap().enabled = false;
+        latest.store([3; 8], Instant::now());
+        root.update_values(&pool, formatter);
+        assert_eq!(root.leaf.as_ref().unwrap().current_value, "--");
         root.leaf.as_mut().unwrap().enabled = true;
-        root.update_values(&pool, &frame_data, |_, _, output| {
-            output.clear();
-            output.push_str("updated");
-        });
-        assert_eq!(root.leaf.as_ref().unwrap().current_value, "updated");
+        root.update_values(&pool, formatter);
+        assert_eq!(root.leaf.as_ref().unwrap().current_value, "3");
     }
 
     #[test]
-    fn refresh_rate_throttles_only_the_display_value() {
-        let candidate = leaf("value", 0x2000_0000);
+    fn measured_rate_counts_worker_samples_even_when_the_ui_skips_frames() {
         let mut pool = VariablePool::default();
-        let mut next_id = 0;
-        let mut root =
-            TableNode::from_candidate(&candidate, "value".to_owned(), &mut pool, &mut next_id)
-                .unwrap();
-        let variable_id = root.leaf.as_ref().unwrap().variable_id;
-        root.leaf.as_mut().unwrap().refresh_hz = 10;
-        let mut frame_data = FrameData::default();
-        frame_data.insert(variable_id, vec![(1.0, [1; 8])]);
-        let formatter = |raw: &[u8], _: &ScalarType, output: &mut String| {
-            *output = raw[0].to_string();
-        };
-
-        root.update_values(&pool, &frame_data, formatter);
-        frame_data.insert(variable_id, vec![(2.0, [2; 8])]);
-        root.update_values(&pool, &frame_data, formatter);
-        assert_eq!(root.leaf.as_ref().unwrap().current_value, "1");
-
-        root.leaf.as_mut().unwrap().last_value_update =
-            Some(Instant::now() - Duration::from_secs(1));
-        root.update_values(&pool, &frame_data, formatter);
-        assert_eq!(root.leaf.as_ref().unwrap().current_value, "2");
-    }
-
-    #[test]
-    fn prefers_latest_value_over_frame_data_and_falls_back_before_first_sample() {
-        let candidate = leaf("value", 0x2000_0000);
-        let mut pool = VariablePool::default();
-        let mut next_id = 0;
-        let mut root =
-            TableNode::from_candidate(&candidate, "value".to_owned(), &mut pool, &mut next_id)
-                .unwrap();
-        let variable_id = root.leaf.as_ref().unwrap().variable_id;
-        let mut frame_data = FrameData::default();
-        frame_data.insert(variable_id, vec![(1.0, [3; 8]), (2.0, [7; 8])]);
-        let formatter = |raw: &[u8], _: &ScalarType, output: &mut String| {
-            *output = raw[0].to_string();
-        };
-
-        root.update_values(&pool, &frame_data, formatter);
-        assert_eq!(root.leaf.as_ref().unwrap().current_value, "7");
-
-        pool.get(variable_id).unwrap().latest.store([9; 8]);
-        root.leaf.as_mut().unwrap().last_value_update =
-            Some(Instant::now() - Duration::from_secs(1));
-        root.update_values(&pool, &frame_data, formatter);
-        assert_eq!(root.leaf.as_ref().unwrap().current_value, "9");
-        assert_eq!(frame_data.get(&variable_id).unwrap().len(), 2);
+        let mut root = TableNode::from_candidate(
+            &leaf("value", 0x2000_0000),
+            "value".into(),
+            &mut pool,
+            &mut 0,
+        )
+        .unwrap();
+        let row = root.leaf.as_ref().unwrap();
+        let latest = pool
+            .get(row.variable_id)
+            .unwrap()
+            .latest(row.binding_id)
+            .unwrap();
+        let now = Instant::now();
+        latest.store([1; 8], now);
+        root.update_values(&pool, |_, _, _| {});
+        for i in 1..=10 {
+            latest.store([2; 8], now + Duration::from_millis(i * 100));
+        }
+        root.update_values(&pool, |_, _, _| {});
+        assert_eq!(root.leaf.unwrap().measured_hz, Some(10.0));
     }
 
     #[test]
@@ -487,18 +498,21 @@ mod tests {
             TableNode::from_candidate(&candidate, "root".to_owned(), &mut pool, &mut next_id)
                 .unwrap();
         root.children[0].leaf.as_mut().unwrap().enabled = false;
-        root.children[0].leaf.as_mut().unwrap().refresh_hz = 25;
+        root.children[0].leaf.as_mut().unwrap().sample_hz = 25;
         let saved = root.to_saved(&pool);
 
         let mut restored_pool = VariablePool::default();
         restored_pool.add(&first.to_spec());
         restored_pool.add(&second.to_spec());
         let mut restored_id = 0;
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(json["children"][0]["leaf"]["refresh_hz"], 25);
+        let saved = serde_json::from_value(json).unwrap();
         let restored = TableNode::from_saved(saved, &mut restored_pool, &mut restored_id).unwrap();
 
         assert_eq!(restored.check_state(), CheckState::Partial);
         assert!(!restored.children[0].leaf.as_ref().unwrap().enabled);
-        assert_eq!(restored.children[0].leaf.as_ref().unwrap().refresh_hz, 25);
+        assert_eq!(restored.children[0].leaf.as_ref().unwrap().sample_hz, 25);
         assert!(restored.children[1].leaf.as_ref().unwrap().enabled);
         assert_eq!(
             restored_pool
@@ -506,6 +520,31 @@ mod tests {
                 .map(|variable| variable.active_readers())
                 .sum::<usize>(),
             1
+        );
+    }
+
+    #[test]
+    fn restored_rate_is_applied_when_a_disabled_binding_is_enabled() {
+        let mut pool = VariablePool::default();
+        let candidate = leaf("value", 0x2000_0000);
+        let root =
+            TableNode::from_candidate(&candidate, "value".into(), &mut pool, &mut 0).unwrap();
+        let mut saved = root.to_saved(&pool);
+        saved.leaf.as_mut().unwrap().sample_hz = 25;
+        saved.leaf.as_mut().unwrap().enabled = false;
+        let mut restored_pool = VariablePool::default();
+        let id = restored_pool.add(&candidate.to_spec());
+        let row = TableNode::from_saved(saved, &mut restored_pool, &mut 0)
+            .unwrap()
+            .leaf
+            .unwrap();
+        assert_eq!(restored_pool.get(id).unwrap().effective_demand(), None);
+        restored_pool.set_binding_enabled(row.binding_id, true);
+        assert_eq!(
+            restored_pool.get(id).unwrap().effective_demand(),
+            Some(crate::model::SamplingDemand::Periodic(super::sample_rate(
+                25
+            )))
         );
     }
 
@@ -522,19 +561,24 @@ mod tests {
             *output = raw[0].to_string();
         };
 
-        pool.get(variable_id).unwrap().latest.store([42; 8]);
-        root.update_values(&pool, &FrameData::default(), formatter);
+        let latest = pool
+            .get(variable_id)
+            .unwrap()
+            .latest(root.leaf.as_ref().unwrap().binding_id)
+            .unwrap();
+        latest.store([42; 8], Instant::now());
+        root.update_values(&pool, formatter);
         assert_eq!(root.leaf.as_ref().unwrap().current_value, "42");
 
         // Reset clears display without resetting `last_seen_version`; the old
         // snapshot must NOT reappear until a newer write arrives.
         root.reset_values();
         assert_eq!(root.leaf.as_ref().unwrap().current_value, "--");
-        root.update_values(&pool, &FrameData::default(), formatter);
+        root.update_values(&pool, formatter);
         assert_eq!(root.leaf.as_ref().unwrap().current_value, "--");
 
-        pool.get(variable_id).unwrap().latest.store([99; 8]);
-        root.update_values(&pool, &FrameData::default(), formatter);
+        latest.store([99; 8], Instant::now());
+        root.update_values(&pool, formatter);
         assert_eq!(root.leaf.as_ref().unwrap().current_value, "99");
     }
 
