@@ -2,6 +2,8 @@
 mod app;
 mod dwarf;
 mod i18n;
+#[cfg(any(target_os = "linux", test))]
+mod linux_window;
 mod model;
 mod probe;
 mod ui;
@@ -39,10 +41,20 @@ fn main() -> Result<()> {
             viewport: eframe::egui::ViewportBuilder::default()
                 .with_inner_size([1280.0, 720.0])
                 .with_min_inner_size([800.0, 500.0]),
+            #[cfg(target_os = "linux")]
+            event_loop_builder: Some(Box::new(linux_window::configure)),
             wgpu_options: default_wgpu_options(),
             ..Default::default()
         },
         Box::new(move |cc| {
+            #[cfg(target_os = "linux")]
+            {
+                use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+                let native_wayland = cc
+                    .display_handle()
+                    .is_ok_and(|d| matches!(d.as_raw(), RawDisplayHandle::Wayland(_)));
+                ui::widgets::set_pin_supported(&cc.egui_ctx, !native_wayland);
+            }
             app::setup_fonts(&cc.egui_ctx);
             Ok(Box::new(MemRW3App::new(cc.egui_ctx.clone())))
         }),

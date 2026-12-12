@@ -212,15 +212,45 @@ pub fn window_level_for(pinned: bool) -> egui::WindowLevel {
     }
 }
 
+// All native viewports share one backend. Read the actual display handle at
+// startup instead of inferring support from the desktop session name.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn set_pin_supported(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("window-level-supported"), enabled));
+}
+
+fn pin_supported(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new("window-level-supported")))
+        .unwrap_or(true)
+}
+
 /// Immediately update the current viewport's always-on-top window level.
 pub fn apply_window_always_on_top(ctx: &egui::Context, pinned: bool) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(window_level_for(pinned)));
+    if pin_supported(ctx) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(window_level_for(pinned)));
+    }
 }
 
 /// Vector-painted always-on-top pushpin toggle button (zero font dependency,
 /// fixed 26x22 geometry, tilted when unpinned and upright when pinned).
 pub fn pin_window_button(ui: &mut Ui, pinned: bool) -> egui::Response {
     let colors = theme::palette(ui);
+    if !pin_supported(ui.ctx()) {
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(26.0, TOOLBAR_BUTTON_HEIGHT),
+            egui::Sense::hover(),
+        );
+        paint_pin_icon(
+            ui.painter(),
+            rect.center(),
+            colors.text_muted.gamma_multiply(0.52),
+            false,
+        );
+        return response.on_hover_text(tr!(
+            "原生 Wayland 不支持应用内置顶。请使用系统窗口菜单，或启用 XWayland 后重启。",
+            "Pinning is unavailable on native Wayland. Use the desktop window menu or enable XWayland and restart."
+        ));
+    }
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(26.0, TOOLBAR_BUTTON_HEIGHT),
         egui::Sense::click(),
@@ -763,6 +793,19 @@ mod tests {
             compute_relative_drag(200.0, 200.0, 350.0, 1.0, 160.0, 360.0),
             350.0
         );
+    }
+
+    #[test]
+    fn unsupported_backends_do_not_offer_an_inert_toggle() {
+        egui::__run_test_ui(|ui| {
+            super::set_pin_supported(ui.ctx(), false);
+            let disabled = pin_window_button(ui, false);
+            assert!(!disabled.sense.senses_click());
+            super::set_pin_supported(ui.ctx(), true);
+            let active = pin_window_button(ui, false);
+            assert!(active.sense.senses_click());
+            assert_eq!(active.rect.size(), disabled.rect.size());
+        });
     }
 
     #[test]

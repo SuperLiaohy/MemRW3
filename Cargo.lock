@@ -25,6 +25,8 @@ dependencies = [
  "svd-parser",
  "ttf-parser",
  "typed-path",
+ "winit",
+ "x11rb",
 ]
 
 [[package]]
