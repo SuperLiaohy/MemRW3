@@ -5,6 +5,7 @@ mod dwarf;
 mod i18n;
 #[cfg(any(target_os = "linux", test))]
 mod linux_window;
+mod mcp;
 mod model;
 mod probe;
 mod ui;

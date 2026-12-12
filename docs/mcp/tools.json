@@ -1,8 +1,112 @@
 {
   "tools": [
     {
+      "name": "memrw_session",
+      "description": "Read the connected MCU, control, current state_token, stop_ref, verified firmware digest and recent operations. While preparing is true, wait for the worker to finish stopping GUI sampling and debugging. Refresh before each new job. Submit changes only when connected and control are true and operation is null. Check the target and restart the server if requires_restart is true.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {}
+      },
+      "annotations": { "readOnlyHint": true, "destructiveHint": false }
+    },
+    {
+      "name": "memrw_inspect",
+      "description": "Inspect a captured stop without live memory reads. Only the selected frame has cached local variables.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["session_id","stop_ref","sections"],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "stop_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "pc",
+                "frames",
+                "registers",
+                "variables",
+                "instructions"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 5,
+            "uniqueItems": true
+          },
+          "frame": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cursor": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      },
+      "annotations": { "readOnlyHint": true, "destructiveHint": false }
+    },
+    {
+      "name": "memrw_cancel",
+      "description": "Cancel the identified operation. An in-progress flash cannot be interrupted.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["session_id","operation_id"],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "operation_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,96}$"
+          }
+        }
+      },
+      "annotations": { "readOnlyHint": false, "destructiveHint": false }
+    },
+    {
+      "name": "memrw_release",
+      "description": "Return idle control to the GUI. Does not resume the target.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["session_id","state_token"],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "state_token": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "annotations": { "readOnlyHint": false, "destructiveHint": false }
+    },
+    {
       "name": "memrw_run_check",
-      "description": "Submit one board check in the authorized GUI session. This can overwrite flash, reset, run and halt the target. Use a new operation_id per intended attempt. Query memrw_result after submission or a lost reply. Never retry an uncertain write under a new ID.",
+      "description": "Flash a local ELF/AXF from an absolute path and check one RAM value at an exact source line. This can overwrite flash, reset, run and halt the target. Use a new operation_id per intended attempt. Query memrw_result after submission or a lost reply. Never retry an uncertain write under a new ID.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -18,10 +122,8 @@
             "properties": {
               "path": {
                 "type": "string",
-                "description": "Relative to the authorized build root. Use forward slashes.",
-                "maxLength": 1024,
-                "pattern": "\\.(?:[Ee][Ll][Ff]|[Aa][Xx][Ff])$",
-                "not": { "pattern": "^/|(^|/)\\.\\.(/|$)|[:\\\\\\u0000-\\u001f]" }
+                "description": "Absolute path to a regular .elf or .axf executable with DWARF on the MemRW3 host. Use a Windows drive path or a POSIX absolute path. No '..' components.",
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|/).+\\.(?:[Ee][Ll][Ff]|[Aa][Xx][Ff])$"
               },
               "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
             }
@@ -33,10 +135,8 @@
             "properties": {
               "path": {
                 "type": "string",
-                "description": "Project-relative source file with a unique DWARF match.",
-                "maxLength": 1024,
-                "minLength": 1,
-                "not": { "pattern": "^/|(^|/)\\.\\.(/|$)|[:\\\\\\u0000-\\u001f]" }
+                "description": "Exact DWARF source path or unique suffix, e.g. Core/Src/main.c. This is a symbolic selector and no source file is opened.",
+                "minLength": 1
               },
               "line": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
             }
@@ -46,7 +146,7 @@
             "additionalProperties": false,
             "required": ["symbol", "equals"],
             "properties": {
-              "symbol": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Unique SymbolPath of an integer in approved RAM." },
+              "symbol": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Unique SymbolPath of an integer in the connected MCU's RAM." },
               "equals": { "type": "string", "pattern": "^(0|-?[1-9][0-9]{0,19})$" }
             }
           },
@@ -70,7 +170,7 @@
     },
     {
       "name": "memrw_result",
-      "description": "Look up an operation for the original GUI session. Does not touch the probe. Poll pending operations under the same ID. A failed check means the measured value differed. A recorded CSV is ready to read and makes no claim about algorithm performance.",
+      "description": "Look up an operation for the original GUI session. Does not touch the probe. Poll pending operations under the same ID. A failed check means the measured value differed. Read a recorded CSV using csv.path. Only the latest 512 jobs are retained. Never resubmit an unknown write.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -95,10 +195,10 @@
           "csv": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["csv_id", "file_name", "rows", "elapsed_us", "dropped_rows", "missed_intervals", "missing_values"],
+            "required": ["path", "sha256", "rows", "elapsed_us", "dropped_rows", "missed_intervals", "missing_values"],
             "properties": {
-              "csv_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-              "file_name": { "type": "string", "minLength": 1 },
+              "path": { "type": "string", "description": "Absolute output path for memrw_csv_read." },
+              "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
               "rows": { "type": "integer", "minimum": 0 },
               "elapsed_us": { "type": "integer", "minimum": 0 },
               "dropped_rows": { "type": "integer", "minimum": 0 },
@@ -203,22 +303,19 @@
     },
     {
       "name": "memrw_csv_start",
-      "description": "Set a new CSV filename and record RAM signals for a bounded time in the current GUI session. Never overwrite a file. Running mode observes a running core. Resume mode explicitly continues a halted core at stop_ref. The timer stops recording only. Poll memrw_result for the finalized csv_id.",
+      "description": "Record static RAM signals from the verified firmware to a new absolute CSV path. The parent directory must exist. Existing files are never overwritten. Running mode observes a running core. Resume continues a halted core at stop_ref. The timer stops recording only. Poll memrw_result for csv.path and csv.sha256.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["session_id", "state_token", "operation_id", "file_name", "symbols", "duration_ms", "interval_us", "start_mode"],
+        "required": ["session_id", "state_token", "operation_id", "output_path", "symbols", "duration_ms", "interval_us", "start_mode"],
         "properties": {
           "session_id": { "type": "string", "minLength": 1, "maxLength": 128 },
           "state_token": { "type": "string", "minLength": 1, "maxLength": 128 },
           "operation_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,96}$" },
-          "file_name": {
+          "output_path": {
             "type": "string",
-            "description": "A new file in the user-approved CSV directory. No path components.",
-            "minLength": 5,
-            "maxLength": 128,
-            "pattern": "\\.[Cc][Ss][Vv]$",
-            "not": { "pattern": "^[. ]|[/\\\\:*?\"<>|\\u0000-\\u001f]" }
+            "description": "Absolute path for a new .csv file on the MemRW3 host. Use a Windows drive path or a POSIX absolute path. No '..' components.",
+            "pattern": "^(?:[A-Za-z]:[\\\\/]|/).+\\.[Cc][Ss][Vv]$"
           },
           "symbols": {
             "type": "array",
@@ -253,13 +350,17 @@
     },
     {
       "name": "memrw_csv_read",
-      "description": "Read a finalized capture or a GUI-authorized Chart CSV by ID. Select a half-open time window in milliseconds. Use summary for statistics over the whole window or rows for paginated samples. Times in rows are microseconds. Review quality and gaps before comparing runs.",
+      "description": "Read a finalized recording or closed Chart CSV by absolute path. Match sha256 across pages. Only unchanged recordings in recent operation history have firmware provenance. Select a half-open time window in milliseconds. Use summary for statistics over the whole window or rows for paginated samples. Times in rows are microseconds. Review quality and gaps before comparing runs.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["csv_id", "mode", "start_ms", "end_ms"],
+        "required": ["path", "mode", "start_ms", "end_ms"],
         "properties": {
-          "csv_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "path": {
+            "type": "string",
+            "description": "Absolute path to a regular .csv file with timestamp as its first column on the MemRW3 host. Use a Windows drive path or a POSIX absolute path. No '..' components.",
+            "pattern": "^(?:[A-Za-z]:[\\\\/]|/).+\\.[Cc][Ss][Vv]$"
+          },
           "mode": { "enum": ["summary", "rows"] },
           "start_ms": { "type": "integer", "minimum": 0 },
           "end_ms": { "type": "integer", "minimum": 1 },
@@ -279,10 +380,10 @@
       "outputSchema": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["csv_id", "mode"],
+        "required": ["mode", "sha256", "quality", "window_rows", "actual_hz", "max_gap_us", "columns", "warnings"],
         "properties": {
-          "csv_id": { "type": "string", "minLength": 1 },
-          "mode": { "enum": ["summary", "rows", "error"] },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "mode": { "enum": ["summary", "rows"] },
           "quality": { "enum": ["complete", "partial", "unverified"] },
           "artifact_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
           "window_rows": { "type": "integer", "minimum": 0 },
@@ -321,18 +422,11 @@
               }
             }
           },
-          "warnings": { "type": "array", "items": { "type": "string", "maxLength": 512 }, "maxItems": 16 },
-          "error_code": { "type": "string", "minLength": 1 }
+          "warnings": { "type": "array", "items": { "type": "string", "maxLength": 512 }, "maxItems": 16 }
         },
-        "if": { "properties": { "mode": { "const": "error" } } },
-        "then": { "required": ["error_code"], "properties": { "rows": false, "stats": false, "next_offset": false } },
-        "else": {
-          "required": ["quality", "window_rows", "actual_hz", "max_gap_us", "columns", "warnings"],
-          "properties": { "error_code": false },
-          "if": { "properties": { "mode": { "const": "rows" } } },
-          "then": { "required": ["rows", "next_offset"], "properties": { "stats": false } },
-          "else": { "required": ["stats"], "properties": { "rows": false, "next_offset": false } }
-        }
+        "if": { "properties": { "mode": { "const": "rows" } } },
+        "then": { "required": ["rows", "next_offset"], "properties": { "stats": false } },
+        "else": { "required": ["stats"], "properties": { "rows": false, "next_offset": false } }
       },
       "annotations": { "readOnlyHint": true }
     }
