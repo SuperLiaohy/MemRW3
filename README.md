@@ -9,14 +9,14 @@
 - **时域图表**: 多曲线叠加，自动/固定坐标轴，切换到其他插件后仍持续摄取与记录数据；可在当前视图点数低于自定义临界值时标注采样点，隐藏曲线不参与统计；图例按 Plot 右边界对齐
 - **FFT 频谱分析**: 自包含 Radix-2 FFT（零外部依赖），4 种窗函数（Rectangular/Hann/Hamming/Blackman），可配置取样点数（4~65536，从数据末尾取），多曲线频谱叠加，频率游标追踪
 - **滚轮缩放**: 时域 + 频域均支持 X / Y / Both 三模式滚轮缩放，手动模式下锚定视图中心
-- **变量读写**: Table 面板支持按 ExtendType 写入（u8~u64, i8~i64, f32, f64），带范围校验
+- **变量读写**: Table 面板支持按变量的标量类型写入（u8~u64, i8~i64, f32, f64），带范围校验
 - **树形变量表**: Table 可递归添加结构体并完整展开数组，父子勾选独立控制实际采集
 - **SVD 寄存器读写**: Table 右侧后台加载 CMSIS-SVD；寄存器可独立勾选、按 1–30 Hz 批量读取，并按访问权限写入
 - **固件烧录**: Control Bar 直接烧录并校验 ELF/AXF、HEX、BIN 或 UF2，完成后自动复位目标
 - **CSV 日志**: 可选择 CSV 文件，开始采集时覆盖写入时间戳 + 所有曲线数据行
 - **插件化界面**: Chart、Table 与 Debug 均实现 `MemRWPlugin` trait，Dock、硬件请求、Toast 和配置保存/加载统一通过动态插件池分发
 - **IDE 风格调试**: DebugPlugin 支持目标暂停/继续、单指令与源码级步入/步过/步出、源码和地址硬件断点、CPU 寄存器、源码/汇编联动、调用栈、原始栈内存及局部变量懒加载
-- **单一 ProbeWorker**: 连接、采集、Table/SVD 读写、烧录和调试命令由唯一硬件线程串行调度；运行时高频采集，断点暂停时停止 Chart 数据流并以 1 Hz 维持 Table 最新值
+- **单一 ProbeWorker**: 连接、采集、Table/SVD 读写、烧录和调试命令由唯一硬件线程串行调度；Chart 全速采集，Table 按变量设定周期采集，断点暂停时停止 Chart 数据流并以约 1 Hz 维持 Table 最新值
 - **插件独立暂停**: 每个插件标题栏可单独暂停更新和交互，当前画面和已打开的变量树保持不变，不影响其他插件
 - **变量树独立窗口**: DWARF 变量树可从 Bottom Sheet 弹出为原生窗口，并可一键 Pop in 回对应插件；再次点击打开时保持当前 Pop out 状态
 - **统一主题**: 默认使用浅色；App 背景、Activity Bar、控制栏、Dock、BottomSheet、状态提示和 Dialog 使用统一 palette，并可切换深色、浅色或跟随系统（含 Ubuntu/GNOME 回退检测）
@@ -109,7 +109,8 @@ cargo run --release
 - 在 **ELF 文件** 输入框中输入固件路径，或点击 **浏览** 选择文件
 - 点击 **加载** 解析 DWARF 调试信息
 - 展开左侧 DWARF 变量树，选择变量后在右侧查看/编辑属性
-- 点击 **追踪** 批量更新所有已添加变量的地址
+- 点击 **追踪** 重新加载符号，批量更新所有监控变量的地址。任一变量解析失败时，保留原有地址和上次成功加载的映像
+- 保存配置时使用上次成功加载的 ELF 路径。修改输入框后请先点击 **加载** 或 **追踪**
 
 ### 3. 连接 MCU
 
@@ -118,8 +119,9 @@ cargo run --release
 
 ### 3.1 烧录固件
 
-- 连接目标后点击控制栏 **烧录固件**，选择 ELF/AXF、HEX、BIN 或 UF2 文件
-- 确认目标芯片与文件后开始烧录；采集会自动暂停，界面显示烧录状态
+- 连接目标并暂停全局采集后，点击控制栏 **烧录**，选择 ELF/AXF、HEX、BIN 或 UF2 文件
+- 命中断点时仍保留采集意图。请先在 Debug 面板继续运行，再暂停全局采集
+- 确认目标芯片与文件后开始烧录，界面显示烧录状态。更新固件后请加载对应的符号文件，已有监控变量可用 **追踪** 更新地址
 - BIN 文件自动使用目标芯片的启动 Flash 基址；写入后执行校验并复位目标
 
 ### 4. 添加监控变量
@@ -135,8 +137,10 @@ cargo run --release
 - 点击控制栏 **▶ 开始** 启动实时采集
 - Chart 面板显示时域曲线，Table 面板显示最新读取值
 - Table 叶节点默认勾选；取消勾选后该绑定不再请求采集，父节点可批量切换全部后代
-- 每个叶节点可设置 1–60 Hz 的当前值显示刷新频率；该设置不改变底层采集率
-- 可通过 **延迟** 滑块控制采集间隔（0=全速）
+- Table 左侧每个叶节点的 **采集率** 可设为 1–60 Hz，默认 10 Hz。原配置中的刷新率会作为采集率载入。悬停可查看共享方式、最近实测供样率和样本距今时间
+- Chart 以全速采集。Chart 和 Table 监控同一变量时，Table 按设定周期取用全速样本。暂停或删除最后一条相关曲线后，变量自动降到仍启用的 Table 条目中最高的采集率。全部停用时停止读取该变量
+- 仅有 Table 变量时，采集线程在两次到期之间等待，修改设置可唤醒线程。**延迟** 滑块控制全速采集轮次之间的额外等待时间，0 表示不额外等待
+- 设置值是目标频率，实际频率受探针速度、变量数量和调试操作影响。控制栏的 Hz 统计每秒完成的采集轮次，单个条目的实际供样率以该条目的提示为准
 
 ### 6. FFT 频谱分析
 
@@ -162,7 +166,7 @@ cargo run --release
 ### 8. 变量写入
 
 - Table 左侧变量树的 **写入** 列输入数值
-- 按 ExtendType 自动校验范围（如 u8: 0-255）
+- 按变量类型自动校验范围（例如 u8 的范围为 0–255）
 - 点击 **写** 按钮执行写入
 
 ### 8.1 浏览 SVD 寄存器
@@ -227,7 +231,9 @@ src/
 ├── app/                 # 主 App 编排
 │   ├── mod.rs           # MemRW3App 结构与构造
 │   ├── probe.rs         # 连接/复位、Worker 事件
-│   ├── acquisition.rs   # 采集控制、变量写入、槽位重建
+│   ├── control.rs       # 控制栏视图和动作处理
+│   ├── program.rs       # ELF 加载和批量变量追踪
+│   ├── acquisition.rs   # 采集启停、缓冲与采集计划提交
 │   ├── actions.rs       # PluginAction 处理与 toast
 │   ├── flash.rs         # 固件烧录
 │   ├── shell.rs         # eframe::App 根视图
@@ -236,7 +242,7 @@ src/
 ├── i18n.rs              # 中英双语切换与 tr! 宏
 ├── dwarf/
 │   ├── mod.rs           # DWARF 模块入口
-│   ├── types.rs         # TreeNode / DwarfState / ExtendConfig / ExtendType
+│   ├── model.rs         # DwarfModel、SymbolPath 和地址解析
 │   └── extract/
 │       ├── mod.rs       # ELF 加载与源码行表
 │       ├── cus.rs       # 编译单元扫描
@@ -248,14 +254,18 @@ src/
 │   ├── debug.rs         # 调试命令、目标状态、断点/栈/局部变量/汇编快照 DTO
 │   ├── mod.rs           # Model 模块入口
 │   ├── register_io.rs   # SVD 寄存器批量读请求/结果 DTO
-│   ├── state.rs         # AppSession
+│   ├── state.rs         # AppSession、采集与连接状态
+│   ├── types.rs         # ScalarType、VariableSpec、协议和探针选择器
 │   ├── variable_pool.rs # VariablePool (Vec + HashMap)
 │   └── ring_buffer.rs   # 有界 lock-free 环形队列
 ├── probe/
 │   ├── mod.rs
-│   ├── session.rs       # ProbeSession (probe-rs 连接/采集/断点)
+│   ├── adapter.rs       # probe-rs 类型转换
+│   ├── acquisition.rs   # 槽位去重、读取与组装
+│   ├── session.rs       # 连接、读写与烧录
 │   └── worker/          # 唯一 Session owner；运行/暂停双调度策略和调试引擎
 │       ├── mod.rs       # 命令/事件类型与主循环
+│       ├── handle.rs    # ProbeWorkerHandle 对外接口
 │       ├── debug.rs     # 调试命令、步进
 │       ├── snapshot.rs  # 目标状态与 Halt 快照
 │       ├── breakpoints.rs # 断点安装/解析

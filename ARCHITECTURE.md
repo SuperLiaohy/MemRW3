@@ -2,28 +2,27 @@
 
 ## 总览
 
-MemRW3 是 Rust 2024 + eframe/egui 桌面程序。Chart、Table 和 Debug 都实现
-`MemRWPlugin`，但插件只管理 UI 状态并产生 `PluginAction`；所有硬件访问统一由
-`ProbeWorker` 串行执行。
+MemRW3 是 Rust 2024 + eframe/egui 桌面程序。应用层协调用户操作、程序映像和采集。一个物理探针由一个 `ProbeWorker` 持有，连接、读写和调试都在该线程串行执行。
 
 ```text
-ChartPlugin ── Stream demand ─┐
-TablePlugin ── Latest/SVD ────┼─> MemRW3App ── ProbeCommand ──> ProbeWorker
-DebugPlugin ── DebugCommand ──┘                                  │
-                                                                  ├─ ProbeSession
-ChartPlugin <── FrameData/RingBuffer <────────────────────────────┤
-TablePlugin <── LatestValue/RegisterData <────────────────────────┤
-DebugPlugin <── DebugSnapshot <───────────────────────────────────┘
+ControlBar  ── ControlAction ──┐
+                               ├─> MemRW3App ── ProbeWorkerHandle ──> ProbeWorker
+Chart/Table/Debug ─ PluginAction┘       │      <──── ProbeEvent ──────┘
+                                       ├─ ProgramState ──> dwarf::extract
+                                       └─ AppSession ────> VariablePool
 ```
 
-关键约束：
+### 模块依赖与接口
 
-- 一个物理 Probe 只有一个所有者：`ProbeWorker`。
-- FullSpeed/Halt 是 Worker 的调度策略，不是线程所有权迁移。
-- Chart 的流数据与 Table 的最新值完全分离。
-- 静态变量继续由项目原有 DWARF 模型负责；栈帧和局部变量由
-  `probe-rs-debug` 负责。
-- DebugPlugin 不重复实现 SVD、静态变量、连接、复位或烧录。
+| 模块 | 负责的状态和操作 | 边界 |
+| --- | --- | --- |
+| `model` | 标量类型、协议、连接状态、变量池、采集状态、调试请求与快照 | 独立于 GUI、DWARF 解析器与硬件库 |
+| `dwarf` | 解析静态符号与源码行表，按符号路径查找地址 | 用 `model::ScalarType` 表示标量，返回与 UI 无关的模型 |
+| `ui` | 输入草稿、窗口、图表、CSV 日志、插件展示与交互 | 控制栏接收 `ControlBarView`，返回 `ControlAction`。插件返回 `PluginAction`。变量树读取已解析的 `DwarfModel` |
+| `app` | 校验操作、分派动作、提交映像和配置、接收事件并更新界面 | 只能通过 `ProbeWorkerHandle` 提交硬件操作，控制栏与插件不持有 `MemRW3App` |
+| `probe` | 硬件库适配、采集计划、探针会话和调试引擎 | 对外返回 `ProbeEvent` 和采集数据。通知回调由应用层注入，Worker 无需 egui 上下文 |
+
+`tests/module_boundaries.rs` 在测试时检查上述模块的直接依赖路径。探针队列类型、底层会话和槽位映射另由 Rust 模块可见性限制。
 
 ## 模块
 
@@ -32,8 +31,10 @@ src/
 ├── main.rs
 ├── app/                       # 应用编排
 │   ├── mod.rs                 # MemRW3App 结构与构造
+│   ├── control.rs             # 控制栏只读视图与动作分派
 │   ├── probe.rs               # 连接/复位、Worker 事件
-│   ├── acquisition.rs         # 采集控制、变量写入、槽位重建
+│   ├── program.rs             # ELF 加载、程序代次和批量变量追踪
+│   ├── acquisition.rs         # 采集启停、缓冲与采集计划提交
 │   ├── actions.rs             # PluginAction 处理与 toast
 │   ├── flash.rs               # 固件烧录
 │   ├── shell.rs               # eframe::App 实现（根视图）
@@ -42,25 +43,27 @@ src/
 ├── i18n.rs                    # 中英双语：Lang、全局当前语言、tr! 宏
 ├── dwarf/
 │   ├── model.rs               # 不可变 arena DwarfModel、严格 SymbolPath 与地址追踪
-│   ├── extract/               # 静态变量 ELF/DWARF 解析（gimli 0.32 + object 0.38）
-│   │   ├── mod.rs             # 入口、ELF 加载、预解析 CU 与源码行表
-│   │   ├── cus.rs             # 编译单元扫描与类型/字段缓存
-│   │   ├── variables.rs       # 变量/字段节点与静态成员构建
-│   │   ├── resolve.rs         # DW_AT_encoding 驱动的类型解析（数组/结构体/指针/位域）
-│   │   └── fields.rs          # 属性取值、成员偏移与基础类型映射
-│   └── types.rs               # ExtendType（ScalarType 别名）与辅助方法
+│   └── extract/               # 静态变量 ELF/DWARF 解析（gimli 0.32 + object 0.38）
+│       ├── mod.rs             # 入口、ELF 加载、预解析 CU 与源码行表
+│       ├── cus.rs             # 编译单元扫描与类型/字段缓存
+│       ├── variables.rs       # 变量/字段节点与静态成员构建
+│       ├── resolve.rs         # DW_AT_encoding 驱动的类型解析（数组/结构体/指针/位域）
+│       └── fields.rs          # 属性取值、成员偏移与基础类型映射
 ├── model/
 │   ├── types.rs               # WireProtocol、ProbeSelector、RegisterWidth、ScalarType、VariableSpec
 │   ├── source_path.rs         # 统一词法源码路径规范化与多前缀映射规则
 │   ├── debug.rs               # 可跨线程的调试命令、DebugSettings、HaltReason 与快照 DTO
 │   ├── register_io.rs         # SVD 寄存器请求、结果与完成请求追踪
 │   ├── ring_buffer.rs         # Chart 有界无锁流缓冲
-│   ├── state.rs               # AppSession 与预计算芯片搜索索引
+│   ├── state.rs               # AppSession、ConnectionState、Acquisition、ProbeSettings
 │   └── variable_pool.rs       # 变量池、BindingId 句柄、读取类别和 seqlock LatestValue
 ├── probe/                     # 零 unsafe：外层 Session + 内层作用域 Core<'_>
-│   ├── session.rs             # 唯一 probe-rs Session 的硬件原语、校验 AcqPlan 与槽位地址
+│   ├── adapter.rs             # 芯片列表、probe-rs 类型转换
+│   ├── acquisition.rs         # AcqPlan 槽位对齐、去重、采样与组装
+│   ├── session.rs             # 连接、读写、烧录等硬件操作
 │   └── worker/                # 命令循环、双模式调度和 DebugEngine
 │       ├── mod.rs             # 命令/事件类型、异步 ListProbes 与作用域 Core 循环
+│       ├── handle.rs          # 应用层可调用的方法与事件接收接口
 │       ├── debug.rs           # 调试命令、单步执行与确定性 request_id 回执
 │       ├── snapshot.rs        # 目标状态、Halt 快照与寄存器/局部变量刷新
 │       ├── breakpoints.rs     # 引用计数 HwBreakpointTable 与临时断点管理
@@ -69,7 +72,8 @@ src/
 │       ├── code.rs            # ELF 代码段加载、离线反汇编与行内反汇编
 │       └── variables.rs       # 变量缓存展开、C++17/20 局部变量求值/写入与栈内存
 └── ui/
-    ├── plugin.rs              # MemRWPlugin（含元数据）、PluginAction、上下文
+    ├── control_bar.rs         # ControlBarView、ControlAction、设置弹窗
+    ├── plugin.rs              # MemRWPlugin、PluginAction、VariableBinder 和上下文
     ├── dock.rs                # 停靠/独立窗口与插件暂停控制
     ├── native_dialog.rs       # RAII DialogParentGuard 原生对话框父窗口绑定
     ├── theme.rs               # 语义 Palette 与按需启停的 Linux 系统主题监听
@@ -79,7 +83,7 @@ src/
     ├── table_plugin/
     │   └── svd/               # CMSIS-SVD 解析、强类型 SvdAccess 与稀疏持久化
     ├── debug_plugin/          # 无别名断点匹配、设置弹窗与非破坏性工作区布局
-    └── variable_tree_panel.rs # 共享 ELF 入口及静态变量树
+    └── variable_tree_panel.rs # ELF 路径草稿和静态变量树
 ```
 
 ## 国际化（中英双语）
@@ -111,8 +115,9 @@ ui.label(tr!("已采集 {} 个变量", "Collected {} variables", count));
 plugins: Vec<Box<dyn MemRWPlugin>>
 ```
 
-默认顺序是 Chart、Table、Debug。插件每帧接收只读上下文；所有副作用通过
-`PluginAction` 返回。硬件类动作包括：
+默认顺序是 Chart、Table、Debug。插件每帧接收只读上下文。添加变量时，`VariableBinder` 提供查看变量和建立绑定两个操作。启停、解绑、重建采集槽位及硬件请求通过 `PluginAction` 提交。恢复配置时，插件只获得临时变量池的可变引用。
+
+以下动作由应用层分派。
 
 ```text
 WriteVariable
@@ -121,8 +126,7 @@ Debug(DebugCommand)
 RebuildSlots
 ```
 
-App 将硬件动作转换成 `ProbeCommand` 放入 Worker 队列，UI 线程不等待 Probe。
-Worker 通过 `ProbeEvent` 返回连接、烧录、寄存器和调试结果。
+应用层调用 `ProbeWorkerHandle` 的具名方法。只有探针模块内部能构造 `ProbeCommand`。写变量和写寄存器由同一个句柄分配写入编号，寄存器读取和调试保留调用方的请求编号。方法返回成功表示请求已入队，执行结果经 `ProbeEvent` 异步返回。
 
 所有插件都通过 `MemRWPlugin::on_enabled_changed` 接收 Dock 启停变化：
 
@@ -132,16 +136,13 @@ Worker 通过 `ProbeEvent` 返回连接、烧录、寄存器和调试结果。
 
 ## 程序映像生命周期
 
-`VariableTreePanel` 是 ELF 的共享加载入口，并维护：
+`app::program::ProgramState` 持有已提交的 ELF 路径与代次。`VariableTreePanel` 只保存输入草稿和展示用的树。Debug 工具栏与变量树通过同一个 `PluginAction::LoadProgram` 进入应用层。
 
-```text
-loaded_elf_path
-program_generation
-```
+- `Symbols` 解析符号树，保留原监控变量地址。
+- `Trace` 先在新模型中解析全部监控变量。缺失、歧义或不可读时，整批保留旧地址和旧映像。
+- `Restore` 对临时配置池执行同样的追踪。空路径加空池表示清空程序。Worker 在切换时重置调试设置和断点，避免占用插件请求编号。
 
-成功加载 ELF 后 generation 递增。App 将路径和 generation 发给 ProbeWorker；
-Worker 在线程内部构建 `probe_rs_debug::DebugInfo`。`DebugInfo` 是 `!Send + !Sync`，
-所以永远不会穿过线程边界。
+静态解析、所需追踪和命令入队全部成功后，应用层才提交路径、代次与变量更新。保存配置使用已提交的路径。同一文件重复加载也递增代次。Worker 在线程内单独加载 `probe_rs_debug::DebugInfo`，加载失败经 `ProgramLoaded` 报告。静态符号加载成功无法证明调试信息已就绪，也无法证明板上的映像与该文件一致。
 
 同一 ELF 同时服务两个互不替代的模型：
 
@@ -169,8 +170,8 @@ Acquisition slots
 1. 每轮优先处理有限数量的控制命令，避免控制请求或采集任一方饥饿。
 2. 全局采集已经“开始”且 DebugPlugin 显式启动后，约每 50 ms 查询 `Core::status()`；
    仅连接 Probe 时不启动 DebugEngine，也不安装硬件断点。全局停止会停止 DebugEngine。
-3. Running/Sleeping 时根据用户采集意图执行高速采集。
-4. Halted 时停止 Stream，并约每秒执行一次 Table Latest 读取。
+3. 全局采集开启后，Running/Sleeping 或尚未确定目标状态时，执行全速和到期的周期采集。
+4. Halted 时停止 Stream。采集意图仍有效时，约每秒执行一次 Table Latest 读取。
 5. 空闲时使用有超时的通道等待，不进行忙循环。
 6. 暂停/空槽或读取失败时继续做链路健康检查；连续失败后断开并发事件。
 
@@ -194,37 +195,48 @@ enum TargetState {
 }
 ```
 
-`AppSession.acquisition_requested` 表示用户希望采集；`AppSession.running` 表示当前
-实际正在产生 Stream 数据。断点命中时 Worker 只将 `running` 置 false，保留
-`acquisition_requested`；Continue 后自动恢复。手动停止、断开或烧录会同时取消
-采集意图。
+`AppSession.connection` 只会处于断开、连接中、已连接、断开中、烧录中五种状态之一。烧录文件名和延迟重建槽位的标记只存在于烧录状态。断链后迟到的完成事件无法恢复连接。
+
+`AppSession.acquisition` 用一个原子状态表达采集意图与实际运行状态。
+
+| 状态 | `is_requested()` | `is_running()` | 允许的转换 |
+| --- | --- | --- | --- |
+| 停止 | false | false | 用户调用 `start()` 开始 |
+| 采集中 | true | true | 命中断点时 `suspend()`，手动停止或断链时 `stop()` |
+| 暂挂 | true | false | 继续运行后 `resume()`，手动停止或断链时 `stop()` |
+
+`resume()` 只对暂挂状态生效。应用层与 Worker 均拒绝采集意图仍有效的烧录请求。烧录不会触发源码步进中断。
 
 ## FullSpeed 与 Halt 调度
 
 | 功能 | MCU Running/Sleeping | MCU Halted |
 |---|---|---|
 | Chart | 高频 Stream | 停止并保留最后画面 |
-| Table 左侧 | 同轮读取并更新 Latest | 约 1 Hz Latest |
+| Table 左侧 | 周期到期时读取或复用同轮全速值 | 采集意图有效时约 1 Hz Latest |
 | Table 写入 | 插入采集轮次之间 | 立即排队执行 |
 | SVD | 原频率调度 | 原频率调度 |
 | 断点增删 | 短暂 halted access 后恢复 | 直接执行 |
 | CPU registers/stack/locals | 不读取 | Halt 快照及按需展开 |
 | Flash | Worker 独占 | Worker 独占 |
 
-### Stream 与 Latest
+### 变量采集与数据交付
 
-`VariableReadClass`：
+每个 `BindingId` 都保留自己的 `SamplingRequest`。采集需求 `SamplingDemand` 与数据交付方式 `DeliveryMode` 独立。
 
-```text
-Stream  -> Chart
-Latest  -> Table
-```
+| 消费者 | 需求 | 交付方式 |
+| --- | --- | --- |
+| Chart | `FullSpeed` | `Stream`，同一变量的曲线共享一条有界队列 |
+| Table 左侧 | `Periodic(hz)`，默认 10 Hz，可设 1–60 Hz | `Latest`，每个绑定独立保存最近样本、版本和单调时钟采样时间 |
 
-`PooledVariable` 通过显式 `BindingId` 句柄追踪每个插件的 `stream_readers`、`latest_readers` 以及总绑定数，确保重复启停或移除不会造成引用计数漂移。
+`VariablePool` 按名称、地址、类型和大小复用变量。启用中的需求取最高档，全速优先，其次取最高周期频率。暂停、禁用、移除或改变频率后重新计算。无有效需求的变量不进入采集计划。每个绑定保留原请求，降档无需插件互相查询。仅在存在启用的 Stream 绑定时分配历史队列，最后一个 Stream 绑定停用时解除队列关联，防止旧计划的在途样本进入新曲线。
 
-FullSpeed 下，同一物理地址仍只读取一次：Stream 绑定写入 `RingBuffer`，Latest
-绑定写入基于 seqlock 与 `cleared_before` 水印的原子 `LatestValue`。Halt 下只读取含 Latest 绑定的 slot，且绝不向
-RingBuffer 写入，因此不会在 Chart、FFT 或 CSV 中制造调试暂停期间的低频数据。
+`PluginAction::SetPeriodicRate` 传递用户的频率变更。应用层按批次提交新的 `AcqPlan`。计划的常规执行不需要 UI 发送读命令，也无需锁住变量池。SVD 寄存器保留独立的请求批次与访问规则。
+
+1. Worker 每轮选择全部全速映射和已到期的周期组。只有周期变量时，线程通过可中断的 `recv_timeout` 等待最近的采样、调试状态检查或链路检查截止时间。
+2. 周期按单调时钟的绝对截止时间推进，错过多个周期时只采一次。同一 Table 绑定在独立周期读取和复用 Chart 之间切换时，计划会传递下一次到期时间，避免切档触发额外交付。与全速流并行时，大批同频变量分组错峰。仅周期采集时，同频变量合并唤醒。
+3. 每轮按 32 位对齐地址复用物理读取。所有所需槽位读完后才组装和发布数据，失败的轮次不发布部分结果。跨槽位读取不能保证 MCU 在各次读取间没有更新内存。
+4. 慢消费者在交付端按自己的周期取同轮样本，不再读板。Table 按版本更新显示，使用采样时间和版本增量估算实测供样率。控制栏 Hz 只统计成功的运行态采集轮次。
+5. Halt 只向启用的 Latest 绑定发布数据，不写 Chart、FFT 和 CSV 所用的流队列。全局停止后两档变量采集均停止。
 
 ## DebugEngine
 
@@ -341,7 +353,7 @@ Debug 工作区底部拆分为局部变量和 CPU 寄存器两个可调整面板
 - Chart 与 Table 的变量绑定通过强引用 `pool_index` 指向顶层 `variables` 数组，不再重复保存易过期的名称/地址副本，也不再兼容 v1 旧格式（加载旧版或缺失 `schema_version` 的配置会给出明确版本错误）。
 - Table 的 SVD 配置采用稀疏持久化（仅保存勾选或非默认频率的寄存器），并在加载时延迟至事务提交后才启动后台解析线程。
 - Debug payload 保存逻辑断点、多前缀源码路径映射规则、工作区布局、启动模式与 `DebugSettings`。
-- 加载配置前必须停止采集并断开目标，且全流程采用事务式 staging：先完成 JSON 版本校验、插件重建、ELF 解析与符号地址追踪，全部成功后才原子提交（同时重置插件暂停状态、Debug 快照、程序代次与 SVD 缓存）。
+- 加载配置前必须停止采集并断开目标，且全流程采用事务式 staging：先完成 JSON 版本校验、插件重建、ELF 解析与符号地址追踪，全部成功后才原子提交（同时推进程序代次并重置插件暂停状态、Debug 快照与 SVD 缓存）。
 
 以下事件会令 Halt 快照失效：Continue、停止 DebugPlugin、断开、Reset、烧录、更换
 ELF。重新连接不会自动启动调试；用户选择 Attach 或 Reset 并启动后，Worker 才查询
