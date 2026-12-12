@@ -285,6 +285,8 @@ impl Activity {
                             .is_some_and(|p| log_rect.contains(p))
                 });
                 let mut scroll = egui::ScrollArea::vertical()
+                    // egui's 64 pt minimum otherwise shifts a two-row viewport during selection.
+                    .min_scrolled_height(height)
                     .max_height(visible_height)
                     .scroll_source(egui::scroll_area::ScrollSource {
                         drag: false,
