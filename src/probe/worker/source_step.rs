@@ -29,6 +29,7 @@ pub(super) struct SourceStepPlan<'a> {
     pub(super) program_code: Option<&'a ProgramCode>,
     pub(super) step_out_target: Option<u64>,
     pub(super) force_mask_primask: bool,
+    pub(super) step_breakpoint: &'a mut Option<u64>,
 }
 
 pub(super) fn single_step_source(
@@ -44,6 +45,7 @@ pub(super) fn single_step_source(
         program_code,
         step_out_target,
         force_mask_primask,
+        step_breakpoint,
     } = plan;
     let runtime_isa = core.instruction_set().ok();
     let target_isa = runtime_isa.map(TargetIsa::from);
@@ -77,6 +79,7 @@ pub(super) fn single_step_source(
             target_isa,
             step_interrupt,
             step_method,
+            step_breakpoint,
             started,
         )? {
             if !reached_target {
@@ -130,6 +133,7 @@ pub(super) fn single_step_source(
                     target_isa,
                     step_interrupt,
                     step_method,
+                    step_breakpoint,
                     started,
                 )? {
                     if !reached_target {
@@ -281,13 +285,14 @@ pub(super) fn target_instruction_matches_decoded(
 
 /// Returns `Ok(None)` only when no hardware comparator is available while the
 /// probe link is healthy; callers then fall back to instruction stepping. Any
-/// installed breakpoint is always removed before returning.
+/// removal failure leaves the temporary address available for a cleanup retry.
 pub(super) fn run_to_step_target(
     core: &mut probe_rs::Core<'_>,
     target: u64,
     isa: Option<TargetIsa>,
     step_interrupt: &StepInterruptState,
     step_method: &mut StepExecutionMethod,
+    step_breakpoint: &mut Option<u64>,
     started: Instant,
 ) -> Result<Option<(CoreStatus, u64, bool)>, String> {
     let target = normalize_code_address_for_isa(target, isa);
@@ -301,6 +306,7 @@ pub(super) fn run_to_step_target(
             )),
         };
     }
+    *step_breakpoint = Some(target);
     *step_method = StepExecutionMethod::HardwareBreakpoint;
     let result = (|| {
         core.run()
@@ -363,6 +369,9 @@ pub(super) fn run_to_step_target(
     let clear = core
         .clear_hw_breakpoint(target)
         .map_err(|error| format!("清理加速步进临时断点 0x{target:08X} 失败: {error}"));
+    if clear.is_ok() {
+        *step_breakpoint = None;
+    }
     match (result, clear) {
         (Ok(result), Ok(())) => Ok(Some(result)),
         (Err(error), Ok(())) => Err(error),
@@ -456,10 +465,15 @@ pub(super) fn mask_interrupts_for_source_step(
                     register: register.id(),
                 }));
             }
-            // Verification failed; clear bit 0 safely via RMW.
-            if let Some(current) = verified.and_then(cortex_m_primask_clear_bit0) {
-                let _ = core.write_core_reg(register.id(), current);
-            }
+            // A failed verification read does not prove the write failed.
+            // Read back the current register and restore only the bit we changed.
+            restore_interrupt_mask(
+                core,
+                Some(SavedPrimask {
+                    register: register.id(),
+                }),
+            )?;
+            break;
         }
     }
     Err("无法确认 Cortex-M PRIMASK 已生效，为避免步进进入中断，已取消本次源码步进".to_owned())

@@ -1,3 +1,4 @@
+use super::inspect_memory::Inspection;
 use super::*;
 
 use super::code::*;
@@ -21,21 +22,15 @@ impl ProbeWorker {
         }
         let changed = new_state != self.target_state;
         self.target_state = new_state;
+        if changed {
+            self.sync_acquisition_with_target();
+        }
         if became_halted {
-            self.acquisition.suspend();
-            self.clear_temporary_breakpoint(Some(core));
             self.stop_id = self.stop_id.wrapping_add(1);
-            match self.refresh_halted_data(core) {
+            let cleanup = self.clear_temporary_breakpoint(core);
+            match cleanup.and(self.refresh_halted_data(core)) {
                 Ok(()) => self.publish_debug(None),
-                Err(error) => {
-                    self.debug_revision = self.debug_revision.wrapping_add(1);
-                    let mut snapshot = self.build_snapshot();
-                    snapshot.last_error = Some(error);
-                    self.emit(ProbeEvent::DebugUpdated {
-                        request_id: None,
-                        snapshot: Box::new(snapshot),
-                    });
-                }
+                Err(error) => self.publish_debug_error(None, error),
             }
         } else if changed {
             if !self.target_state.is_halted() {
@@ -89,6 +84,7 @@ impl ProbeWorker {
             .get_stack_pointer()
             .and_then(|register| register.value)
             .and_then(register_value_u64)
+            .filter(|_| self.remote_image.is_none())
             .map(|stack_pointer| read_stack_memory(core, stack_pointer))
         {
             Some(Ok(memory)) => memory,
@@ -113,11 +109,15 @@ impl ProbeWorker {
             {
                 instructions
             } else {
-                match disassemble_around_pc(core, debug_info, pc, little_endian) {
-                    Ok(instructions) => instructions,
-                    Err(error) => {
-                        warnings.push(error);
-                        Vec::new()
+                if self.remote_image.is_some() {
+                    Vec::new()
+                } else {
+                    match disassemble_around_pc(core, debug_info, pc, little_endian) {
+                        Ok(instructions) => instructions,
+                        Err(error) => {
+                            warnings.push(error);
+                            Vec::new()
+                        }
                     }
                 }
             }
@@ -130,7 +130,10 @@ impl ProbeWorker {
         let stack_frames = if let Some(debug_info) = debug_info {
             let exception_handler = exception_handler_for_core(core.core_type());
             match debug_info.unwind(
-                core,
+                &mut Inspection {
+                    core,
+                    ram: self.remote_image.as_ref().map(|(_, ram)| ram.as_slice()),
+                },
                 registers.clone(),
                 exception_handler.as_ref(),
                 runtime_isa,
@@ -180,7 +183,18 @@ impl ProbeWorker {
             frame_base: frame.frame_base,
             canonical_frame_address: frame.canonical_frame_address,
         };
-        cache.recurse_deferred_variables(debug_info, core, 2, frame_info);
+        cache.recurse_deferred_variables(
+            debug_info,
+            &mut Inspection {
+                core,
+                ram: self.remote_image.as_ref().map(|(_, ram)| ram.as_slice()),
+            },
+            2,
+            frame_info,
+        );
+        if self.remote_image.is_some() {
+            return Ok(());
+        }
         self.refresh_cpp_local_values(core, frame_index)
     }
 
@@ -213,8 +227,19 @@ impl ProbeWorker {
             canonical_frame_address: frame.canonical_frame_address,
         };
         debug_info
-            .cache_deferred_variables(cache, core, &mut variable, frame_info)
+            .cache_deferred_variables(
+                cache,
+                &mut Inspection {
+                    core,
+                    ram: self.remote_image.as_ref().map(|(_, ram)| ram.as_slice()),
+                },
+                &mut variable,
+                frame_info,
+            )
             .map_err(|error| format!("展开局部变量失败: {error}"))?;
+        if self.remote_image.is_some() {
+            return Ok(());
+        }
         self.refresh_cpp_local_values(core, frame_index)
     }
 
@@ -333,12 +358,27 @@ impl ProbeWorker {
         Ok(())
     }
 
-    pub(super) fn clear_temporary_breakpoint(&mut self, core: Option<&mut probe_rs::Core<'_>>) {
-        if let Some(address) = self.temporary_breakpoint.take()
-            && let Some(core) = core
-        {
-            let _ = self.hw_breakpoints.release(core, address);
+    pub(super) fn clear_temporary_breakpoint(
+        &mut self,
+        core: &mut probe_rs::Core<'_>,
+    ) -> Result<(), String> {
+        if let Some(address) = self.temporary_breakpoint {
+            self.hw_breakpoints
+                .release(core, address)
+                .map_err(|error| format!("清除临时断点 0x{address:08X} 失败: {error}"))?;
+            self.temporary_breakpoint = None;
         }
+        Ok(())
+    }
+
+    pub(super) fn publish_debug_error(&mut self, request_id: Option<u64>, error: String) {
+        self.debug_revision = self.debug_revision.wrapping_add(1);
+        let mut snapshot = self.build_snapshot();
+        snapshot.last_error = Some(error);
+        self.emit(ProbeEvent::DebugUpdated {
+            request_id,
+            snapshot: Box::new(snapshot),
+        });
     }
 
     pub(super) fn publish_debug(&mut self, request_id: Option<u64>) {
@@ -402,7 +442,8 @@ impl ProbeWorker {
             program_generation: self.program_generation,
             stop_id: self.stop_id,
             target_state: self.target_state,
-            active: self.debug_active,
+            active: self.debug_mode != DebugMode::Off,
+            remote_image: self.remote_image.is_some(),
             instruction_set: self.instruction_set,
             pc: self.latest_pc,
             last_step_method: self.last_step_method,
@@ -424,6 +465,11 @@ impl ProbeWorker {
     }
 
     pub(super) fn emit(&self, event: ProbeEvent) {
+        if let Some(observer) = self.observer.upgrade()
+            && let ProbeEvent::DebugUpdated { snapshot, .. } = &event
+        {
+            observer.observe((**snapshot).clone())
+        }
         let _ = self.event_sender.send(event);
         (self.notify)();
     }

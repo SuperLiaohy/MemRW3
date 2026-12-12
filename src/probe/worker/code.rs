@@ -34,8 +34,12 @@ impl DecodedInstruction {
 impl ProgramCode {
     pub(super) fn load(path: &std::path::Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|error| format!("读取 ELF 失败: {error}"))?;
-        let object = object::File::parse(bytes.as_slice())
-            .map_err(|error| format!("解析 ELF 代码段失败: {error}"))?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let object =
+            object::File::parse(bytes).map_err(|error| format!("解析 ELF 代码段失败: {error}"))?;
         let instruction_set = match object.architecture() {
             object::Architecture::Arm => InstructionSet::Thumb2,
             object::Architecture::Aarch64 | object::Architecture::Aarch64_Ilp32 => {

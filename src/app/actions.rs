@@ -7,9 +7,39 @@ use crate::ui::plugin::{PluginAction, ToastLevel};
 use std::time::Duration;
 
 impl MemRW3App {
+    fn reject_debug(&mut self, request_id: u64, message: String) {
+        for plugin in &mut self.plugins {
+            plugin.on_debug_rejected(request_id);
+        }
+        self.show_toast(ToastLevel::Error, message);
+    }
+
     pub(super) fn handle_plugin_actions(&mut self, actions: Vec<PluginAction>) {
         let mut rebuild_slots = false;
         for action in actions {
+            if self.mcp_blocks_gui()
+                || self.session.connection == ConnectionState::StoppingAcquisition
+            {
+                match action {
+                    PluginAction::Toast { level, message } => self.show_toast(level, message),
+                    PluginAction::ClearRegisterCache => self.register_data.clear_results(),
+                    PluginAction::ReadRegisters { request_id, .. } => {
+                        self.register_data.mark_completed(request_id)
+                    }
+                    PluginAction::Debug { request_id, .. } => {
+                        self.reject_debug(
+                            request_id,
+                            tr!(
+                                "调试正在交接或停止",
+                                "Debug control is being transferred or stopped"
+                            )
+                            .into(),
+                        );
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match action {
                 PluginAction::OpenVariableTree {
                     plugin_id,
@@ -122,17 +152,9 @@ impl MemRW3App {
                             "Cannot run debug commands while flashing"
                         )
                         .to_owned();
-                        self.debug_snapshot.last_handled_request_id = Some(request_id);
-                        self.debug_snapshot.last_error = Some(message.clone());
-                        self.toasts
-                            .error(message)
-                            .duration(Some(Duration::from_secs(3)));
-                        continue;
-                    }
-                    if let Err(error) = self.probe_worker.debug(request_id, command) {
-                        self.debug_snapshot.last_handled_request_id = Some(request_id);
-                        self.debug_snapshot.last_error = Some(error.clone());
-                        self.show_toast(ToastLevel::Error, error);
+                        self.reject_debug(request_id, message);
+                    } else if let Err(error) = self.probe_worker.debug(request_id, command) {
+                        self.reject_debug(request_id, error);
                     }
                 }
                 PluginAction::Toast { level, message } => {
@@ -253,5 +275,26 @@ mod tests {
         app.handle_plugin_actions(actions);
         assert_eq!(app.session.slot_count, 0);
         assert_eq!(demand(&app), None);
+    }
+
+    #[test]
+    fn local_debug_rejections_do_not_forge_worker_acknowledgements() {
+        let mut app = MemRW3App::new_for_test();
+        app.debug_snapshot.last_handled_request_id = Some(9);
+        for state in [
+            ConnectionState::StoppingAcquisition,
+            ConnectionState::Flashing {
+                file_name: "test".into(),
+                rebuild_slots: false,
+            },
+        ] {
+            app.session.connection = state;
+            app.handle_plugin_actions(vec![PluginAction::Debug {
+                request_id: 10,
+                command: crate::model::DebugCommand::Halt,
+            }]);
+            assert_eq!(app.debug_snapshot.last_handled_request_id, Some(9));
+            assert!(app.debug_snapshot.last_error.is_none());
+        }
     }
 }

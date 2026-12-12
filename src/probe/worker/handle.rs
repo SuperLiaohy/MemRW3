@@ -47,6 +47,23 @@ impl ProbeWorkerHandle {
         }
     }
 
+    pub fn dispatch(&self) -> crate::automation::Dispatch {
+        let tx = self.command_sender.clone();
+        Box::new(move |job, work| {
+            let _ = tx.send(ProbeCommand::Automate(job, Box::new(work)));
+        })
+    }
+    pub fn stop_acquisition(
+        &self,
+        handoff: Option<crate::automation::Handoff>,
+        was_requested: bool,
+    ) -> Result<(), String> {
+        self.send(ProbeCommand::StopAcquisition {
+            handoff,
+            was_requested,
+        })
+    }
+
     pub fn list_probes(&self) -> Result<(), String> {
         self.send(ProbeCommand::ListProbes)
     }
@@ -81,6 +98,9 @@ impl ProbeWorkerHandle {
     }
 
     pub fn write_variable(&mut self, variable: &PooledVariable, value: u64) -> Result<u64, String> {
+        if variable.unresolved {
+            return Err("Unresolved variable".into());
+        }
         self.write_value(variable.address, variable.size, value, WriteKind::Variable)
     }
 

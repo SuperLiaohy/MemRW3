@@ -1,7 +1,10 @@
+mod automation;
 mod breakpoints;
+use crate::automation::{Controller, Handoff, Job, Work};
 mod code;
 mod debug;
 mod handle;
+mod inspect_memory;
 pub use handle::ProbeWorkerHandle;
 mod snapshot;
 mod source_index;
@@ -120,7 +123,9 @@ impl StepInterruptState {
 fn interrupt_kind_for_command(command: &ProbeCommand) -> Option<StepInterruptKind> {
     match command {
         ProbeCommand::Reset => Some(StepInterruptKind::Reset),
-        ProbeCommand::Disconnect => Some(StepInterruptKind::Stop),
+        ProbeCommand::Disconnect | ProbeCommand::StopAcquisition { .. } => {
+            Some(StepInterruptKind::Stop)
+        }
         ProbeCommand::Debug {
             command: DebugCommand::Interrupt | DebugCommand::Halt,
             ..
@@ -135,6 +140,11 @@ fn interrupt_kind_for_command(command: &ProbeCommand) -> Option<StepInterruptKin
 }
 
 enum ProbeCommand {
+    StopAcquisition {
+        handoff: Option<Handoff>,
+        was_requested: bool,
+    },
+    Automate(Job, Box<Work>),
     ListProbes,
     Connect(ProbeSettings),
     Disconnect,
@@ -174,10 +184,16 @@ pub enum WriteKind {
 }
 
 pub enum ProbeEvent {
+    AcquisitionStopped,
+    ImageChanged {
+        generation: u64,
+        path: String,
+        model: Option<Box<crate::dwarf::model::DwarfModel>>,
+    },
     ProbesListed(Vec<ProbeDescriptor>),
     ConnectFinished {
         settings: ProbeSettings,
-        result: Result<(), String>,
+        result: Result<crate::model::TargetMemory, String>,
     },
     Disconnected,
     ResetFinished(Result<(), String>),
@@ -210,6 +226,7 @@ struct ProbeWorkerIo {
 }
 
 enum ConnectedExit {
+    Automate(Job, Box<Work>),
     ReacquireCore,
     Disconnect,
     Reconnect(ProbeSettings),
@@ -228,7 +245,17 @@ enum DisconnectedExit {
     Shutdown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DebugMode {
+    Off,
+    Acquisition,
+    Independent,
+}
+
 struct ProbeWorker {
+    observer: std::sync::Weak<Controller>,
+    remote_image: Option<(crate::dwarf::model::DwarfModel, Vec<std::ops::Range<u64>>)>,
+    verified_digest: Option<String>,
     probe: ProbeSession,
     acquisition: Arc<Acquisition>,
     command_receiver: Receiver<ProbeCommand>,
@@ -242,7 +269,7 @@ struct ProbeWorker {
     program_path: Option<String>,
     source_index: SourceIndex,
     target_state: TargetState,
-    debug_active: bool,
+    debug_mode: DebugMode,
     debug_settings: DebugSettings,
     instruction_set: Option<TargetIsa>,
     debug_revision: u64,
@@ -280,6 +307,9 @@ impl ProbeWorker {
             step_interrupt,
         } = io;
         Self {
+            observer: Default::default(),
+            remote_image: None,
+            verified_digest: None,
             probe: ProbeSession::default(),
             acquisition,
             command_receiver,
@@ -293,7 +323,7 @@ impl ProbeWorker {
             program_path: None,
             source_index: SourceIndex::default(),
             target_state: TargetState::Disconnected,
-            debug_active: false,
+            debug_mode: DebugMode::Off,
             debug_settings: DebugSettings::default(),
             instruction_set: None,
             debug_revision: 0,
@@ -337,9 +367,10 @@ impl ProbeWorker {
                                 ConnectedExit::Disconnect
                                 | ConnectedExit::Reconnect(_)
                                 | ConnectedExit::Shutdown => {
-                                    self.cleanup_before_disconnect(Some(&mut core));
+                                    self.cleanup_before_disconnect(&mut core);
                                 }
                                 ConnectedExit::ReacquireCore
+                                | ConnectedExit::Automate(..)
                                 | ConnectedExit::Flash { .. }
                                 | ConnectedExit::LinkLost(_) => {}
                             }
@@ -358,7 +389,14 @@ impl ProbeWorker {
                     }
                     CoreLoopOutcome::Exit(ConnectedExit::Reconnect(request)) => {
                         session = None;
+                        self.clear_connection();
                         self.handle_connect(&mut session, request);
+                    }
+                    CoreLoopOutcome::Exit(ConnectedExit::Automate(job, work)) => {
+                        if let Some(session) = session.as_mut() {
+                            let outcome = self.automate(session, &job, *work);
+                            job.finish(outcome);
+                        }
                     }
                     CoreLoopOutcome::Exit(ConnectedExit::Flash { path }) => {
                         if let Some(active_session) = session.as_mut() {
@@ -428,6 +466,13 @@ impl ProbeWorker {
             self.step_interrupt.ack(kind);
         }
         match command {
+            ProbeCommand::StopAcquisition { handoff, .. } => {
+                if let Some(handoff) = handoff {
+                    handoff.disconnected();
+                }
+                self.emit(ProbeEvent::Disconnected);
+            }
+            ProbeCommand::Automate(job, _) => job.finish(Err("disconnected")),
             ProbeCommand::ListProbes => {
                 self.emit(ProbeEvent::ProbesListed(ProbeSession::list_probes()));
             }
@@ -508,7 +553,9 @@ impl ProbeWorker {
                 }
             }
 
-            if self.debug_active && self.last_status_poll.elapsed() >= Duration::from_millis(50) {
+            if self.debug_mode != DebugMode::Off
+                && self.last_status_poll.elapsed() >= Duration::from_millis(50)
+            {
                 self.last_status_poll = Instant::now();
                 if let Err(error) = self.poll_target_status(core) {
                     if self.record_link_failure(&error) {
@@ -595,7 +642,7 @@ impl ProbeWorker {
             if wait.is_zero() {
                 continue;
             }
-            if self.debug_active {
+            if self.debug_mode != DebugMode::Off {
                 wait = wait
                     .min(Duration::from_millis(50).saturating_sub(self.last_status_poll.elapsed()));
             }
@@ -621,6 +668,16 @@ impl ProbeWorker {
             self.step_interrupt.ack(kind);
         }
         match command {
+            ProbeCommand::StopAcquisition {
+                handoff,
+                was_requested,
+            } => {
+                self.end_sampling(Some(core), handoff, was_requested);
+                self.emit(ProbeEvent::AcquisitionStopped);
+            }
+            ProbeCommand::Automate(job, work) => {
+                return ConnectedCommandControl::Exit(ConnectedExit::Automate(job, work));
+            }
             ProbeCommand::ListProbes => {
                 self.emit(ProbeEvent::ProbesListed(ProbeSession::list_probes()));
             }
@@ -632,23 +689,22 @@ impl ProbeWorker {
             }
             ProbeCommand::Reset => {
                 self.last_step_method = None;
-                self.clear_temporary_breakpoint(Some(core));
-                let result = core.reset().map_err(|error| format!("复位失败: {error}"));
+                let result = self
+                    .disarm_breakpoints(Some(core))
+                    .and_then(|()| core.reset().map_err(|error| format!("复位失败: {error}")));
                 if result.is_ok() {
                     self.target_state = TargetState::Unknown;
                     self.invalidate_halted_data();
-                    if self.debug_active {
-                        self.reconcile_breakpoints(Some(core));
-                    }
                     self.acquisition.resume();
-                    self.publish_debug(None);
                 }
+                self.reconcile_breakpoints(Some(core));
+                self.publish_debug(None);
                 self.emit(ProbeEvent::ResetFinished(result));
             }
             ProbeCommand::Flash { path } => {
                 if self.acquisition.is_requested() {
                     self.emit(ProbeEvent::FlashFinished(Err(
-                        "烧录固件前请先暂停采集".into()
+                        "烧录固件前请先停止采集".into()
                     )));
                     return ConnectedCommandControl::Continue;
                 }
@@ -657,7 +713,11 @@ impl ProbeWorker {
                     self.emit(ProbeEvent::FlashFinished(Err(error)));
                     return ConnectedCommandControl::Continue;
                 }
-                self.clear_temporary_breakpoint(Some(core));
+                if let Err(error) = self.debug_stop(Some(core)) {
+                    self.publish_debug(None);
+                    self.emit(ProbeEvent::FlashFinished(Err(error)));
+                    return ConnectedCommandControl::Continue;
+                }
                 return ConnectedCommandControl::Exit(ConnectedExit::Flash { path });
             }
             ProbeCommand::ConfigureSlots(plan) => self.probe.set_acq_plan(plan),
@@ -711,7 +771,7 @@ impl ProbeWorker {
 
     fn handle_connect(&mut self, session: &mut Option<Session>, request: ProbeSettings) -> bool {
         self.last_step_method = None;
-        self.debug_active = false;
+        self.debug_mode = DebugMode::Off;
         self.instruction_set = None;
         self.breakpoint_capacity = None;
         self.temporary_breakpoint = None;
@@ -725,8 +785,9 @@ impl ProbeWorker {
                     .ok()
                     .and_then(|mut core| core.instruction_set().ok())
                     .map(TargetIsa::from);
+                let memory = super::adapter::target_memory(new_session.target());
                 *session = Some(new_session);
-                Ok(())
+                Ok(memory)
             }
             Err(error) => {
                 *session = None;
@@ -742,6 +803,8 @@ impl ProbeWorker {
             TargetState::Disconnected
         };
         if connected {
+            // Keep the offline display until a new target actually connects.
+            self.forget_remote_image();
             self.reconcile_breakpoints(None);
         }
         self.publish_debug(None);
@@ -754,25 +817,56 @@ impl ProbeWorker {
 
     fn handle_flash(&mut self, session: &mut Session, path: &std::path::Path) {
         self.last_step_method = None;
-        self.hw_breakpoints.clear_offline();
+        self.forget_remote_image();
         let result = ProbeSession::flash_firmware(session, path);
         self.target_state = TargetState::Unknown;
         self.invalidate_halted_data();
-        if self.debug_active {
-            if let Ok(mut core) = session.core(0) {
-                self.reconcile_breakpoints(Some(&mut core));
-            }
-        }
         self.publish_debug(None);
         self.emit(ProbeEvent::FlashFinished(result));
     }
 
-    fn cleanup_before_disconnect(&mut self, mut core: Option<&mut probe_rs::Core<'_>>) {
-        self.clear_temporary_breakpoint(core.as_deref_mut());
-        self.clear_installed_breakpoints(core.as_deref_mut());
-        if let Some(active_core) = core {
-            self.hw_breakpoints.release_all_best_effort(active_core);
+    fn cleanup_before_disconnect(&mut self, core: &mut probe_rs::Core<'_>) {
+        if let Err(error) = self.disarm_breakpoints(Some(core)) {
+            self.publish_debug_error(None, error);
         }
+    }
+
+    fn forget_remote_image(&mut self) {
+        if let Some(c) = self.observer.upgrade() {
+            c.invalidate_image();
+        }
+        if self.remote_image.is_some() {
+            let generation = self.begin_image_change();
+            self.emit(ProbeEvent::ImageChanged {
+                generation,
+                path: String::new(),
+                model: None,
+            });
+        }
+    }
+
+    fn begin_image_change(&mut self) -> u64 {
+        self.probe.set_acq_plan(AcqPlan::default());
+        self.debug_mode = DebugMode::Off;
+        self.breakpoint_capacity = None;
+        self.target_state = TargetState::Unknown;
+        let generation = self.program_generation.wrapping_add(1).max(1);
+        self.clear_program_data(generation);
+        generation
+    }
+
+    fn clear_program_data(&mut self, generation: u64) {
+        self.last_step_method = None;
+        self.verified_digest = None;
+        self.remote_image = None;
+        self.debug_info = None;
+        self.program_generation = generation;
+        self.program_path = None;
+        self.source_index = SourceIndex::default();
+        self.program_code = None;
+        self.latest_instructions.clear();
+        self.stop_id = self.stop_id.wrapping_add(1);
+        self.invalidate_halted_data();
     }
 
     fn finish_disconnect(&mut self) {
@@ -781,11 +875,15 @@ impl ProbeWorker {
     }
 
     fn clear_connection(&mut self) {
-        self.last_step_method = None;
+        if let Some(c) = std::mem::take(&mut self.observer).upgrade() {
+            c.disconnected();
+        }
         self.acquisition.stop();
+        self.verified_digest = None;
+        self.last_step_method = None;
         self.temporary_breakpoint = None;
         self.hw_breakpoints.clear_offline();
-        self.debug_active = false;
+        self.debug_mode = DebugMode::Off;
         self.instruction_set = None;
         self.target_state = TargetState::Disconnected;
         self.invalidate_halted_data();
@@ -818,28 +916,46 @@ impl ProbeWorker {
         reset_debug: bool,
         mut core: Option<&mut probe_rs::Core<'_>>,
     ) {
-        // Restoring a project must not acknowledge a plugin's pending debug request.
+        let cleanup =
+            if self.debug_mode == DebugMode::Independent && !self.acquisition.is_requested() {
+                self.debug_stop(core.as_deref_mut())
+            } else {
+                self.disarm_breakpoints(core.as_deref_mut())
+            };
+        self.clear_program_data(generation);
+        if let Some(c) = self.observer.upgrade() {
+            c.invalidate_image();
+        }
+        if let Err(error) = cleanup {
+            self.debug_mode = DebugMode::Off;
+            self.breakpoint_capacity = None;
+            self.publish_debug(None);
+            self.emit(ProbeEvent::ProgramLoaded {
+                generation,
+                result: Err(error),
+            });
+            return;
+        }
         if reset_debug {
             self.last_handled_request_id = None;
             self.debug_settings = DebugSettings::default();
-            let _ = self.replace_breakpoints(Vec::new(), core.as_deref_mut());
+            self.breakpoints.clear();
         }
-        match path {
-            Some(path) => self.handle_load_program(path, generation, core),
-            None => self.handle_clear_program(generation, core),
-        }
+        let result = match path {
+            Some(path) => self.load_program(path, core.as_deref_mut()),
+            None => Ok(()),
+        };
+        self.reconcile_breakpoints(core);
+        self.publish_debug(None);
+        self.emit(ProbeEvent::ProgramLoaded { generation, result });
     }
 
-    fn handle_load_program(
+    fn load_program(
         &mut self,
         path: &std::path::Path,
-        generation: u64,
-        mut core: Option<&mut probe_rs::Core<'_>>,
-    ) {
-        self.last_step_method = None;
-        self.clear_temporary_breakpoint(core.as_deref_mut());
-        self.clear_installed_breakpoints(core.as_deref_mut());
-
+        core: Option<&mut probe_rs::Core<'_>>,
+    ) -> Result<(), String> {
+        self.program_path = Some(path.display().to_string());
         let mut warnings = Vec::new();
         let source_index =
             match crate::dwarf::extract::load_source_index(path.to_string_lossy().as_ref()) {
@@ -856,19 +972,13 @@ impl ProbeWorker {
                 None
             }
         };
-        let runtime_isa = core
-            .as_deref_mut()
-            .and_then(|active_core| active_core.instruction_set().ok());
+        let runtime_isa = core.and_then(|active_core| active_core.instruction_set().ok());
 
-        let result = match DebugInfo::from_file(path) {
+        match DebugInfo::from_file(path) {
             Ok(debug_info) => {
                 self.debug_info = Some(debug_info);
-                self.program_generation = generation;
-                self.program_path = Some(path.display().to_string());
                 self.source_index = SourceIndex::from_debug_index(source_index);
                 self.program_code = program_code;
-                self.stop_id = self.stop_id.wrapping_add(1);
-                self.invalidate_halted_data();
                 self.latest_debug_warnings = warnings;
                 self.latest_instructions = self
                     .program_code
@@ -882,42 +992,9 @@ impl ProbeWorker {
                         .ok()
                     })
                     .unwrap_or_default();
-                self.reconcile_breakpoints(core);
                 Ok(())
             }
-            Err(error) => {
-                self.debug_info = None;
-                self.program_generation = generation;
-                self.program_path = Some(path.display().to_string());
-                self.source_index = SourceIndex::default();
-                self.program_code = None;
-                self.latest_instructions.clear();
-                self.stop_id = self.stop_id.wrapping_add(1);
-                self.invalidate_halted_data();
-                Err(format!("加载调试信息失败: {error}"))
-            }
-        };
-        self.publish_debug(None);
-        self.emit(ProbeEvent::ProgramLoaded { generation, result });
-    }
-
-    fn handle_clear_program(&mut self, generation: u64, mut core: Option<&mut probe_rs::Core<'_>>) {
-        self.last_step_method = None;
-        self.clear_temporary_breakpoint(core.as_deref_mut());
-        self.clear_installed_breakpoints(core.as_deref_mut());
-        self.debug_info = None;
-        self.program_generation = generation;
-        self.program_path = None;
-        self.source_index = SourceIndex::default();
-        self.program_code = None;
-        self.latest_instructions.clear();
-        self.stop_id = self.stop_id.wrapping_add(1);
-        self.invalidate_halted_data();
-        self.reconcile_breakpoints(core);
-        self.publish_debug(None);
-        self.emit(ProbeEvent::ProgramLoaded {
-            generation,
-            result: Ok(()),
-        });
+            Err(error) => Err(format!("加载调试信息失败: {error}")),
+        }
     }
 }

@@ -22,26 +22,20 @@ impl ProbeWorker {
                 | DebugCommand::WriteVariable { .. }
                 | DebugCommand::Refresh
         );
-        if requires_active && !self.debug_active {
+        if requires_active && self.debug_mode == DebugMode::Off {
             self.last_handled_request_id = Some(request_id);
-            self.debug_revision = self.debug_revision.wrapping_add(1);
-            let mut snapshot = self.build_snapshot();
-            snapshot.last_error = Some("请先启动 DebugPlugin".to_owned());
-            self.emit(ProbeEvent::DebugUpdated {
-                request_id: Some(request_id),
-                snapshot: Box::new(snapshot),
-            });
+            self.publish_debug_error(Some(request_id), "请先启动 DebugPlugin".to_owned());
             return;
         }
-        if requires_active && !self.acquisition.is_requested() {
+        if requires_active
+            && self.debug_mode == DebugMode::Acquisition
+            && !self.acquisition.is_requested()
+        {
             self.last_handled_request_id = Some(request_id);
-            self.debug_revision = self.debug_revision.wrapping_add(1);
-            let mut snapshot = self.build_snapshot();
-            snapshot.last_error = Some("全局采集已停止，Debug 命令已拒绝".to_owned());
-            self.emit(ProbeEvent::DebugUpdated {
-                request_id: Some(request_id),
-                snapshot: Box::new(snapshot),
-            });
+            self.publish_debug_error(
+                Some(request_id),
+                "全局采集已停止，Debug 命令已拒绝".to_owned(),
+            );
             return;
         }
         self.latest_inline_disassembly = None;
@@ -148,22 +142,16 @@ impl ProbeWorker {
 
         self.last_handled_request_id = Some(request_id);
         if let Err(error) = result {
-            self.debug_revision = self.debug_revision.wrapping_add(1);
-            let mut snapshot = self.build_snapshot();
-            snapshot.last_error = Some(error);
-            self.emit(ProbeEvent::DebugUpdated {
-                request_id: Some(request_id),
-                snapshot: Box::new(snapshot),
-            });
+            self.publish_debug_error(Some(request_id), error);
         } else {
             self.publish_debug(Some(request_id));
         }
     }
 
-    fn sync_acquisition_with_target(&self) {
+    pub(super) fn sync_acquisition_with_target(&self) {
         if matches!(
             self.target_state,
-            TargetState::Running | TargetState::Sleeping
+            TargetState::Running | TargetState::Sleeping | TargetState::Unknown
         ) {
             self.acquisition.resume();
         } else {
@@ -177,14 +165,14 @@ impl ProbeWorker {
         mode: DebugStartMode,
     ) -> Result<(), String> {
         self.last_step_method = None;
-        if self.debug_active {
+        if self.debug_mode != DebugMode::Off {
             return Ok(());
         }
         if !self.acquisition.is_requested() {
             return Err("请先点击全局“开始”，再启动 DebugPlugin".to_owned());
         }
 
-        self.clear_temporary_breakpoint(Some(core));
+        self.disarm_breakpoints(Some(core))?;
         let (status, known_pc) = match mode {
             DebugStartMode::Attach => {
                 let status = core
@@ -213,18 +201,13 @@ impl ProbeWorker {
         self.instruction_set = core.instruction_set().ok().map(TargetIsa::from);
         self.breakpoint_capacity = core.available_breakpoint_units().ok();
         self.target_state = target_state(status);
-        self.debug_active = true;
+        self.debug_mode = DebugMode::Acquisition;
+        self.sync_acquisition_with_target();
         self.reconcile_breakpoints(Some(core));
         if self.target_state.is_halted() {
-            self.acquisition.suspend();
             self.stop_id = self.stop_id.wrapping_add(1);
             if let Err(error) = self.refresh_halted_data_at(core, known_pc) {
-                // Roll back debug_active if initial halted snapshot failed so
-                // the worker does not remain half-started.
-                self.clear_installed_breakpoints(Some(core));
-                self.debug_active = false;
-                self.breakpoint_capacity = None;
-                self.invalidate_halted_data();
+                self.debug_stop(Some(core))?;
                 return Err(error);
             }
         } else {
@@ -233,31 +216,54 @@ impl ProbeWorker {
         Ok(())
     }
 
+    /// A FIFO barrier: the GUI stopped requesting samples before sending it.
+    /// Only an already independent halt with no GUI sampling may survive a transfer.
+    pub(super) fn end_sampling(
+        &mut self,
+        core: Option<&mut probe_rs::Core<'_>>,
+        handoff: Option<Handoff>,
+        was_requested: bool,
+    ) {
+        let preserve = handoff.is_some()
+            && !was_requested
+            && self.debug_mode == DebugMode::Independent
+            && self.temporary_breakpoint.is_none();
+        if !preserve && let Err(error) = self.debug_stop(core) {
+            self.publish_debug_error(None, error);
+            return; // The uncompleted handoff faults the controller.
+        }
+        self.publish_debug(None);
+        if let Some(transfer) = handoff {
+            self.observer = transfer.complete(self.build_snapshot(), self.verified_digest.clone());
+        }
+    }
+
     pub(super) fn debug_stop(
         &mut self,
         mut core: Option<&mut probe_rs::Core<'_>>,
     ) -> Result<(), String> {
-        self.last_step_method = None;
-        if !self.debug_active {
+        if self.debug_mode == DebugMode::Off
+            && self.temporary_breakpoint.is_none()
+            && self.hw_breakpoints.is_empty()
+        {
             return Ok(());
         }
-        self.clear_temporary_breakpoint(core.as_deref_mut());
-        self.clear_installed_breakpoints(core.as_deref_mut());
-        self.debug_active = false;
+        self.last_step_method = None;
+        let cleanup = self.disarm_breakpoints(core.as_deref_mut());
+        self.debug_mode = DebugMode::Off;
         self.breakpoint_capacity = None;
         self.invalidate_halted_data();
-        if let Some(active_core) = core.as_deref_mut() {
-            // Refresh actual core state on stop instead of leaving a stale
-            // Halted state that blocks acquisition after DebugPlugin stops.
-            self.target_state = active_core
+        self.target_state = if let Some(active_core) = core {
+            active_core
                 .status()
                 .map(target_state)
-                .unwrap_or(TargetState::Unknown);
+                .unwrap_or(TargetState::Unknown)
         } else {
-            self.target_state = TargetState::Disconnected;
-        }
-        self.reconcile_breakpoints(core);
-        Ok(())
+            TargetState::Disconnected
+        };
+        self.sync_acquisition_with_target();
+        self.reconcile_breakpoints(None);
+        cleanup
     }
 
     pub(super) fn debug_halt(&mut self, core: &mut probe_rs::Core<'_>) -> Result<(), String> {
@@ -272,7 +278,7 @@ impl ProbeWorker {
             return Err(format!("暂停命令完成后目标状态异常：{new_state:?}"));
         }
         self.acquisition.suspend();
-        self.clear_temporary_breakpoint(Some(core));
+        self.clear_temporary_breakpoint(core)?;
         self.target_state = new_state;
         self.stop_id = self.stop_id.wrapping_add(1);
         self.refresh_halted_data_at(core, Some(info.pc))
@@ -292,7 +298,7 @@ impl ProbeWorker {
                 .map_err(|error| format!("打断步进时暂停目标失败: {error}"))?
                 .pc
         };
-        self.clear_temporary_breakpoint(Some(core));
+        self.clear_temporary_breakpoint(core)?;
         self.acquisition.suspend();
         self.target_state = TargetState::Halted {
             reason: ModelHaltReason::UserInterrupt,
@@ -306,6 +312,7 @@ impl ProbeWorker {
         if !self.target_state.is_halted() {
             return Err("目标未处于暂停状态".to_owned());
         }
+        self.clear_temporary_breakpoint(core)?;
         core.run()
             .map_err(|error| format!("继续运行失败: {error}"))?;
         let status = core
@@ -332,7 +339,7 @@ impl ProbeWorker {
         if !self.target_state.is_halted() {
             return Err("运行到光标前必须先暂停目标".to_owned());
         }
-        self.clear_temporary_breakpoint(Some(core));
+        self.clear_temporary_breakpoint(core)?;
         let resolution = self.resolve_code_location(location, false)?;
         let address = resolution.address;
         self.hw_breakpoints
@@ -347,14 +354,14 @@ impl ProbeWorker {
         let status = match run_result {
             Ok(status) => status,
             Err(error) => {
-                self.clear_temporary_breakpoint(Some(core));
+                self.clear_temporary_breakpoint(core)?;
                 return Err(format!("运行到光标失败: {error}"));
             }
         };
         self.target_state = target_state(status);
         if self.target_state.is_halted() {
             self.acquisition.suspend();
-            self.clear_temporary_breakpoint(Some(core));
+            self.clear_temporary_breakpoint(core)?;
             self.stop_id = self.stop_id.wrapping_add(1);
             self.refresh_halted_data(core)
         } else {
@@ -454,6 +461,7 @@ impl ProbeWorker {
         if !self.target_state.is_halted() {
             return Err("单步前必须先暂停目标".to_owned());
         }
+        self.clear_temporary_breakpoint(core)?;
         let runtime_isa = core.instruction_set().ok();
         let target_isa = runtime_isa.map(TargetIsa::from).or(self.instruction_set);
         let origin_pc = core
@@ -525,10 +533,14 @@ impl ProbeWorker {
                         program_code: self.program_code.as_ref(),
                         step_out_target,
                         force_mask_primask: self.debug_settings.force_mask_primask,
+                        step_breakpoint: &mut self.temporary_breakpoint,
                     },
                     &mut step_method,
                 )
             })();
+            if let Some(address) = self.temporary_breakpoint {
+                self.hw_breakpoints.track_installed(address);
+            }
             self.last_step_method = Some(step_method);
             let restore_breakpoints = self.restore_user_breakpoints(core, &installed_breakpoints);
             match (step_result, restore_breakpoints) {
@@ -615,7 +627,7 @@ impl ProbeWorker {
         match observed {
             Ok(status) => {
                 self.target_state = target_state(status);
-                self.acquisition.suspend();
+                self.sync_acquisition_with_target();
                 if status.is_halted() {
                     self.stop_id = self.stop_id.wrapping_add(1);
                     if let Err(refresh_error) = self.refresh_halted_data(core) {
@@ -642,12 +654,11 @@ impl ProbeWorker {
         let mut cleared = Vec::new();
         for address in &addresses {
             if let Err(error) = core.clear_hw_breakpoint(*address) {
-                for cleared_address in &cleared {
-                    let _ = core.set_hw_breakpoint(*cleared_address);
-                }
-                return Err(format!(
-                    "源码步进前暂时卸载用户断点 0x{address:08X} 失败: {error}"
-                ));
+                let message = format!("源码步进前暂时卸载用户断点 0x{address:08X} 失败: {error}");
+                return Err(match self.restore_user_breakpoints(core, &cleared) {
+                    Ok(()) => message,
+                    Err(restore) => format!("{message}；{restore}"),
+                });
             }
             cleared.push(*address);
         }
@@ -661,9 +672,16 @@ impl ProbeWorker {
     ) -> Result<(), String> {
         let mut errors = Vec::new();
         for address in addresses {
+            if self.temporary_breakpoint == Some(*address) {
+                // A failed step comparator removal still covers this user address.
+                continue;
+            }
             if let Err(error) = core.set_hw_breakpoint(*address) {
                 errors.push(format!("0x{address:08X}: {error}"));
                 self.hw_breakpoints.remove_address_tracking(*address);
+                if self.temporary_breakpoint == Some(*address) {
+                    self.temporary_breakpoint = None;
+                }
                 for breakpoint in self.breakpoints.values_mut() {
                     if breakpoint.address == Some(*address) {
                         breakpoint.verified = false;

@@ -13,8 +13,8 @@ impl MemRW3App {
         }
         if self.session.acquisition.is_requested() {
             return Err(tr!(
-                "烧录固件前请先暂停采集",
-                "Pause acquisition before flashing firmware"
+                "烧录固件前请先停止采集",
+                "Stop acquisition before flashing firmware"
             )
             .to_owned());
         }
@@ -24,13 +24,7 @@ impl MemRW3App {
             .unwrap_or("firmware")
             .to_owned();
         self.probe_worker.flash(path)?;
-        self.session.timer_was_started = false;
-        self.reset_plugin_data();
-        for variable in self.session.pool.iter() {
-            variable.discard_stream();
-            variable.clear_latest();
-        }
-
+        self.reset_sampling_data();
         self.session.connection = ConnectionState::Flashing {
             file_name,
             rebuild_slots: false,

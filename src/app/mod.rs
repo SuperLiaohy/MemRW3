@@ -4,6 +4,7 @@ mod config;
 mod control;
 mod flash;
 mod fonts;
+mod mcp;
 mod probe;
 mod program;
 mod shell;
@@ -27,6 +28,11 @@ pub struct MemRW3App {
     control_bar: ui::ControlBar,
     variable_tree: VariableTreePanel,
     plugins: Vec<Box<dyn MemRWPlugin>>,
+    target_memory: crate::model::TargetMemory,
+    mcp: ui::mcp::Panel,
+    mcp_app_token: std::sync::OnceLock<String>,
+    server: Option<crate::mcp::Server>,
+    closing_mcp: bool,
     probe_worker: ProbeWorkerHandle,
     toasts: egui_notify::Toasts,
     frame_data: FrameData,
@@ -70,6 +76,11 @@ impl MemRW3App {
             control_bar: ui::ControlBar::default(),
             variable_tree: VariableTreePanel::new(Default::default()),
             plugins: Self::default_plugins(),
+            target_memory: Default::default(),
+            mcp: Default::default(),
+            mcp_app_token: Default::default(),
+            server: None,
+            closing_mcp: false,
             probe_worker,
             toasts: egui_notify::Toasts::default().with_anchor(egui_notify::Anchor::BottomRight),
             frame_data: FrameData::default(),

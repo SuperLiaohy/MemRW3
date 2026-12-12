@@ -6,7 +6,15 @@ use crate::ui::plugin::ToastLevel;
 use std::time::Duration;
 
 impl MemRW3App {
-    pub(super) fn reset_plugin_data(&mut self) {
+    pub(super) fn reset_sampling_data(&mut self) {
+        self.session.timer_was_started = false;
+        self.frame_data.clear();
+        self.pending_stream_clear_vars.clear();
+        self.register_data.clear_results();
+        for variable in self.session.pool.iter() {
+            variable.discard_stream();
+            variable.clear_latest();
+        }
         for plugin in &mut self.plugins {
             plugin.reset_data();
         }
@@ -20,18 +28,40 @@ impl MemRW3App {
         }
     }
 
-    pub(super) fn set_acquisition_running(&mut self, running: bool) {
-        if !running {
-            self.session.acquisition.stop();
-            return;
-        }
-        if self.session.connection != ConnectionState::Connected
-            || self.session.acquisition.is_running()
-        {
-            return;
-        }
+    /// Finish local resources even if the worker already stopped the atomic
+    /// stream on link loss. Keep the last displayed data until a new epoch.
+    pub(super) fn finish_acquisition(&mut self) -> bool {
+        let was_requested = self.session.acquisition.stop();
+        self.session.reset_sampling_rate();
+        let actions = self
+            .plugins
+            .iter_mut()
+            .flat_map(|plugin| plugin.on_acquisition_stopped())
+            .collect();
+        self.handle_plugin_actions(actions);
+        was_requested
+    }
 
-        if self.debug_snapshot.target_state.is_halted() || !self.rebuild_slots() {
+    pub(super) fn stop_acquisition(
+        &mut self,
+        transfer: Option<crate::automation::Handoff>,
+    ) -> Result<(), String> {
+        if self.session.connection != ConnectionState::Connected {
+            return Err(tr!("设备未就绪。", "Target is not ready.").into());
+        }
+        let was_requested = self.finish_acquisition();
+        self.probe_worker
+            .stop_acquisition(transfer, was_requested)?;
+        self.session.connection = ConnectionState::StoppingAcquisition;
+        Ok(())
+    }
+
+    pub(super) fn start_acquisition(&mut self) {
+        if self.session.connection != ConnectionState::Connected
+            || self.session.acquisition.is_requested()
+            || self.mcp_blocks_gui()
+            || !self.rebuild_slots()
+        {
             return;
         }
         if !self.session.timer_was_started {
@@ -53,7 +83,10 @@ impl MemRW3App {
                 }
             }
         }
-        self.session.acquisition.start(self.debug_snapshot.target_state.is_halted());
+        self.session.reset_sampling_rate();
+        self.session
+            .acquisition
+            .start(self.debug_snapshot.target_state.is_halted());
     }
 
     pub(super) fn clear_stream_buffers(&mut self, var_ids: &[usize]) {
@@ -82,7 +115,7 @@ impl MemRW3App {
         for samples in self.frame_data.values_mut() {
             samples.clear();
         }
-        if self.session.acquisition.is_running() {
+        if self.session.acquisition.is_requested() {
             self.toasts
                 .success(tr!("采集计时器已归零", "Acquisition timer reset to 0s"))
                 .duration(Some(Duration::from_secs(2)));
@@ -163,7 +196,7 @@ mod tests {
             .push((2.1, [9; 8]));
 
         // Starting acquisition flushes any trailing samples before running begins.
-        app.set_acquisition_running(true);
+        app.start_acquisition();
         app.session
             .pool
             .get(var_id)
@@ -212,7 +245,7 @@ mod tests {
         assert!(drained.is_empty());
 
         // Next start re-arms the timer from 0s.
-        app.set_acquisition_running(true);
+        app.start_acquisition();
         assert!(app.session.timer_was_started);
     }
 }

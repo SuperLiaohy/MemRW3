@@ -13,6 +13,7 @@ impl eframe::App for MemRW3App {
         let _dialog_parent = ui::bind_native_dialog_parent(frame);
         self.system_theme_monitor.apply(ui.ctx());
         self.poll_probe_events();
+        self.mcp_panel(ui);
         if self.session.connection.is_flashing() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
@@ -45,7 +46,7 @@ impl eframe::App for MemRW3App {
         }
         let connected = self.session.connection.is_connected();
         let acquisition_requested = self.session.acquisition.is_requested();
-        let hardware_busy = self.session.connection.is_busy();
+        let hardware_busy = self.session.connection.is_busy() || self.mcp_blocks_gui();
         let mut update_actions = Vec::new();
         for plugin in &mut self.plugins {
             if self.dock.is_plugin_paused(plugin.id()) {
@@ -74,9 +75,10 @@ impl eframe::App for MemRW3App {
         let bs_open = self
             .variable_tree
             .is_open_in(ui.ctx().viewport_id(), self.dock.active_plugin_id());
-        let dialog_open = self.plugins.iter().any(|plugin| plugin.is_dialog_open());
-        let running = self.session.acquisition.is_running();
-        let interaction_enabled = !self.session.connection.is_flashing();
+        let dialog_open = self
+            .plugins
+            .iter()
+            .any(|plugin| !self.dock.is_plugin_paused(plugin.id()) && plugin.is_dialog_open());
 
         let colors = ui::theme::palette(ui);
         egui::Frame::NONE.fill(colors.app_bg).show(ui, |ui| {
@@ -110,12 +112,15 @@ impl eframe::App for MemRW3App {
             );
             right_ui.set_clip_rect(right_rect);
             right_ui.vertical(|ui| {
-                ui.add_enabled_ui(!bs_open && !dialog_open, |ui| {
+                ui.add_enabled_ui(self.mcp_blocks_gui() || (!bs_open && !dialog_open), |ui| {
                     self.show_controls(ui);
                 });
 
                 let dock_h = ui.available_height();
                 if dock_h > 0.0 {
+                    let running = self.session.acquisition.is_running();
+                    let interaction_enabled =
+                        !self.session.connection.is_busy() && !self.mcp_blocks_gui();
                     let timer_started = self.session.timer_was_started;
                     let pool = &mut self.session.pool;
                     let actions = ui::dock::show_active_plugin_content(
@@ -132,6 +137,8 @@ impl eframe::App for MemRW3App {
                 }
             });
 
+            let running = self.session.acquisition.is_running();
+            let interaction_enabled = !self.session.connection.is_busy() && !self.mcp_blocks_gui();
             let timer_started = self.session.timer_was_started;
             let pool = &mut self.session.pool;
             let popout_actions = ui::dock::show_plugin_popouts(
@@ -152,6 +159,7 @@ impl eframe::App for MemRW3App {
                 &mut self.plugins,
                 &mut self.session.pool,
                 &mut variable_tree_actions,
+                |id| interaction_enabled && !self.dock.is_plugin_paused(id),
             );
             self.handle_plugin_actions(variable_tree_actions);
             if let Some(plugin_id) = pop_in_plugin {

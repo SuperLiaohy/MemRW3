@@ -21,6 +21,7 @@ pub struct ControlBar {
 
 pub struct ControlBarView<'a> {
     pub probe: &'a ProbeSettings,
+    pub agent: Option<&'a crate::model::AgentStatus>,
     pub all_chips: &'a [ChipEntry],
     pub connected: bool,
     pub busy: bool,
@@ -34,6 +35,8 @@ pub struct ControlBarView<'a> {
 }
 
 pub enum ControlAction {
+    Mcp,
+    TakeOver,
     SetConnected(bool),
     RefreshProbes,
     ApplyProbeSettings(ProbeSettings),
@@ -132,16 +135,26 @@ impl ControlBar {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
-                    connect_button(ui, &view, &mut actions);
-                    run_control(ui, &view, &mut actions);
-                    settings_button(ui, &view, &mut self.probe_settings);
-                    toolbar_divider(ui);
-                    reset_button(ui, &view, &mut actions);
-                    flash_button(ui, &view, &mut actions);
-                    toolbar_divider(ui);
-                    delay_control(ui, &view, &mut actions);
-                    toolbar_divider(ui);
-                    config_buttons(ui, &view, &mut actions);
+                    let agent_active = view.agent.is_some_and(|s| s.state.owns_target());
+                    if !agent_active {
+                        connect_button(ui, &view, &mut actions);
+                        run_control(ui, &view, &mut actions);
+                        settings_button(ui, &view, &mut self.probe_settings);
+                        toolbar_divider(ui);
+                        reset_button(ui, &view, &mut actions);
+                        flash_button(ui, &view, &mut actions);
+                        toolbar_divider(ui);
+                        delay_control(ui, &view, &mut actions);
+                        toolbar_divider(ui);
+                        config_buttons(ui, &view, &mut actions);
+                    }
+                    let (open, take) = super::mcp::toolbar(ui, view.agent, &view.probe.chip_name);
+                    if take {
+                        actions.push(ControlAction::TakeOver);
+                    }
+                    if open {
+                        actions.push(ControlAction::Mcp);
+                    }
                     // 右侧固定区：置顶/语言/主题按钮始终贴住右边缘，状态文字向左伸缩，
                     // 这样切换语言导致文案宽度变化时按钮位置不会跳动。
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -149,8 +162,10 @@ impl ControlBar {
                         main_pin_button(ui, &mut self.always_on_top);
                         language_button(ui);
                         theme_button(ui);
-                        toolbar_divider(ui);
-                        sampling_status(ui, &view);
+                        if !agent_active && ui.available_width() > 175.0 {
+                            toolbar_divider(ui);
+                            sampling_status(ui, &view);
+                        }
                     });
                 });
             });
@@ -278,7 +293,11 @@ fn render_probe_settings_body(
             // --- 芯片搜索与列表部分 ---
             ui.horizontal(|ui| {
                 ui.label(tr!("MCU 型号:", "MCU:"));
-                ui.label(egui::RichText::new(&modal.edit_chip).strong());
+                if modal.edit_chip.is_empty() {
+                    ui.weak(tr!("请选择 MCU", "Select an MCU"));
+                } else {
+                    ui.strong(&modal.edit_chip);
+                }
             });
             ui.add_space(4.0);
 
@@ -482,7 +501,17 @@ fn render_probe_settings_body(
             ui.add_space(6.0);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tr!("确定", "OK")).clicked() {
+                if ui
+                    .add_enabled(
+                        !modal.edit_chip.trim().is_empty(),
+                        egui::Button::new(tr!("确定", "OK")),
+                    )
+                    .on_disabled_hover_text(tr!(
+                        "请在列表中选择 MCU",
+                        "Choose an MCU from the list"
+                    ))
+                    .clicked()
+                {
                     outcome.confirm = true;
                     outcome.close = true;
                 }
@@ -550,19 +579,23 @@ fn connect_button(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<Cont
         Lang::Zh => 46.0,
         Lang::En => 78.0,
     };
-    let enabled = !view.busy;
+    let missing_chip = !view.connected && view.probe.chip_name.trim().is_empty();
     let resp = ui
-        .add_enabled_ui(enabled, |ui| {
+        .add_enabled_ui(!view.busy && !missing_chip, |ui| {
             ui.add_sized(
                 [width, TOOLBAR_BUTTON_HEIGHT],
                 egui::Button::new(RichText::new(label).size(12.0)),
             )
         })
         .inner
-        .on_disabled_hover_text(tr!(
-            "连接操作或固件烧录进行中",
-            "Connection or firmware flash in progress"
-        ));
+        .on_disabled_hover_text(if missing_chip {
+            tr!("请先选择 MCU", "Select an MCU first")
+        } else {
+            tr!(
+                "连接操作或固件烧录进行中",
+                "Connection or firmware flash in progress"
+            )
+        });
     if resp.clicked() {
         actions.push(ControlAction::SetConnected(!view.connected));
     }
@@ -572,7 +605,7 @@ fn settings_button(ui: &mut Ui, view: &ControlBarView<'_>, modal: &mut ProbeSett
     let enabled = !view.connected && !view.busy;
     let chip = view.probe.chip_name.trim();
     let chip_short = if chip.is_empty() {
-        tr!("设置", "Settings").to_owned()
+        tr!("选择 MCU", "Select MCU").to_owned()
     } else if chip.chars().count() > 16 {
         let prefix: String = chip.chars().take(15).collect();
         format!("⚙ {prefix}…")
@@ -607,32 +640,20 @@ fn settings_button(ui: &mut Ui, view: &ControlBarView<'_>, modal: &mut ProbeSett
 fn run_control_button(
     ui: &mut Ui,
     connected: bool,
-    running: bool,
+    requested: bool,
     target_halted: bool,
     busy: bool,
 ) -> egui::Response {
-    let enabled = connected && !target_halted && !busy;
-    let label = if target_halted {
-        tr!("断点中", "Halted")
-    } else if !enabled {
-        tr!("▶ 开始", "▶ Start")
-    } else if running {
-        tr!("⏸ 暂停", "⏸ Pause")
+    let enabled = connected && !busy;
+    let label = if requested {
+        tr!("⏹ 停止", "⏹ Stop")
     } else {
         tr!("▶ 开始", "▶ Start")
     };
     let disabled_hint = if !connected {
         tr!("请先连接目标设备", "Connect to a target first")
-    } else if target_halted {
-        tr!(
-            "目标处于调试暂停态，请在 Debug 面板中继续运行",
-            "Target is halted in Debug; resume it from the Debug panel"
-        )
     } else {
-        tr!(
-            "连接操作或固件烧录进行中",
-            "Connection or firmware flash in progress"
-        )
+        tr!("设备正忙", "Device busy")
     };
     let width = match i18n::lang() {
         Lang::Zh => 64.0,
@@ -640,7 +661,7 @@ fn run_control_button(
     };
     if enabled {
         let colors = theme::palette(ui);
-        let status_color = if running {
+        let status_color = if requested {
             colors.success
         } else {
             colors.warning
@@ -651,6 +672,19 @@ fn run_control_button(
                 .fill(status_color)
                 .stroke(egui::Stroke::new(1.0_f32, status_color)),
         )
+        .on_hover_text(if requested {
+            tr!(
+                "结束采集并停止调试，保持 MCU 当前运行或停机状态",
+                "End sampling and debugging without changing the MCU state"
+            )
+        } else if target_halted {
+            tr!(
+                "MCU 已停机。开启采集后可在 Debug 面板附加并继续运行。",
+                "MCU halted. Enable sampling, then attach and resume from Debug."
+            )
+        } else {
+            tr!("开始采集", "Start sampling")
+        })
     } else {
         ui.add_enabled_ui(false, |ui| {
             ui.add_sized(
@@ -664,10 +698,15 @@ fn run_control_button(
 }
 
 fn run_control(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<ControlAction>) {
-    let resp = run_control_button(ui, view.connected, view.running, view.halted, view.busy);
+    let resp = run_control_button(
+        ui,
+        view.connected,
+        view.acquisition_requested,
+        view.halted,
+        view.busy,
+    );
     if resp.clicked() {
-        let new_running = !view.running;
-        actions.push(ControlAction::SetAcquisition(new_running));
+        actions.push(ControlAction::SetAcquisition(!view.acquisition_requested));
     }
 }
 
@@ -695,7 +734,7 @@ fn control_bar_appearance(
 }
 
 fn delay_control(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<ControlAction>) {
-    let enabled = !view.running;
+    let enabled = !view.acquisition_requested && !view.busy;
     ui.add_enabled_ui(enabled, |ui| {
         ui.label(
             RichText::new(tr!("延迟", "Delay"))
@@ -716,8 +755,8 @@ fn delay_control(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<Contr
                 "Extra delay after each full-speed round (0–10000 μs). Periodic-only sampling ignores this delay."
             ))
             .on_disabled_hover_text(tr!(
-                "请先暂停采集后再调整采样延迟",
-                "Pause acquisition before changing the delay"
+                "请先停止采集后再调整采样延迟",
+                "Stop acquisition before changing the delay"
             ));
         if resp.changed() {
             actions.push(ControlAction::SetDelay(val));
@@ -747,8 +786,8 @@ fn flash_button(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<Contro
         tr!("请先连接目标设备", "Connect to a target first")
     } else if acquisition_active {
         tr!(
-            "烧录固件前请先暂停采集",
-            "Pause acquisition before flashing firmware"
+            "烧录固件前请先停止采集",
+            "Stop acquisition before flashing firmware"
         )
     } else {
         tr!(
@@ -861,14 +900,21 @@ fn sampling_status(ui: &mut Ui, view: &ControlBarView<'_>) {
         "每秒完成的采集轮次。单个变量的实测供样率请查看 Table 的采集率提示。",
         "Completed acquisition rounds per second. Hover over a Table rate for that variable's measured delivery rate."
     ));
-    acquisition_status(ui, view.running, colors);
+    acquisition_status(ui, view.running, view.acquisition_requested, colors);
 }
 
-fn acquisition_status(ui: &mut Ui, running: bool, colors: theme::Palette) -> egui::Response {
+fn acquisition_status(
+    ui: &mut Ui,
+    running: bool,
+    requested: bool,
+    colors: theme::Palette,
+) -> egui::Response {
     let (text, color) = if running {
         (tr!("采集中", "Acquiring"), colors.success)
+    } else if requested {
+        (tr!("已暂挂", "Suspended"), colors.warning)
     } else {
-        (tr!("已暂停", "Paused"), colors.warning)
+        (tr!("已停止", "Stopped"), colors.warning)
     };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -959,6 +1005,8 @@ mod tests {
             assert_eq!(disconnected, paused);
             assert_eq!(paused, running);
             assert_eq!(running, halted);
+            assert!(run_control_button(ui, true, true, true, false).enabled());
+            assert!(!run_control_button(ui, true, true, true, true).enabled());
         });
     }
 
@@ -1003,8 +1051,8 @@ mod tests {
     fn acquisition_status_keeps_the_same_height_when_state_changes() {
         egui::__run_test_ui(|ui| {
             let colors = theme::palette(ui);
-            let running = acquisition_status(ui, true, colors);
-            let paused = acquisition_status(ui, false, colors);
+            let running = acquisition_status(ui, true, true, colors);
+            let paused = acquisition_status(ui, false, false, colors);
 
             assert_eq!(running.rect.height(), paused.rect.height());
         });

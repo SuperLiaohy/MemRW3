@@ -16,6 +16,10 @@ pub(super) struct HwBreakpointTable {
 }
 
 impl HwBreakpointTable {
+    pub(super) fn track_installed(&mut self, address: u64) {
+        *self.ref_counts.entry(address).or_default() += 1;
+    }
+
     pub(super) fn acquire(
         &mut self,
         core: &mut probe_rs::Core<'_>,
@@ -26,7 +30,7 @@ impl HwBreakpointTable {
             return Ok(());
         }
         core.set_hw_breakpoint(address)?;
-        self.ref_counts.insert(address, 1);
+        self.track_installed(address);
         Ok(())
     }
 
@@ -49,6 +53,10 @@ impl HwBreakpointTable {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.ref_counts.is_empty()
+    }
+
     pub(super) fn unique_addresses(&self) -> Vec<u64> {
         self.ref_counts
             .keys()
@@ -58,12 +66,22 @@ impl HwBreakpointTable {
             .collect()
     }
 
-    pub(super) fn release_all_best_effort(&mut self, core: &mut probe_rs::Core<'_>) {
-        let addresses = self.unique_addresses();
-        for address in addresses {
-            let _ = core.clear_hw_breakpoint(address);
+    fn clear_all(
+        &mut self,
+        mut clear: impl FnMut(u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for address in self.unique_addresses() {
+            match clear(address) {
+                Ok(()) => self.remove_address_tracking(address),
+                Err(error) => errors.push(format!("0x{address:08X}: {error}")),
+            }
         }
-        self.ref_counts.clear();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("清除硬件断点失败：{}", errors.join("；")))
+        }
     }
 
     pub(super) fn clear_offline(&mut self) {
@@ -111,7 +129,7 @@ impl ProbeWorker {
         };
         let address = resolution.address;
         let relocation = breakpoint_relocation(&spec, &resolution);
-        if !self.debug_active {
+        if self.debug_mode == DebugMode::Off {
             if let Some(view) = self.breakpoints.get_mut(&id) {
                 view.address = Some(address);
                 view.verified = false;
@@ -351,58 +369,60 @@ impl ProbeWorker {
         }
     }
 
-    pub(super) fn reconcile_breakpoints(&mut self, mut core: Option<&mut probe_rs::Core<'_>>) {
-        let ids: Vec<u64> = self.breakpoints.keys().copied().collect();
-        // Release any previously verified logical breakpoint holders before re-resolving.
-        for id in &ids {
-            if let Some(view) = self.breakpoints.get_mut(id) {
-                let was_verified = view.verified;
-                let old_addr = view.address;
-                view.verified = false;
-                view.address = None;
-                view.status = if view.enabled {
-                    BreakpointStatus::Pending
-                } else {
-                    BreakpointStatus::Disabled
-                };
-                view.relocation = None;
-                view.resolved_source = None;
-                if was_verified
-                    && let Some(addr) = old_addr
-                    && let Some(active_core) = core.as_deref_mut()
-                {
-                    let _ = self.hw_breakpoints.release(active_core, addr);
-                }
-            }
-        }
-        for id in ids {
-            let _ = self.install_breakpoint(id, core.as_deref_mut());
-        }
-    }
-
-    pub(super) fn clear_installed_breakpoints(
+    /// Remove each physical comparator once, even if several source locations
+    /// share it. Failed removals stay tracked so a retry can actually clear them.
+    pub(super) fn disarm_breakpoints(
         &mut self,
-        mut core: Option<&mut probe_rs::Core<'_>>,
-    ) {
-        for breakpoint in self.breakpoints.values_mut() {
-            if breakpoint.verified
-                && let Some(address) = breakpoint.address
-                && let Some(active_core) = core.as_deref_mut()
+        core: Option<&mut probe_rs::Core<'_>>,
+    ) -> Result<(), String> {
+        let result = if let Some(core) = core {
+            self.hw_breakpoints.clear_all(|address| {
+                core.clear_hw_breakpoint(address)
+                    .map_err(|error| error.to_string())
+            })
+        } else {
+            self.hw_breakpoints.clear_offline();
+            Ok(())
+        };
+        if self
+            .temporary_breakpoint
+            .is_some_and(|a| !self.hw_breakpoints.ref_counts.contains_key(&a))
+        {
+            self.temporary_breakpoint = None;
+        }
+        for view in self.breakpoints.values_mut() {
+            if view.verified
+                && view
+                    .address
+                    .is_some_and(|a| self.hw_breakpoints.ref_counts.contains_key(&a))
             {
-                let _ = self.hw_breakpoints.release(active_core, address);
+                view.status = BreakpointStatus::Error("硬件断点尚未清除".into());
+                continue;
             }
-            breakpoint.verified = false;
-            breakpoint.address = None;
-            breakpoint.relocation = None;
-            breakpoint.resolved_source = None;
-            breakpoint.status = if breakpoint.enabled {
+            view.verified = false;
+            view.address = None;
+            view.relocation = None;
+            view.resolved_source = None;
+            view.status = if view.enabled {
                 BreakpointStatus::Pending
             } else {
                 BreakpointStatus::Disabled
             };
         }
-        if core.is_none() {
-            self.hw_breakpoints.clear_offline();
+        result
+    }
+
+    // Call only after disarming the old set. Resolution and installation errors
+    // are reported per logical breakpoint in the next debug snapshot.
+    pub(super) fn reconcile_breakpoints(&mut self, mut core: Option<&mut probe_rs::Core<'_>>) {
+        let ids: Vec<u64> = self
+            .breakpoints
+            .values()
+            .filter(|view| !view.verified)
+            .map(|view| view.id)
+            .collect();
+        for id in ids {
+            let _ = self.install_breakpoint(id, core.as_deref_mut());
         }
     }
 
@@ -413,9 +433,8 @@ impl ProbeWorker {
     ) -> Result<(), String> {
         let old_ids: Vec<u64> = self.breakpoints.keys().copied().collect();
         for id in old_ids {
-            let _ = self.remove_breakpoint(id, core.as_deref_mut());
+            self.remove_breakpoint(id, core.as_deref_mut())?;
         }
-        self.breakpoints.clear();
         for mut logical in breakpoints {
             if let BreakpointSpec::Source { path, .. } = &mut logical.spec {
                 *path = self.source_index.canonicalize_runtime_path(path);
@@ -476,4 +495,38 @@ pub(super) fn breakpoint_relocation(
         resolved_line,
         address: resolution.address,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HwBreakpointTable;
+
+    #[test]
+    fn cleanup_clears_shared_addresses_once_and_retries_failed_removals() {
+        let mut table = HwBreakpointTable::default();
+        for address in [1, 1, 2, 3] {
+            table.track_installed(address);
+        }
+        let mut seen = vec![];
+        let result = table.clear_all(|addr| {
+            seen.push(addr);
+            if addr == 1 {
+                Err("probe busy".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(seen, [1, 2, 3]);
+        assert_eq!(table.unique_addresses(), [1]);
+        assert_eq!(table.ref_count(1), 2);
+        table
+            .clear_all(|addr| {
+                seen.push(addr);
+                Ok(())
+            })
+            .unwrap();
+        assert!(table.is_empty());
+        assert_eq!(seen, [1, 2, 3, 1]);
+    }
 }

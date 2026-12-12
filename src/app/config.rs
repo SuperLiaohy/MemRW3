@@ -43,8 +43,8 @@ fn parse_config_v2(json: &str) -> Result<SaveConfigV2, String> {
         .and_then(|v| u32::try_from(v).ok())
     else {
         return Err(tr!(
-            "配置文件缺少有效的 schema_version（需要版本 {}，不再兼容旧版配置）",
-            "Configuration file is missing a valid schema_version (expected version {}; legacy configurations are no longer supported)",
+            "配置文件缺少有效的 schema_version（需要版本 {}）",
+            "Configuration file is missing a valid schema_version (expected version {})",
             CONFIG_SCHEMA_VERSION
         ));
     };
@@ -253,9 +253,8 @@ impl MemRW3App {
         i18n::set_lang(config.lang);
         self.dock.reset_paused();
         self.debug_snapshot = DebugSnapshot::default();
-        self.register_data.clear_results();
-
         self.plugins = new_plugins;
+        self.reset_sampling_data();
         self.variable_tree
             .set_program(self.program.path(), new_dwarf_state);
         self.variable_tree.close();

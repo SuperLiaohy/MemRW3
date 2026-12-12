@@ -27,7 +27,7 @@ pub struct ProbeSettings {
 impl Default for ProbeSettings {
     fn default() -> Self {
         Self {
-            chip_name: "STM32F407VG".into(),
+            chip_name: String::new(),
             protocol: WireProtocol::Swd,
             speed_khz: 10000,
             selected_probe: None,
@@ -110,6 +110,7 @@ pub enum ConnectionState {
     Disconnected,
     Connecting,
     Connected,
+    StoppingAcquisition,
     Disconnecting,
     Flashing {
         file_name: String,
@@ -121,7 +122,10 @@ impl ConnectionState {
     pub fn is_connected(&self) -> bool {
         matches!(
             self,
-            Self::Connected | Self::Disconnecting | Self::Flashing { .. }
+            Self::Connected
+                | Self::StoppingAcquisition
+                | Self::Disconnecting
+                | Self::Flashing { .. }
         )
     }
 

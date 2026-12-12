@@ -23,6 +23,92 @@ use crate::model::{
     WireProtocol,
 };
 
+fn worker_and_controller() -> (ProbeWorker, Arc<crate::automation::Controller>) {
+    let acquisition = Arc::new(crate::model::Acquisition::default());
+    let (_, command_receiver) = mpsc::channel();
+    let (event_sender, _) = mpsc::channel();
+    let worker = ProbeWorker::new(
+        acquisition.clone(),
+        super::ProbeWorkerIo {
+            command_receiver,
+            event_sender,
+            notify: Box::new(|| {}),
+            step_interrupt: Default::default(),
+        },
+    );
+    let controller = crate::automation::Controller::new(
+        crate::automation::Target {
+            chip: "test".into(),
+            memory: Default::default(),
+        },
+        acquisition,
+        Default::default(),
+        Box::new(|_, _| panic!("unexpected job")),
+        Box::new(|| {}),
+    );
+    (worker, controller)
+}
+
+#[test]
+fn stop_interrupts_source_stepping_and_handoff_drops_sampling_debug_state() {
+    use super::{DebugMode, ProbeCommand};
+    let command = ProbeCommand::StopAcquisition {
+        handoff: None,
+        was_requested: true,
+    };
+    assert_eq!(
+        super::interrupt_kind_for_command(&command),
+        Some(StepInterruptKind::Stop)
+    );
+    for was_requested in [false, true] {
+        let (mut worker, c) = worker_and_controller();
+        worker.debug_mode = DebugMode::Acquisition;
+        worker.last_handled_request_id = Some(9);
+        worker.temporary_breakpoint = Some(8);
+        worker.hw_breakpoints.track_installed(8);
+        worker.latest_pc = Some(8);
+        worker.breakpoint_capacity = Some(6);
+        worker.target_state = TargetState::Halted {
+            reason: ModelHaltReason::HardwareBreakpoint,
+        };
+        let transfer = c.prepare_control().unwrap();
+        assert_eq!(c.describe()["control"], false);
+        worker.end_sampling(None, Some(transfer), was_requested);
+        assert_eq!(worker.debug_mode, DebugMode::Off);
+        assert!(worker.hw_breakpoints.is_empty());
+        assert!(worker.temporary_breakpoint.is_none());
+        assert!(worker.breakpoint_capacity.is_none());
+        assert!(worker.latest_pc.is_none());
+        assert_eq!(worker.last_handled_request_id, Some(9));
+        assert_eq!(c.describe()["control"], true);
+        assert_eq!(c.describe()["debug_active"], false);
+        assert!(c.describe()["stop_ref"].is_null());
+        assert!(!worker.acquisition.is_requested());
+    }
+}
+
+#[test]
+fn handoff_preserves_an_independent_stop_only_without_gui_sampling() {
+    let (mut worker, c) = worker_and_controller();
+    worker.debug_mode = super::DebugMode::Independent;
+    worker.latest_pc = Some(8);
+    worker.verified_digest = Some("1".repeat(64));
+    worker.target_state = TargetState::Halted {
+        reason: ModelHaltReason::HardwareBreakpoint,
+    };
+    worker.end_sampling(None, Some(c.prepare_control().unwrap()), false);
+    assert!(c.describe()["stop_ref"].is_string());
+    assert_eq!(c.describe()["artifact_sha256"], "1".repeat(64));
+    assert_eq!(c.describe()["debug_active"], true);
+    c.revoke();
+    worker.end_sampling(None, Some(c.prepare_control().unwrap()), true);
+    assert_eq!(c.describe()["debug_active"], false);
+    assert!(c.describe()["stop_ref"].is_null());
+    worker.clear_connection();
+    assert_eq!(c.describe()["connected"], false);
+    assert!(c.describe()["artifact_sha256"].is_null());
+}
+
 #[test]
 fn maps_probe_status_without_conflating_running_and_halted() {
     assert_eq!(target_state(CoreStatus::Running), TargetState::Running);
@@ -497,7 +583,12 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
 
     let was_halted = core.status().is_ok_and(|status| status.is_halted());
     let test_result = (|| -> Result<(), String> {
-        worker.handle_load_program(&PathBuf::from(string("elf_path")), 1, Some(&mut core));
+        worker.handle_set_program(
+            Some(&PathBuf::from(string("elf_path"))),
+            1,
+            false,
+            Some(&mut core),
+        );
         if worker.debug_info.is_none() {
             return Err("ELF debug info did not load".to_owned());
         }
@@ -684,7 +775,7 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
         let _ = worker.debug_continue(&mut core);
     }
     let _ = worker.debug_stop(Some(&mut core));
-    worker.cleanup_before_disconnect(Some(&mut core));
+    worker.cleanup_before_disconnect(&mut core);
     drop(core);
     drop(session);
     if let Err(error) = test_result {

@@ -6,11 +6,13 @@ use eframe::egui::Ui;
 impl MemRW3App {
     pub(super) fn show_controls(&mut self, ui: &mut Ui) {
         let session = &self.session;
+        let agent = self.server.as_ref().map(|s| s.controller.status());
         let view = ControlBarView {
+            agent: agent.as_ref(),
             probe: &session.probe,
             all_chips: &session.all_chips,
             connected: session.connection.is_connected(),
-            busy: session.connection.is_busy(),
+            busy: session.connection.is_busy() || self.mcp_blocks_gui(),
             halted: self.debug_snapshot.target_state.is_halted(),
             running: session.acquisition.is_running(),
             acquisition_requested: session.acquisition.is_requested(),
@@ -25,7 +27,13 @@ impl MemRW3App {
     }
 
     fn handle_control_action(&mut self, action: ControlAction) {
+        if self.mcp_blocks_gui() && !matches!(action, ControlAction::Mcp | ControlAction::TakeOver)
+        {
+            return;
+        }
         match action {
+            ControlAction::Mcp => self.mcp.request_open(),
+            ControlAction::TakeOver => self.take_over_mcp(),
             ControlAction::SetConnected(connected) => self.set_connected(connected),
             ControlAction::RefreshProbes => self.request_probe_list(),
             ControlAction::ApplyProbeSettings(settings) => {
@@ -33,9 +41,14 @@ impl MemRW3App {
                     self.session.probe = settings;
                 }
             }
-            ControlAction::SetAcquisition(running) => self.set_acquisition_running(running),
+            ControlAction::SetAcquisition(true) => self.start_acquisition(),
+            ControlAction::SetAcquisition(false) => {
+                if let Err(error) = self.stop_acquisition(None) {
+                    self.show_toast(ToastLevel::Error, error);
+                }
+            }
             ControlAction::SetDelay(delay) => {
-                if !self.session.acquisition.is_running() {
+                if !self.session.acquisition.is_requested() && !self.session.connection.is_busy() {
                     self.session.acquisition.set_delay_us(delay);
                 }
             }
@@ -55,6 +68,15 @@ impl MemRW3App {
 mod tests {
     use super::*;
     use crate::model::Acquisition;
+
+    #[test]
+    fn startup_requires_an_explicit_mcu_before_connecting() {
+        let mut app = MemRW3App::new_for_test();
+        assert!(app.session.probe.chip_name.is_empty());
+        app.handle_control_action(ControlAction::SetConnected(true));
+        assert_eq!(app.session.connection, ConnectionState::Disconnected);
+        assert!(app.probe_worker.try_event().is_none());
+    }
 
     #[test]
     fn stale_actions_cannot_reconfigure_or_disconnect_a_live_session() {
