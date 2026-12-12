@@ -74,6 +74,8 @@ fn real_http_requires_bearer_and_accepts_absolute_paths() {
     let view = &session["structuredContent"];
     assert_eq!(view["connected"], true, "{session}");
     assert_eq!(view["control"], true);
+    assert_eq!(view["acquisition_running"], false);
+    assert!(view.get("running").is_none());
     let inputs = |name: &str| {
         &list["tools"]
             .as_array()

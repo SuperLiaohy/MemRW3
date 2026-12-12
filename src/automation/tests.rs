@@ -109,6 +109,28 @@ fn disconnected_or_dropped_worker_cannot_leave_permanent_pending_state() {
 }
 
 #[test]
+fn session_distinguishes_target_execution_from_gui_sampling() {
+    let (c, _) = fixture();
+    c.observe(DebugSnapshot {
+        target_state: TargetState::Running,
+        active: true,
+        ..Default::default()
+    });
+    let state = c.describe();
+    assert_eq!(state["target_state"], "running");
+    assert_eq!(state["acquisition_running"], false);
+    assert_eq!(state["acquisition_requested"], false);
+    assert!(state.get("running").is_none());
+    c.revoke();
+    c.acquisition.start(false);
+    assert_eq!(c.describe()["acquisition_running"], true);
+    c.acquisition.suspend();
+    let state = c.describe();
+    assert_eq!(state["acquisition_requested"], true);
+    assert_eq!(state["acquisition_running"], false);
+}
+
+#[test]
 fn inspect_never_exposes_a_previous_stop_or_an_absolute_path() {
     let (c, _) = fixture();
     let mut snapshot = DebugSnapshot {

@@ -86,12 +86,18 @@ impl Acquisition {
     const STREAMING: u8 = 2;
     pub const MAX_DELAY_US: u64 = 10000;
 
+    /// Keep both flags consistent even if sampling changes during a session query.
+    pub fn requested_and_running(&self) -> (bool, bool) {
+        let state = self.state.load(Ordering::Acquire);
+        (state != Self::STOPPED, state == Self::STREAMING)
+    }
+
     pub fn is_requested(&self) -> bool {
-        self.state.load(Ordering::Acquire) != Self::STOPPED
+        self.requested_and_running().0
     }
 
     pub fn is_running(&self) -> bool {
-        self.state.load(Ordering::Acquire) == Self::STREAMING
+        self.requested_and_running().1
     }
 
     /// Only an explicit user start can leave the stopped state.

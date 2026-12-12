@@ -399,6 +399,7 @@ impl Controller {
         let s = self.state.lock().unwrap();
         let active = s.active.as_ref().map(|id| &s.records[id].result);
         let control = s.control == Control::Agent;
+        let (requested, running) = self.acquisition.requested_and_running();
         let target = match s.snapshot.target_state {
             TargetState::Halted { .. } => "halted",
             TargetState::Running => "running",
@@ -424,8 +425,8 @@ impl Controller {
         json!({
             "session_id":self.id,"state_token":s.token,"connected":s.control != Control::Disconnected,
             "target":self.target.chip,"core":0,"target_state":target,
-            "acquisition_requested":self.acquisition.is_requested(),
-            "running":self.acquisition.is_running(),"debug_active":s.snapshot.active,
+            "acquisition_requested":requested,
+            "acquisition_running":running,"debug_active":s.snapshot.active,
             "generation":s.snapshot.program_generation.to_string(),
             "artifact_sha256":s.digest,"stop_ref":self.stop_ref(&s),
             "control":control,"flash_count":s.flash_count,"csv_count":s.csv_count,"audit":audit,

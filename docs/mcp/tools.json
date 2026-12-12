@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "memrw_session",
-      "description": "Read the connected MCU, control, current state_token, stop_ref, verified firmware digest and recent operations. While preparing is true, wait for the worker to finish stopping GUI sampling and debugging. Refresh before each new job. Submit changes only when connected and control are true and operation is null. Check the target and restart the server if requires_restart is true.",
+      "description": "Read the connected MCU, control, current state_token, stop_ref, verified firmware digest and recent operations. Use target_state for MCU execution. acquisition_requested and acquisition_running describe GUI sampling only, independent of MCU execution and CSV jobs. While preparing is true, wait for the worker to finish stopping GUI sampling and debugging. Refresh before each new job. Submit changes only when connected and control are true and operation is null. Check the target and restart the server if requires_restart is true.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
