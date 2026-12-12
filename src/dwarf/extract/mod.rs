@@ -6,7 +6,7 @@ mod variables;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 
 use anyhow::{Context, Result, bail};
@@ -341,15 +341,19 @@ fn join_two_paths(base: &str, child: &str, use_windows: bool) -> String {
 /// the original compiler paths; the Worker `SourceIndex` / DebugPlugin canonicalize and map them.
 pub fn load_source_index(path: &str) -> Result<DebugSourceIndex, String> {
     let data = fs::read(path).map_err(|error| format!("读取 ELF 失败: {error}"))?;
-    let object = object::read::File::parse(data.as_slice())
-        .map_err(|error| format!("解析 ELF 失败: {error}"))?;
+    source_index_from_bytes(&data)
+}
+
+pub(crate) fn source_index_from_bytes(data: &[u8]) -> Result<DebugSourceIndex, String> {
+    let object =
+        object::read::File::parse(data).map_err(|error| format!("解析 ELF 失败: {error}"))?;
     let endian = match object.endianness() {
         object::Endianness::Little => RunTimeEndian::Little,
         object::Endianness::Big => RunTimeEndian::Big,
     };
     let dwarf = load_dwarf(&object, endian).map_err(|error| format!("加载 DWARF 失败: {error}"))?;
     let mut paths = BTreeSet::new();
-    let mut executable_lines = BTreeMap::new();
+    let mut executable_lines = BTreeSet::new();
     let mut units = dwarf.units();
     while let Some(header) = units
         .next()
@@ -424,10 +428,7 @@ pub fn load_source_index(path: &str) -> Result<DebugSourceIndex, String> {
                     continue;
                 };
                 paths.insert(path.clone());
-                executable_lines
-                    .entry((path, line))
-                    .and_modify(|address: &mut u64| *address = (*address).min(row.address()))
-                    .or_insert(row.address());
+                executable_lines.insert((path, line, row.address()));
             }
         }
     }
@@ -435,7 +436,7 @@ pub fn load_source_index(path: &str) -> Result<DebugSourceIndex, String> {
         files: paths.into_iter().collect(),
         executable_lines: executable_lines
             .into_iter()
-            .map(|((path, line), address)| SourceLineRecord {
+            .map(|(path, line, address)| SourceLineRecord {
                 path,
                 line,
                 address,

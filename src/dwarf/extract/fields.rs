@@ -283,13 +283,15 @@ fn collect_fields_uncached(
     Ok(fields)
 }
 
+type MemberLayout = (u64, Option<(u64, u64)>);
+
 /// Returns `Some((byte_offset, Option<(bit_offset, bit_size)>))`, or `None` if the member's
 /// offset cannot be statically resolved (e.g., complex expression or missing non-union offset).
 fn member_layout(
     unit: &Unit<EndianSlice<RunTimeEndian>>,
     entry: &DebuggingInformationEntry<EndianSlice<RunTimeEndian>>,
     container_tag: gimli::DwTag,
-) -> Result<Option<(u64, Option<(u64, u64)>)>> {
+) -> Result<Option<MemberLayout>> {
     let data_bit_offset = entry
         .attr_value(gimli::DW_AT_data_bit_offset)?
         .and_then(attr_value_to_u64);

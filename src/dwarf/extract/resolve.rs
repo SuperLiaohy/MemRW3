@@ -339,7 +339,7 @@ fn resolve_type_uncached(
                 let st = match underlying.kind {
                     ResolvedKind::Scalar(st) => st,
                     _ => own_size
-                        .map(|sz| unsigned_scalar_for_size(sz))
+                        .map(unsigned_scalar_for_size)
                         .unwrap_or(ScalarType::Other),
                 };
                 (st, own_size.or(underlying.size), hit)
