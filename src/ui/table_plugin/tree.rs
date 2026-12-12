@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::model::{BindingId, VariablePool, VariableReadClass};
 use crate::tr;
-use crate::ui::plugin::{FrameData, VariableCandidate};
+use crate::ui::plugin::{FrameData, VariableBinder, VariableCandidate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckState {
@@ -38,7 +38,7 @@ impl TableNode {
     pub fn from_candidate(
         candidate: &VariableCandidate,
         root_label: String,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
         next_id: &mut u64,
     ) -> Result<Self, String> {
         let mut root = Self::build(candidate, pool, next_id);
@@ -53,13 +53,17 @@ impl TableNode {
         Ok(root)
     }
 
-    fn build(candidate: &VariableCandidate, pool: &mut VariablePool, next_id: &mut u64) -> Self {
+    fn build(
+        candidate: &VariableCandidate,
+        pool: &mut dyn VariableBinder,
+        next_id: &mut u64,
+    ) -> Self {
         let id = *next_id;
         *next_id = next_id.saturating_add(1);
 
         let leaf = candidate.is_readable().then(|| {
             let (variable_id, binding_id) =
-                pool.intern_and_bind(&candidate.to_spec(), true, VariableReadClass::Latest);
+                pool.bind_candidate(candidate, true, VariableReadClass::Latest);
             TableLeaf {
                 variable_id,
                 binding_id,
@@ -255,7 +259,7 @@ impl TableNode {
         &mut self,
         pool: &VariablePool,
         frame_data: &FrameData,
-        formatter: fn(&[u8], &crate::dwarf::types::ExtendType, &mut String),
+        formatter: fn(&[u8], &crate::model::ScalarType, &mut String),
     ) {
         if let Some(leaf) = &mut self.leaf {
             if leaf.enabled {
@@ -343,7 +347,7 @@ fn default_refresh_hz() -> u32 {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use crate::dwarf::types::ExtendType;
+    use crate::model::ScalarType;
     use crate::model::VariablePool;
     use crate::ui::plugin::{FrameData, VariableCandidate};
 
@@ -354,7 +358,7 @@ mod tests {
             label: name.to_owned(),
             name: name.to_owned(),
             address,
-            ext_type: ExtendType::U32,
+            ext_type: ScalarType::U32,
             size: 4,
             children: Vec::new(),
         }
@@ -366,7 +370,7 @@ mod tests {
             label: "root".to_owned(),
             name: "root".to_owned(),
             address: 0x2000_0000,
-            ext_type: ExtendType::Other,
+            ext_type: ScalarType::Other,
             size: 8,
             children: vec![leaf("root.a", 0x2000_0000), leaf("root.b", 0x2000_0004)],
         };
@@ -424,7 +428,7 @@ mod tests {
         root.leaf.as_mut().unwrap().refresh_hz = 10;
         let mut frame_data = FrameData::default();
         frame_data.insert(variable_id, vec![(1.0, [1; 8])]);
-        let formatter = |raw: &[u8], _: &ExtendType, output: &mut String| {
+        let formatter = |raw: &[u8], _: &ScalarType, output: &mut String| {
             *output = raw[0].to_string();
         };
 
@@ -450,7 +454,7 @@ mod tests {
         let variable_id = root.leaf.as_ref().unwrap().variable_id;
         let mut frame_data = FrameData::default();
         frame_data.insert(variable_id, vec![(1.0, [3; 8]), (2.0, [7; 8])]);
-        let formatter = |raw: &[u8], _: &ExtendType, output: &mut String| {
+        let formatter = |raw: &[u8], _: &ScalarType, output: &mut String| {
             *output = raw[0].to_string();
         };
 
@@ -473,7 +477,7 @@ mod tests {
             label: "root".to_owned(),
             name: "root".to_owned(),
             address: 0x2000_0000,
-            ext_type: ExtendType::Other,
+            ext_type: ScalarType::Other,
             size: 8,
             children: vec![first.clone(), second.clone()],
         };
@@ -514,7 +518,7 @@ mod tests {
             TableNode::from_candidate(&candidate, "value".to_owned(), &mut pool, &mut next_id)
                 .unwrap();
         let variable_id = root.leaf.as_ref().unwrap().variable_id;
-        let formatter = |raw: &[u8], _: &ExtendType, output: &mut String| {
+        let formatter = |raw: &[u8], _: &ScalarType, output: &mut String| {
             *output = raw[0].to_string();
         };
 

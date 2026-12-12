@@ -4,10 +4,9 @@ use eframe::egui::{self, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::dwarf::types::ExtendType;
 use crate::model::{
     BindingId, DebugCommand, DebugSnapshot, RegisterData, RegisterReadRequest,
-    RegisterWriteRequest, VariablePool, VariableSpec,
+    RegisterWriteRequest, ScalarType, VariablePool, VariableReadClass, VariableSpec,
 };
 
 pub type FrameData = HashMap<usize, Vec<(f64, [u8; 8])>>;
@@ -17,7 +16,7 @@ pub struct VariableCandidate {
     pub label: String,
     pub name: String,
     pub address: u64,
-    pub ext_type: ExtendType,
+    pub ext_type: ScalarType,
     pub size: u32,
     pub children: Vec<VariableCandidate>,
 }
@@ -34,6 +33,33 @@ impl VariableCandidate {
             scalar_type: self.ext_type,
             size: self.size,
         }
+    }
+}
+
+/// Live plugins can inspect the pool and bind a new candidate. Removal and
+/// enable/disable changes go through PluginAction so the app can rebuild slots.
+pub trait VariableBinder {
+    fn variables(&self) -> &VariablePool;
+    fn bind_candidate(
+        &mut self,
+        candidate: &VariableCandidate,
+        enabled: bool,
+        request: VariableReadClass,
+    ) -> (usize, BindingId);
+}
+
+impl VariableBinder for VariablePool {
+    fn variables(&self) -> &VariablePool {
+        self
+    }
+
+    fn bind_candidate(
+        &mut self,
+        candidate: &VariableCandidate,
+        enabled: bool,
+        request: VariableReadClass,
+    ) -> (usize, BindingId) {
+        self.intern_and_bind(&candidate.to_spec(), enabled, request)
     }
 }
 
@@ -169,7 +195,7 @@ pub trait MemRWPlugin {
         node_id: usize,
         default_name: &str,
         candidate: &mut dyn FnMut() -> Result<VariableCandidate, String>,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
     ) -> Result<bool, String>;
 
     /// Immediately add a scalar variable using default display/style settings
@@ -177,7 +203,7 @@ pub trait MemRWPlugin {
     fn quick_add_scalar(
         &mut self,
         _candidate: VariableCandidate,
-        _pool: &mut VariablePool,
+        _pool: &mut dyn VariableBinder,
     ) -> Result<bool, String> {
         Ok(false)
     }
@@ -186,7 +212,7 @@ pub trait MemRWPlugin {
         &mut self,
         _display_name: String,
         _candidate: VariableCandidate,
-        _pool: &mut VariablePool,
+        _pool: &mut dyn VariableBinder,
     ) -> Result<bool, String> {
         Err(crate::tr!(
             "该插件不支持添加复合变量",
@@ -203,6 +229,7 @@ pub trait MemRWPlugin {
         Value::Null
     }
 
+    /// The app passes a temporary pool here, never the live session's pool.
     fn load_config(&mut self, _payload: &Value, _pool: &mut VariablePool) -> Result<(), String> {
         Ok(())
     }

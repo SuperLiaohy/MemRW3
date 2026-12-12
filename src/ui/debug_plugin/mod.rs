@@ -11,7 +11,8 @@ use crate::model::{
 };
 use crate::tr;
 use crate::ui::plugin::{
-    MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, VariableCandidate,
+    MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, VariableBinder,
+    VariableCandidate,
 };
 
 mod workspace;
@@ -383,7 +384,7 @@ impl MemRWPlugin for DebugPluginState {
         }
 
         if !self.queued_after_load.is_empty() {
-            let breakpoints = self.queued_after_load.drain(..).collect();
+            let breakpoints = std::mem::take(&mut self.queued_after_load);
             self.enqueue_command(DebugCommand::ReplaceBreakpoints(breakpoints));
         }
         if self.queued_settings_sync {
@@ -486,7 +487,7 @@ impl MemRWPlugin for DebugPluginState {
         _node_id: usize,
         _default_name: &str,
         _candidate: &mut dyn FnMut() -> Result<VariableCandidate, String>,
-        _pool: &mut VariablePool,
+        _pool: &mut dyn VariableBinder,
     ) -> Result<bool, String> {
         Ok(false)
     }

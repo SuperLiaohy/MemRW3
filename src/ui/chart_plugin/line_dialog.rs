@@ -1,5 +1,5 @@
 use super::legend::{MAX_LINE_WIDTH, MIN_LINE_WIDTH, preset_colors};
-use crate::dwarf::types::ExtendType;
+use crate::model::ScalarType;
 use crate::tr;
 use crate::ui::theme;
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -21,7 +21,7 @@ pub fn line_dialog_ui(
     visible: &mut bool,
     ext_name: &str,
     ext_address: u64,
-    ext_type: &ExtendType,
+    ext_type: &ScalarType,
     ext_size: u32,
     running: bool,
     logging_active: bool,

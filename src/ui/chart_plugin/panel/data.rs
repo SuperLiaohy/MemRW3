@@ -350,7 +350,7 @@ pub(super) fn nearest_mag(points: &[egui_plot::PlotPoint], target: f64) -> f64 {
     }
 }
 
-pub(super) fn decode_value_f64(data: &[u8], ext_type: &crate::dwarf::types::ExtendType) -> f64 {
+pub(super) fn decode_value_f64(data: &[u8], ext_type: &crate::model::ScalarType) -> f64 {
     ext_type.decode_le_f64(data)
 }
 

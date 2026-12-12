@@ -518,7 +518,7 @@ pub(super) fn chart_panel(
             {
                 let ext_info = pool
                     .get(legend.variable_id)
-                    .map(|v| (v.name.clone(), v.address, v.ext_type.clone(), v.size));
+                    .map(|v| (v.name.clone(), v.address, v.ext_type, v.size));
                 let win_title = legend.curve_name.clone();
                 let mut action: Option<super::super::line_dialog::DialogAction> = None;
                 let modal_resp =
@@ -539,7 +539,7 @@ pub(super) fn chart_panel(
                                 ));
                                 ui.separator();
                                 let (ext_name, ext_addr, ext_type, ext_size) =
-                                    ext_info.unwrap_or((String::new(), 0, ExtendType::U32, 0));
+                                    ext_info.unwrap_or((String::new(), 0, ScalarType::U32, 0));
                                 action = super::super::line_dialog::line_dialog_ui(
                                     ui,
                                     &mut state.edit_curve_name,

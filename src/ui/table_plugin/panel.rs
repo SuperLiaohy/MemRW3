@@ -5,12 +5,12 @@ use serde::{Deserialize, Serialize};
 
 use super::svd_panel::{SavedSvdRegister, SvdPanelState, render_svd_panel};
 use super::tree::{CheckState, SavedTableNodeV2, TableNode};
-use crate::dwarf::types::ExtendType;
+use crate::model::ScalarType;
 use crate::model::{BindingId, VariablePool};
 use crate::tr;
 use crate::ui::plugin::{
     MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, ToastLevel,
-    VariableCandidate, temp_text_value,
+    VariableBinder, VariableCandidate, temp_text_value,
 };
 use crate::ui::theme;
 use crate::ui::widgets::{
@@ -270,7 +270,7 @@ impl MemRWPlugin for TablePluginState {
         node_id: usize,
         default_name: &str,
         candidate: &mut dyn FnMut() -> Result<VariableCandidate, String>,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
     ) -> Result<bool, String> {
         let name_id = ui.make_persistent_id(format!("table_add_name_{node_id}"));
         let name_default_id = ui.make_persistent_id(format!("table_add_name_default_{node_id}"));
@@ -293,7 +293,7 @@ impl MemRWPlugin for TablePluginState {
     fn quick_add_scalar(
         &mut self,
         candidate: VariableCandidate,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
     ) -> Result<bool, String> {
         let display_name = candidate.name.clone();
         self.add_candidate_root(display_name, candidate, pool)
@@ -303,7 +303,7 @@ impl MemRWPlugin for TablePluginState {
         &mut self,
         display_name: String,
         candidate: VariableCandidate,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
     ) -> Result<bool, String> {
         self.add_candidate_root(display_name, candidate, pool)
     }
@@ -356,12 +356,12 @@ impl TablePluginState {
         &mut self,
         display_name: String,
         candidate: VariableCandidate,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
     ) -> Result<bool, String> {
         if self
             .roots
             .iter()
-            .any(|root| root.matches_root(&candidate, pool))
+            .any(|root| root.matches_root(&candidate, pool.variables()))
         {
             return Err(tr!(
                 "{} 已添加到 Table",
@@ -838,58 +838,58 @@ fn parse_signed_radix(input: &str) -> Result<i64, std::num::ParseIntError> {
     }
 }
 
-fn validate_write(input: &str, ext_type: &ExtendType) -> Result<u64, String> {
+fn validate_write(input: &str, ext_type: &ScalarType) -> Result<u64, String> {
     let value = input.trim();
     if value.is_empty() {
         return Err(tr!("请输入值", "Please enter a value.").to_owned());
     }
     match ext_type {
-        ExtendType::U8 => parse_unsigned_radix(value)
+        ScalarType::U8 => parse_unsigned_radix(value)
             .ok()
             .and_then(|v| u8::try_from(v).ok())
             .map(u64::from)
             .ok_or_else(|| tr!("超出 u8 范围 (0-255)", "Out of u8 range (0-255)").to_owned()),
-        ExtendType::I8 => parse_signed_radix(value)
+        ScalarType::I8 => parse_signed_radix(value)
             .ok()
             .and_then(|v| i8::try_from(v).ok())
             .map(|v| v as u64)
             .ok_or_else(|| {
                 tr!("超出 i8 范围 (-128~127)", "Out of i8 range (-128..127)").to_owned()
             }),
-        ExtendType::U16 => parse_unsigned_radix(value)
+        ScalarType::U16 => parse_unsigned_radix(value)
             .ok()
             .and_then(|v| u16::try_from(v).ok())
             .map(u64::from)
             .ok_or_else(|| tr!("超出 u16 范围", "Out of u16 range").to_owned()),
-        ExtendType::I16 => parse_signed_radix(value)
+        ScalarType::I16 => parse_signed_radix(value)
             .ok()
             .and_then(|v| i16::try_from(v).ok())
             .map(|v| v as u64)
             .ok_or_else(|| tr!("超出 i16 范围", "Out of i16 range").to_owned()),
-        ExtendType::U32 => parse_unsigned_radix(value)
+        ScalarType::U32 => parse_unsigned_radix(value)
             .ok()
             .and_then(|v| u32::try_from(v).ok())
             .map(u64::from)
             .ok_or_else(|| tr!("超出 u32 范围", "Out of u32 range").to_owned()),
-        ExtendType::I32 => parse_signed_radix(value)
+        ScalarType::I32 => parse_signed_radix(value)
             .ok()
             .and_then(|v| i32::try_from(v).ok())
             .map(|v| v as u64)
             .ok_or_else(|| tr!("超出 i32 范围", "Out of i32 range").to_owned()),
-        ExtendType::U64 => parse_unsigned_radix(value)
+        ScalarType::U64 => parse_unsigned_radix(value)
             .map_err(|_| tr!("超出 u64 范围", "Out of u64 range").to_owned()),
-        ExtendType::I64 => parse_signed_radix(value)
+        ScalarType::I64 => parse_signed_radix(value)
             .map(|v| v as u64)
             .map_err(|_| tr!("超出 i64 范围", "Out of i64 range").to_owned()),
-        ExtendType::Float => value
+        ScalarType::Float => value
             .parse::<f32>()
             .map(|v| u64::from(v.to_bits()))
             .map_err(|_| tr!("无效的 float", "Invalid float").to_owned()),
-        ExtendType::Double => value
+        ScalarType::Double => value
             .parse::<f64>()
             .map(f64::to_bits)
             .map_err(|_| tr!("无效的 double", "Invalid double").to_owned()),
-        ExtendType::Other => Err(tr!(
+        ScalarType::Other => Err(tr!(
             "Other 类型不支持写入",
             "Writing is not supported for the Other type."
         )
@@ -897,7 +897,7 @@ fn validate_write(input: &str, ext_type: &ExtendType) -> Result<u64, String> {
     }
 }
 
-fn format_value_into(data: &[u8], ext_type: &ExtendType, output: &mut String) {
+fn format_value_into(data: &[u8], ext_type: &ScalarType, output: &mut String) {
     if data.is_empty() {
         output.clear();
         output.push_str("--");
@@ -909,7 +909,7 @@ fn format_value_into(data: &[u8], ext_type: &ExtendType, output: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::{TableColumns, TablePluginState, validate_write};
-    use crate::dwarf::types::ExtendType;
+    use crate::model::ScalarType;
     use crate::model::{VariablePool, VariableSpec};
     use crate::ui::plugin::{MemRWPlugin, PluginAction, VariableCandidate};
 
@@ -927,17 +927,17 @@ mod tests {
 
     #[test]
     fn validates_integer_write_ranges_and_hex_inputs() {
-        assert_eq!(validate_write("255", &ExtendType::U8), Ok(255));
-        assert_eq!(validate_write("0xFF", &ExtendType::U8), Ok(255));
-        assert!(validate_write("256", &ExtendType::U8).is_err());
-        assert!(validate_write("0x100", &ExtendType::U8).is_err());
-        assert_eq!(validate_write("-1", &ExtendType::I8), Ok(u64::MAX));
+        assert_eq!(validate_write("255", &ScalarType::U8), Ok(255));
+        assert_eq!(validate_write("0xFF", &ScalarType::U8), Ok(255));
+        assert!(validate_write("256", &ScalarType::U8).is_err());
+        assert!(validate_write("0x100", &ScalarType::U8).is_err());
+        assert_eq!(validate_write("-1", &ScalarType::I8), Ok(u64::MAX));
         assert_eq!(
-            validate_write("-0x80", &ExtendType::I8),
+            validate_write("-0x80", &ScalarType::I8),
             Ok((-128_i8) as u64)
         );
         assert_eq!(
-            validate_write("0x1234ABCD", &ExtendType::U32),
+            validate_write("0x1234ABCD", &ScalarType::U32),
             Ok(0x1234_ABCD)
         );
     }
@@ -950,14 +950,14 @@ mod tests {
             label: "root".into(),
             name: "root".into(),
             address: 0x2000_0000,
-            ext_type: ExtendType::Other,
+            ext_type: ScalarType::Other,
             size: 8,
             children: vec![
                 VariableCandidate {
                     label: "a".into(),
                     name: "root.a".into(),
                     address: 0x2000_0000,
-                    ext_type: ExtendType::U32,
+                    ext_type: ScalarType::U32,
                     size: 4,
                     children: Vec::new(),
                 },
@@ -965,7 +965,7 @@ mod tests {
                     label: "b".into(),
                     name: "root.b".into(),
                     address: 0x2000_0004,
-                    ext_type: ExtendType::U32,
+                    ext_type: ScalarType::U32,
                     size: 4,
                     children: Vec::new(),
                 },
@@ -1006,7 +1006,7 @@ mod tests {
             label: "counter".into(),
             name: "counter".into(),
             address: 0x2000_0000,
-            ext_type: ExtendType::U32,
+            ext_type: ScalarType::U32,
             size: 4,
             children: Vec::new(),
         };
@@ -1019,7 +1019,7 @@ mod tests {
         restored_pool.add(&VariableSpec {
             name: "counter".into(),
             address: 0x2000_0000,
-            scalar_type: ExtendType::U32,
+            scalar_type: ScalarType::U32,
             size: 4,
         });
         let mut restored = TablePluginState::default();

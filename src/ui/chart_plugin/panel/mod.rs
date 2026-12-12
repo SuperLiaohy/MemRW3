@@ -2,12 +2,12 @@ use super::fft::{FftResult, FftWindowType};
 use super::legend::{
     ChartLegend, DEFAULT_TD_LINE_WIDTH, LegendId, MAX_LINE_WIDTH, MIN_LINE_WIDTH, preset_colors,
 };
-use crate::dwarf::types::ExtendType;
+use crate::model::ScalarType;
 use crate::model::{BindingId, VariablePool, VariableReadClass};
 use crate::tr;
 use crate::ui::plugin::{
     MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, ToastLevel,
-    VariableCandidate, temp_text_value,
+    VariableBinder, VariableCandidate, temp_text_value,
 };
 use crate::ui::theme;
 use crate::ui::widgets::{TOOLBAR_BUTTON_HEIGHT, status_pill};
@@ -490,7 +490,7 @@ impl MemRWPlugin for ChartPluginState {
         node_id: usize,
         default_name: &str,
         candidate: &mut dyn FnMut() -> Result<VariableCandidate, String>,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
     ) -> Result<bool, String> {
         let color_id = ui.make_persistent_id(format!("chart_add_color_{node_id}"));
         let name_id = ui.make_persistent_id(format!("chart_add_name_{node_id}"));
@@ -521,12 +521,15 @@ impl MemRWPlugin for ChartPluginState {
 
         if added && !self.logging_active {
             let candidate = candidate()?;
-            let (variable_id, binding_id) = pool.intern_and_bind(
-                &candidate.to_spec(),
-                !self.paused,
-                VariableReadClass::Stream,
+            let (variable_id, binding_id) =
+                pool.bind_candidate(&candidate, !self.paused, VariableReadClass::Stream);
+            self.add_legend(
+                variable_id,
+                Some(binding_id),
+                pool.variables(),
+                curve_name,
+                chart_color,
             );
-            self.add_legend(variable_id, Some(binding_id), pool, curve_name, chart_color);
             Ok(true)
         } else {
             Ok(false)
@@ -536,7 +539,7 @@ impl MemRWPlugin for ChartPluginState {
     fn quick_add_scalar(
         &mut self,
         candidate: VariableCandidate,
-        pool: &mut VariablePool,
+        pool: &mut dyn VariableBinder,
     ) -> Result<bool, String> {
         if self.logging_active {
             return Err(tr!(
@@ -547,12 +550,15 @@ impl MemRWPlugin for ChartPluginState {
         }
         let color = preset_colors()[self.legends.len() % preset_colors().len()];
         let curve_name = candidate.name.clone();
-        let (variable_id, binding_id) = pool.intern_and_bind(
-            &candidate.to_spec(),
-            !self.paused,
-            VariableReadClass::Stream,
+        let (variable_id, binding_id) =
+            pool.bind_candidate(&candidate, !self.paused, VariableReadClass::Stream);
+        self.add_legend(
+            variable_id,
+            Some(binding_id),
+            pool.variables(),
+            curve_name,
+            color,
         );
-        self.add_legend(variable_id, Some(binding_id), pool, curve_name, color);
         Ok(true)
     }
 
