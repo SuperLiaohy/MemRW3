@@ -76,7 +76,7 @@ mod tests {
     fn delay_is_bounded_and_cannot_change_mid_stream() {
         let mut app = MemRW3App::new_for_test();
         app.handle_control_action(ControlAction::SetDelay(u64::MAX));
-        app.session.acquisition.start();
+        app.session.acquisition.start(false);
         app.handle_control_action(ControlAction::SetDelay(1));
         assert_eq!(
             app.session.acquisition.delay_us(),

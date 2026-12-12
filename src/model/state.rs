@@ -59,8 +59,15 @@ impl Acquisition {
     }
 
     /// Only an explicit user start can leave the stopped state.
-    pub fn start(&self) {
-        self.state.store(Self::STREAMING, Ordering::Release);
+    pub fn start(&self, halted: bool) {
+        self.state.store(
+            if halted {
+                Self::SUSPENDED
+            } else {
+                Self::STREAMING
+            },
+            Ordering::Release,
+        );
     }
 
     pub fn resume(&self) {
@@ -71,8 +78,8 @@ impl Acquisition {
         self.transition(Self::STREAMING, Self::SUSPENDED);
     }
 
-    pub fn stop(&self) {
-        self.state.store(Self::STOPPED, Ordering::Release);
+    pub fn stop(&self) -> bool {
+        self.state.swap(Self::STOPPED, Ordering::AcqRel) != Self::STOPPED
     }
 
     fn transition(&self, from: u8, to: u8) {
@@ -169,7 +176,17 @@ impl AppSession {
         }
     }
 
+    pub fn reset_sampling_rate(&mut self) {
+        self.sampling_hz = 0.0;
+        self.hz_last_cycles = self.acquisition.cycles.load(Ordering::Relaxed);
+        self.hz_last_time = Instant::now();
+    }
+
     pub fn update_sampling_rate(&mut self) {
+        if !self.acquisition.is_running() {
+            self.reset_sampling_rate();
+            return;
+        }
         let elapsed = self.hz_last_time.elapsed().as_secs_f64();
         if elapsed >= 1.0 {
             let cycles = self.acquisition.cycles.load(Ordering::Relaxed);
@@ -202,7 +219,7 @@ mod tests {
     #[test]
     fn halted_stream_can_resume_but_stopped_stream_cannot() {
         let acquisition = Acquisition::default();
-        acquisition.start();
+        acquisition.start(false);
         assert!(acquisition.is_running());
         acquisition.suspend();
         assert!(acquisition.is_requested());

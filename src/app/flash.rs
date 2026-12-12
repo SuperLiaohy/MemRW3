@@ -63,7 +63,7 @@ mod tests {
     fn start_flash_firmware_rejects_active_acquisition_without_mutating_running() {
         let mut app = MemRW3App::new_for_test();
         app.session.connection = ConnectionState::Connected;
-        app.session.acquisition.start();
+        app.session.acquisition.start(false);
 
         let err = app.start_flash_firmware(PathBuf::from("firmware.elf"));
         assert!(err.is_err());

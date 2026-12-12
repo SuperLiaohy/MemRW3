@@ -469,7 +469,7 @@ fn hardware_step_over_leaves_the_current_dwarf_line() {
         _ => WireProtocol::Swd,
     };
     let acquisition = Arc::new(crate::model::Acquisition::default());
-    acquisition.start();
+    acquisition.start(false);
     let (_command_sender, command_receiver) = mpsc::channel();
     let (event_sender, _event_receiver) = mpsc::channel();
     let mut worker = ProbeWorker::new(

@@ -53,7 +53,7 @@ impl MemRW3App {
                 }
             }
         }
-        self.session.acquisition.start();
+        self.session.acquisition.start(self.debug_snapshot.target_state.is_halted());
     }
 
     pub(super) fn clear_stream_buffers(&mut self, var_ids: &[usize]) {
