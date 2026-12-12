@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
+mod automation;
 mod dwarf;
 mod i18n;
 #[cfg(any(target_os = "linux", test))]

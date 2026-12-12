@@ -1,3 +1,5 @@
+mod agent;
+pub use agent::*;
 mod debug;
 mod register_io;
 mod ring_buffer;

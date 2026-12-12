@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::tr;
 
+/// Disjoint core-0 regions from the attached target. A single access must
+/// fit entirely inside one region, even when two banks are adjacent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TargetMemory {
+    pub flash: Vec<std::ops::Range<u64>>,
+    pub ram: Vec<std::ops::Range<u64>>,
+}
+
 /// Debug probe wire protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -106,21 +114,6 @@ impl RegisterWidth {
                 "不支持 {} bit 寄存器",
                 "{} bit registers are not supported.",
                 bits
-            )),
-        }
-    }
-
-    #[allow(dead_code)] // Used by Phase 5 deserialization / validation.
-    pub fn from_bytes(bytes: u8) -> Result<Self, String> {
-        match bytes {
-            1 => Ok(Self::B1),
-            2 => Ok(Self::B2),
-            4 => Ok(Self::B4),
-            8 => Ok(Self::B8),
-            other => Err(tr!(
-                "不支持 {} 字节寄存器",
-                "{} byte registers are not supported.",
-                other
             )),
         }
     }
@@ -304,8 +297,6 @@ mod tests {
         assert_eq!(RegisterWidth::from_bits(Some(64)), Ok(RegisterWidth::B8));
         assert!(RegisterWidth::from_bits(Some(0)).is_err());
         assert!(RegisterWidth::from_bits(Some(128)).is_err());
-        assert_eq!(RegisterWidth::from_bytes(4), Ok(RegisterWidth::B4));
-        assert!(RegisterWidth::from_bytes(3).is_err());
     }
 
     #[test]
