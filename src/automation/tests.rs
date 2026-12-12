@@ -139,6 +139,8 @@ fn inspect_never_exposes_a_previous_stop_or_an_absolute_path() {
         },
         stop_id: 1,
         pc: Some(4),
+        unwind_incomplete: true,
+        warnings: vec!["private diagnostic".into()],
         ..Default::default()
     };
     snapshot.frames.push(crate::model::StackFrameView {
@@ -157,7 +159,18 @@ fn inspect_never_exposes_a_previous_stop_or_an_absolute_path() {
         json!({"session_id":c.id,"stop_ref":c.describe()["stop_ref"],"sections":["pc","frames"]});
     let out = c.call("memrw_inspect", a.clone()).unwrap();
     assert_eq!(out["pc"], "0x4");
+    assert_eq!(out["unwind_incomplete"], true);
+    assert_eq!(out["frames"][0]["function"], "entry");
+    assert!(out["next_cursor"].is_null());
     assert!(!out.to_string().contains("private"));
+    let mut pc_only = a.clone();
+    pc_only["sections"] = json!(["pc"]);
+    assert!(
+        c.call("memrw_inspect", pc_only)
+            .unwrap()
+            .get("unwind_incomplete")
+            .is_none()
+    );
     snapshot.stop_id += 1;
     c.observe(snapshot);
     assert_eq!(c.call("memrw_inspect", a), Err("stale_stop"));

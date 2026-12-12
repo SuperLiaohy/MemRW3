@@ -27,6 +27,7 @@ pub(super) struct SourceStepPlan<'a> {
     pub(super) kind: StepKind,
     pub(super) origin_pc: u64,
     pub(super) program_code: Option<&'a ProgramCode>,
+    pub(super) ram: Option<&'a [std::ops::Range<u64>]>,
     pub(super) step_out_target: Option<u64>,
     pub(super) force_mask_primask: bool,
     pub(super) step_breakpoint: &'a mut Option<u64>,
@@ -43,6 +44,7 @@ pub(super) fn single_step_source(
         kind,
         origin_pc,
         program_code,
+        ram,
         step_out_target,
         force_mask_primask,
         step_breakpoint,
@@ -58,11 +60,18 @@ pub(super) fn single_step_source(
     if origin.line.is_none() {
         return Err(format!("PC 0x{origin_pc:08X} 的 DWARF 源位置没有行号"));
     }
+    let stack_depth =
+        |core: &mut probe_rs::Core<'_>| current_stack_depth(core, debug_info, program_code, ram);
     let origin_depth = if kind == StepKind::Into {
         None
     } else {
-        Some(current_stack_depth(core, debug_info)?)
+        Some(stack_depth(core)?)
     };
+    // Step Out requires a strictly smaller depth. With only the current
+    // frame it could otherwise execute until the instruction/time limit.
+    if kind == StepKind::Out && origin_depth == Some(1) {
+        return Err("未解析到调用者，无法执行 Step Out".into());
+    }
     let started = Instant::now();
     let mut previous_pc = normalized_origin_pc;
     let mut last_location = Some(origin.clone());
@@ -87,7 +96,7 @@ pub(super) fn single_step_source(
             }
             // Guard against recursive functions: only stop if stack depth actually
             // shrank below the originating frame.
-            let depth = current_stack_depth(core, debug_info)?;
+            let depth = stack_depth(core)?;
             if depth < expected_origin_depth {
                 return Ok((CoreStatus::Halted(HaltReason::Request), pc));
             }
@@ -145,7 +154,7 @@ pub(super) fn single_step_source(
                         .as_ref()
                         .map(source_location_view)
                         .filter(valid_source_location);
-                    let depth = current_stack_depth(core, debug_info)?;
+                    let depth = stack_depth(core)?;
                     if current.is_some()
                         && !same_source_line(current.as_ref(), Some(&origin))
                         && depth <= origin_depth.unwrap_or(1)
@@ -201,19 +210,17 @@ pub(super) fn single_step_source(
                 StepKind::Over => {
                     let expected_depth = origin_depth.unwrap_or(1);
                     let depth = (current.is_some() && left_origin)
-                        .then(|| current_stack_depth(core, debug_info))
+                        .then(|| stack_depth(core))
                         .transpose()?;
                     if depth.is_some_and(|depth| depth <= expected_depth) {
                         return Ok((status, information.pc));
                     }
-                    if step_count % 4 == 0
-                        && current_stack_depth(core, debug_info)? < expected_depth
-                    {
+                    if step_count % 4 == 0 && stack_depth(core)? < expected_depth {
                         return Ok((status, information.pc));
                     }
                 }
                 StepKind::Out => {
-                    if current_stack_depth(core, debug_info)? < origin_depth.unwrap_or(1) {
+                    if stack_depth(core)? < origin_depth.unwrap_or(1) {
                         return Ok((status, information.pc));
                     }
                 }
@@ -404,25 +411,27 @@ pub(super) fn same_source_line(
     }
 }
 
-pub(super) fn current_stack_depth(
+fn current_stack_depth(
     core: &mut probe_rs::Core<'_>,
     debug_info: &DebugInfo,
+    program_code: Option<&ProgramCode>,
+    ram: Option<&[std::ops::Range<u64>]>,
 ) -> Result<usize, String> {
     core.spill_registers()
         .map_err(|error| format!("源码步进读取调用栈前保存寄存器失败: {error}"))?;
     let registers = DebugRegisters::from_core(core);
-    let exception_handler = exception_handler_for_core(core.core_type());
-    let instruction_set = core.instruction_set().ok();
-    debug_info
-        .unwind(
-            core,
-            registers,
-            exception_handler.as_ref(),
-            instruction_set,
-            SOURCE_STEP_UNWIND_LIMIT,
-        )
-        .map(|frames| frames.len().max(1))
-        .map_err(|error| format!("源码步进判断调用栈深度失败: {error}"))
+    let isa = core.instruction_set().ok();
+    unwind::capture(
+        core,
+        registers,
+        debug_info,
+        program_code,
+        ram,
+        isa,
+        SOURCE_STEP_UNWIND_LIMIT,
+    )
+    .map(|stack| stack.frames.len().max(1))
+    .map_err(|error| format!("源码步进判断调用栈深度失败: {error}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

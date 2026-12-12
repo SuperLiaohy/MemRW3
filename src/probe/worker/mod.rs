@@ -9,6 +9,7 @@ pub use handle::ProbeWorkerHandle;
 mod snapshot;
 mod source_index;
 mod source_step;
+mod unwind;
 mod variables;
 
 use breakpoints::HwBreakpointTable;
@@ -278,7 +279,7 @@ struct ProbeWorker {
     last_status_poll: Instant,
     breakpoints: BTreeMap<u64, BreakpointView>,
     hw_breakpoints: HwBreakpointTable,
-    stack_frames: Vec<StackFrame>,
+    stack: unwind::StackTrace,
     selected_frame: usize,
     latest_pc: Option<u64>,
     last_step_method: Option<StepExecutionMethod>,
@@ -332,7 +333,7 @@ impl ProbeWorker {
             last_status_poll: Instant::now(),
             breakpoints: BTreeMap::new(),
             hw_breakpoints: HwBreakpointTable::default(),
-            stack_frames: Vec::new(),
+            stack: Default::default(),
             selected_frame: 0,
             latest_pc: None,
             last_step_method: None,

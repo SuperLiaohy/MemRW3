@@ -52,6 +52,9 @@ impl MemoryInterface for Inspection<'_, '_> {
 }
 #[test]
 fn guards_aligned_reads_and_overflow() {
+    let dtcm = 0x2000_0000..0x2002_0000;
+    assert!(permits(&dtcm, 0x2001_fffc, 4));
+    assert!(!permits(&dtcm, 0x2002_0000, 4));
     assert!(permits(&(4..12), 5, 7));
     assert!(!permits(&(5..12), 5, 1));
     assert!(!permits(&(4..11), 9, 1));

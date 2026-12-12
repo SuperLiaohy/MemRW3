@@ -88,7 +88,7 @@ impl ProbeWorker {
             } => {
                 if stop_id != self.stop_id {
                     Err("目标状态已经变化，栈帧切换请求已丢弃".to_owned())
-                } else if frame_index >= self.stack_frames.len() {
+                } else if frame_index >= self.stack.frames.len() {
                     Err("栈帧不存在或已失效".to_owned())
                 } else {
                     match core.as_deref_mut() {
@@ -484,7 +484,8 @@ impl ProbeWorker {
             let step_out_target = (kind == StepKind::Out)
                 .then(|| {
                     if self
-                        .stack_frames
+                        .stack
+                        .frames
                         .first()
                         .is_some_and(|frame| frame.is_inlined)
                     {
@@ -494,7 +495,8 @@ impl ProbeWorker {
                     // where the stacked PC is an exact return address rather than
                     // a `bl` call-site requiring `+2`.
                     if self
-                        .stack_frames
+                        .stack
+                        .frames
                         .iter()
                         .skip(1)
                         .take_while(|frame| frame.is_inlined || is_exception_frame(frame))
@@ -504,7 +506,8 @@ impl ProbeWorker {
                     }
                     let instruction_set = runtime_isa
                         .or_else(|| self.program_code.as_ref().map(|c| c.instruction_set))?;
-                    self.stack_frames
+                    self.stack
+                        .frames
                         .iter()
                         .skip(1)
                         .find(|frame| !frame.is_inlined)
@@ -531,6 +534,7 @@ impl ProbeWorker {
                         kind,
                         origin_pc,
                         program_code: self.program_code.as_ref(),
+                        ram: self.remote_image.as_ref().map(|(_, ram)| ram.as_slice()),
                         step_out_target,
                         force_mask_primask: self.debug_settings.force_mask_primask,
                         step_breakpoint: &mut self.temporary_breakpoint,

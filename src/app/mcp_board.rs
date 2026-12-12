@@ -167,16 +167,19 @@ fn authorized_mcp_board_loop() {
                 json!({"session_id":s["session_id"],"stop_ref":s["stop_ref"],"sections":["pc","frames","variables"],"limit":100}),
             );
             let snap = &app.debug_snapshot;
-            let same = inspect["pc"]
-                == snap
-                    .pc
-                    .map(|p| json!(format!("{p:#x}")))
-                    .unwrap_or_default()
+            let same = s["target_state"] == "halted"
+                && s["acquisition_running"] == false
+                && inspect["unwind_incomplete"] == snap.unwind_incomplete
+                && inspect["pc"]
+                    == snap
+                        .pc
+                        .map(|p| json!(format!("{p:#x}")))
+                        .unwrap_or_default()
                 && inspect["frames"].as_array().is_some_and(|v| {
                     v.len() == snap.frames.len()
-                        && v.iter()
-                            .zip(&snap.frames)
-                            .all(|(a, b)| a["function"] == b.function)
+                        && v.iter().zip(&snap.frames).all(|(a, b)| {
+                            a["function"] == b.function && !b.function.contains(" : ERROR")
+                        })
                 })
                 && inspect["variables"].as_array().is_some_and(|v| {
                     v.len() == snap.variables.len()

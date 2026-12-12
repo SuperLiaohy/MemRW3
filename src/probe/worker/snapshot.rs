@@ -127,28 +127,26 @@ impl ProbeWorker {
                 .and_then(|code| code.disassemble(None, debug_info, runtime_isa).ok())
                 .unwrap_or_default()
         };
-        let stack_frames = if let Some(debug_info) = debug_info {
-            let exception_handler = exception_handler_for_core(core.core_type());
-            match debug_info.unwind(
-                &mut Inspection {
-                    core,
-                    ram: self.remote_image.as_ref().map(|(_, ram)| ram.as_slice()),
-                },
-                registers.clone(),
-                exception_handler.as_ref(),
+        self.stack = if let Some(debug_info) = debug_info {
+            unwind::capture(
+                core,
+                registers,
+                debug_info,
+                self.program_code.as_ref(),
+                self.remote_image.as_ref().map(|(_, ram)| ram.as_slice()),
                 runtime_isa,
                 64,
-            ) {
-                Ok(frames) => frames,
-                Err(error) => {
-                    warnings.push(format!("调用栈展开失败: {error}"));
-                    Vec::new()
-                }
-            }
+            )
+            .unwrap_or_else(|error| unwind::StackTrace {
+                frames: Vec::new(),
+                warning: Some(error),
+            })
         } else {
-            Vec::new()
+            Default::default()
         };
-        self.stack_frames = stack_frames;
+        if let Some(warning) = &self.stack.warning {
+            warnings.push(format!("调用栈展开不完整: {warning}"));
+        }
         self.selected_frame = 0;
         self.latest_pc = pc;
         self.latest_registers = register_views;
@@ -166,14 +164,14 @@ impl ProbeWorker {
         core: &mut probe_rs::Core<'_>,
         frame_index: usize,
     ) -> Result<(), String> {
-        if frame_index >= self.stack_frames.len() {
+        if frame_index >= self.stack.frames.len() {
             return Ok(());
         }
         let debug_info = self
             .debug_info
             .as_ref()
             .ok_or_else(|| "请先加载 ELF 调试信息".to_owned())?;
-        let frame = &mut self.stack_frames[frame_index];
+        let frame = &mut self.stack.frames[frame_index];
         let Some(cache) = frame.local_variables.as_mut() else {
             return Ok(());
         };
@@ -209,7 +207,8 @@ impl ProbeWorker {
             .as_ref()
             .ok_or_else(|| "请先加载 ELF 调试信息".to_owned())?;
         let frame = self
-            .stack_frames
+            .stack
+            .frames
             .get_mut(frame_index)
             .ok_or_else(|| "栈帧不存在或已失效".to_owned())?;
         let cache = frame
@@ -259,7 +258,8 @@ impl ProbeWorker {
             .map(DebugInfo::endianness)
             .unwrap_or(gimli::RunTimeEndian::Little);
         let frame = self
-            .stack_frames
+            .stack
+            .frames
             .get_mut(frame_index)
             .ok_or_else(|| "栈帧不存在或已失效".to_owned())?;
         let cache = frame
@@ -333,7 +333,8 @@ impl ProbeWorker {
         frame_index: usize,
     ) -> Result<(), String> {
         let variables = self
-            .stack_frames
+            .stack
+            .frames
             .get(frame_index)
             .and_then(|frame| frame.local_variables.as_ref())
             .map(all_cached_variables)
@@ -391,7 +392,8 @@ impl ProbeWorker {
 
     pub(super) fn build_snapshot(&self) -> DebugSnapshot {
         let frames = self
-            .stack_frames
+            .stack
+            .frames
             .iter()
             .enumerate()
             .map(|(index, frame)| StackFrameView {
@@ -431,7 +433,8 @@ impl ProbeWorker {
             })
             .collect();
         let variables = self
-            .stack_frames
+            .stack
+            .frames
             .get(self.selected_frame)
             .and_then(|frame| frame.local_variables.as_ref())
             .map(|cache| flatten_variables(cache, self.selected_frame, &self.local_value_overrides))
@@ -449,6 +452,7 @@ impl ProbeWorker {
             last_step_method: self.last_step_method,
             registers: self.latest_registers.clone(),
             frames,
+            unwind_incomplete: self.stack.warning.is_some(),
             selected_frame: self.selected_frame,
             variables,
             breakpoints,

@@ -365,6 +365,7 @@ pub struct DebugSnapshot {
     pub last_step_method: Option<StepExecutionMethod>,
     pub registers: Vec<RegisterView>,
     pub frames: Vec<StackFrameView>,
+    pub unwind_incomplete: bool,
     pub selected_frame: usize,
     pub variables: Vec<VariableView>,
     pub instructions: Vec<InstructionView>,

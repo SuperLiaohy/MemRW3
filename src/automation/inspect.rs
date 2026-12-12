@@ -36,10 +36,13 @@ pub(super) fn page(s: &DebugSnapshot, args: &Value) -> Result<Value> {
         }
         out[key] = match key {
             "pc" => json!(s.pc.map(|pc| format!("{pc:#x}"))),
-            "frames" => page!(
-                s.frames,
-                |f| json!({"index":f.index,"function":bounded(&f.function),"pc":format!("{:#x}",f.pc),"file":f.source.as_ref().and_then(|l|l.path.rsplit(['/','\\']).next()),"line":f.source.as_ref().and_then(|l|l.line)})
-            ),
+            "frames" => {
+                out["unwind_incomplete"] = json!(s.unwind_incomplete);
+                page!(
+                    s.frames,
+                    |f| json!({"index":f.index,"function":bounded(&f.function),"pc":format!("{:#x}",f.pc),"file":f.source.as_ref().and_then(|l|l.path.rsplit(['/','\\']).next()),"line":f.source.as_ref().and_then(|l|l.line)})
+                )
+            }
             "registers" => page!(s.registers, |r| json!({"name":r.name,"value":r.value})),
             "instructions" => page!(
                 s.instructions,

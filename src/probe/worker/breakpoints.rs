@@ -462,7 +462,7 @@ impl ProbeWorker {
     }
 
     pub(super) fn invalidate_halted_data(&mut self) {
-        self.stack_frames.clear();
+        self.stack = Default::default();
         self.selected_frame = 0;
         self.latest_pc = None;
         self.latest_registers.clear();
