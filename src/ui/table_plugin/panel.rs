@@ -136,8 +136,10 @@ impl MemRWPlugin for TablePluginState {
     }
 
     fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
-        for root in &mut self.roots {
-            root.update_values(ctx.pool, format_value_into);
+        if !ctx.hardware_busy {
+            for root in &mut self.roots {
+                root.update_values(ctx.pool, format_value_into);
+            }
         }
         self.svd.update(
             ctx.register_data,

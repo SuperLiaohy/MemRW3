@@ -28,6 +28,7 @@ impl MemRW3App {
         self.reset_plugin_data();
         for variable in self.session.pool.iter() {
             variable.discard_stream();
+            variable.clear_latest();
         }
 
         self.session.connection = ConnectionState::Flashing {

@@ -119,8 +119,11 @@ impl MemRW3App {
                 else {
                     return;
                 };
+                // A read already in progress when sampling stopped may have
+                // published one last value before the worker handled Flash.
                 for variable in self.session.pool.iter() {
                     variable.discard_stream();
+                    variable.clear_latest();
                 }
                 match result {
                     Ok(()) => {
@@ -229,6 +232,39 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    #[test]
+    fn flash_discards_unseen_table_samples_and_trailing_reads() {
+        use crate::model::{SamplingRequest, ScalarType, VariableSpec};
+        use std::time::Instant;
+
+        let mut app = MemRW3App::new_for_test();
+        // Only simulate the GUI state. The test worker has no probe session.
+        app.session.connection = ConnectionState::Connected;
+        let (id, _) = app.session.pool.intern_and_bind(
+            &VariableSpec {
+                name: "counter".into(),
+                address: 0x2000_0000,
+                scalar_type: ScalarType::U32,
+                size: 4,
+            },
+            true,
+            SamplingRequest::periodic_latest(10.try_into().unwrap()),
+        );
+        let variable = app.session.pool.get(id).unwrap();
+        let (_, mailbox) = variable.latest_subscribers().next().unwrap();
+        let mailbox = mailbox.clone();
+        mailbox.store([1; 8], Instant::now());
+        assert!(app.start_flash_firmware("invalid.txt".into()).is_err());
+        assert!(mailbox.load().is_some());
+        app.start_flash_firmware("test.elf".into()).unwrap();
+        assert!(mailbox.load().is_none());
+        mailbox.store([1; 8], Instant::now());
+        app.handle_probe_event(ProbeEvent::FlashFinished(Ok(())));
+        assert!(mailbox.load().is_none());
+        mailbox.store([1; 8], Instant::now());
+        assert!(mailbox.load().is_some());
     }
 
     #[test]
