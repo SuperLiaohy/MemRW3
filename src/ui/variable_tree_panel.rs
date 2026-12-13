@@ -189,9 +189,19 @@ impl VariableTreePanel {
             });
     }
 
+    pub(crate) fn set_popped(&mut self, popped: bool) {
+        if let Some(target) = self.target.as_mut() {
+            target.popped = popped;
+            if !popped {
+                self.popout_always_on_top = false;
+            }
+            self.drag_state = None;
+        }
+    }
+
     pub fn show_popout(
         &mut self,
-        host_ui: &mut Ui,
+        ctx: &egui::Context,
         plugins: &mut [Box<dyn MemRWPlugin>],
         pool: &mut dyn VariableBinder,
         actions: &mut Vec<PluginAction>,
@@ -207,10 +217,10 @@ impl VariableTreePanel {
         };
         let enabled = enabled(plugin.id());
         let viewport_id = egui::ViewportId::from_hash_of("variable_tree_popout");
-        let host_viewport_id = host_ui.ctx().viewport_id();
+        let host_viewport_id = ctx.viewport_id();
         let title = variable_tree_window_title(plugin.native_window_title());
         let mut close_requested = false;
-        host_ui.ctx().show_viewport_immediate(
+        ctx.show_viewport_immediate(
             viewport_id,
             egui::ViewportBuilder::default()
                 .with_title(title)
@@ -363,14 +373,8 @@ impl VariableTreePanel {
         });
         if close_requested {
             self.close();
-        } else if let Some(popped) = pop_requested
-            && let Some(target) = self.target.as_mut()
-        {
-            target.popped = popped;
-            if !popped {
-                self.popout_always_on_top = false;
-            }
-            self.drag_state = None;
+        } else if let Some(popped) = pop_requested {
+            self.set_popped(popped);
         }
         ui.add_space(3.0);
         ui.separator();

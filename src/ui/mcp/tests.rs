@@ -165,7 +165,7 @@ fn closing_the_native_child_never_issues_a_stop_or_a_connection_request() {
         panel.pinned = true;
         let _ = ctx.run_ui(Default::default(), |ui| {
             let action = panel.show(
-                ui,
+                ui.ctx(),
                 View {
                     status: None,
                     chip: "",

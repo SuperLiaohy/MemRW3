@@ -85,7 +85,7 @@ impl MemRW3App {
         }
     }
 
-    pub(super) fn mcp_panel(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn mcp_panel(&mut self, ctx: &egui::Context) {
         if self.closing_mcp && !self.mcp_blocks_gui() {
             if let Some(s) = self.server.take() {
                 self.mcp.on_stopped(s.controller.stop_log());
@@ -97,7 +97,7 @@ impl MemRW3App {
         }
         let status = self.server.as_ref().map(|s| s.controller.status());
         let action = self.mcp.show(
-            ui,
+            ctx,
             View {
                 status: status.as_ref(),
                 chip: self
@@ -112,10 +112,10 @@ impl MemRW3App {
         );
         let Some(action) = action else { return };
         self.mcp.error.clear();
-        if let Err(e) = self.mcp_action(action, ui.ctx()) {
+        if let Err(e) = self.mcp_action(action, ctx) {
             self.mcp.error = e;
         }
-        ui.ctx().request_repaint();
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     fn mcp_action(&mut self, action: Action, ctx: &egui::Context) -> Result<(), String> {
@@ -220,7 +220,7 @@ mod tests {
             if s == &token))
         );
         app.mcp_action(Action::Stop, &ctx).unwrap();
-        let _ = ctx.run_ui(Default::default(), |ui| app.mcp_panel(ui));
+        app.mcp_panel(&ctx);
         assert!(app.server.is_none());
         assert_eq!(app.mcp.port(), Ok(port));
     }

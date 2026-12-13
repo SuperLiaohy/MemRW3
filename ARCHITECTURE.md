@@ -110,6 +110,8 @@ ui.label(tr!("已采集 {} 个变量", "Collected {} variables", count));
 
 ## 插件边界
 
+`src/app/shell.rs` 在每次 `App::logic` 中处理探针事件、采集队列和插件更新。主窗口最小化或被遮挡时，eframe 会跳过根窗口的 `App::ui`。此时应用继续注册 MCP、插件和变量树的原生窗口。每个窗口单独处理绘制和输入，恢复主窗口时沿用原窗口 ID。
+
 `MemRW3App` 持有：
 
 ```rust

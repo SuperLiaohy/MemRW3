@@ -27,7 +27,7 @@ impl DockLayoutState {
         self.popped.get(plugin_id).copied().unwrap_or(false)
     }
 
-    fn set_popped(&mut self, plugin_id: &str, popped: bool) {
+    pub(crate) fn set_popped(&mut self, plugin_id: &str, popped: bool) {
         self.popped.insert(plugin_id.to_owned(), popped);
         if !popped {
             self.pinned_popouts.remove(plugin_id);
@@ -141,7 +141,7 @@ pub fn show_active_plugin_content(
 
 #[allow(clippy::too_many_arguments)]
 pub fn show_plugin_popouts(
-    ui: &mut Ui,
+    ctx: &egui::Context,
     dock: &mut DockLayoutState,
     plugins: &mut [Box<dyn MemRWPlugin>],
     pool: &mut dyn VariableBinder,
@@ -152,7 +152,7 @@ pub fn show_plugin_popouts(
 ) -> Vec<PluginAction> {
     let mut actions = Vec::new();
     show_popout_viewports(
-        ui,
+        ctx,
         dock,
         plugins,
         pool,
@@ -445,7 +445,7 @@ fn show_plugin_docked(
 
 #[allow(clippy::too_many_arguments)]
 fn show_popout_viewports(
-    ui: &mut Ui,
+    ctx: &egui::Context,
     dock: &mut DockLayoutState,
     plugins: &mut [Box<dyn MemRWPlugin>],
     pool: &mut dyn VariableBinder,
@@ -464,7 +464,7 @@ fn show_popout_viewports(
         let viewport_id = egui::ViewportId::from_hash_of(format!("{plugin_id}_popout_viewport"));
         let title = native_window_title(plugin.as_ref());
         let initial_pinned = dock.is_popout_pinned(&plugin_id);
-        let keep_popped = ui.ctx().show_viewport_immediate(
+        let keep_popped = ctx.show_viewport_immediate(
             viewport_id,
             egui::ViewportBuilder::default()
                 .with_title(title)

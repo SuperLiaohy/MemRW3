@@ -103,7 +103,7 @@ Release 模式下生成的二进制在 `target/release/MemRW3`。
 cargo run --release
 ```
 
-启动后窗口 1280×720，左侧是从窗口顶部贯穿到底部的 VS Code 风格 Activity Bar，Chart 与 Table 作为内置 `MemRWPlugin` 通过图标切换。控制栏和当前插件内容都位于右侧区域；插件可通过右上角 **Pop out** 弹出为原生操作系统窗口，再通过 **Pop in** 回到主界面。插件已 Pop out 时，点击主窗口 Activity Bar 图标会先显示确认对话框，避免误触返回。
+启动后窗口 1280×720，左侧是从窗口顶部贯穿到底部的 VS Code 风格 Activity Bar，Chart 与 Table 作为内置 `MemRWPlugin` 通过图标切换。控制栏和当前插件内容都位于右侧区域；插件可通过右上角 **Pop out** 弹出为原生操作系统窗口，再通过 **Pop in** 回到主界面。插件已 Pop out 时，点击主窗口 Activity Bar 图标会先显示确认对话框，避免误触返回。主窗口最小化时，已弹出的插件、变量树和 MCP 服务窗口仍可单独使用。
 
 ### 2. 加载 ELF 文件
 

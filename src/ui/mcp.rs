@@ -594,8 +594,7 @@ impl Panel {
             .inner
     }
 
-    pub fn show(&mut self, ui: &mut Ui, view: View<'_>) -> Option<Action> {
-        let ctx = ui.ctx();
+    pub fn show(&mut self, ctx: &egui::Context, view: View<'_>) -> Option<Action> {
         let viewport = viewport_id();
         ctx.show_viewport_immediate(
             viewport,
