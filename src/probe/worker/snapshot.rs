@@ -84,7 +84,7 @@ impl ProbeWorker {
             .get_stack_pointer()
             .and_then(|register| register.value)
             .and_then(register_value_u64)
-            .filter(|_| self.remote_image.is_none())
+            .filter(|_| self.debug.inspection_ram().is_none())
             .map(|stack_pointer| read_stack_memory(core, stack_pointer))
         {
             Some(Ok(memory)) => memory,
@@ -109,7 +109,7 @@ impl ProbeWorker {
             {
                 instructions
             } else {
-                if self.remote_image.is_some() {
+                if self.debug.inspection_ram().is_some() {
                     Vec::new()
                 } else {
                     match disassemble_around_pc(core, debug_info, pc, little_endian) {
@@ -133,7 +133,7 @@ impl ProbeWorker {
                 registers,
                 debug_info,
                 self.program_code.as_ref(),
-                self.remote_image.as_ref().map(|(_, ram)| ram.as_slice()),
+                self.debug.inspection_ram(),
                 runtime_isa,
                 64,
             )
@@ -185,12 +185,12 @@ impl ProbeWorker {
             debug_info,
             &mut Inspection {
                 core,
-                ram: self.remote_image.as_ref().map(|(_, ram)| ram.as_slice()),
+                ram: self.debug.inspection_ram(),
             },
             2,
             frame_info,
         );
-        if self.remote_image.is_some() {
+        if self.debug.inspection_ram().is_some() {
             return Ok(());
         }
         self.refresh_cpp_local_values(core, frame_index)
@@ -230,13 +230,13 @@ impl ProbeWorker {
                 cache,
                 &mut Inspection {
                     core,
-                    ram: self.remote_image.as_ref().map(|(_, ram)| ram.as_slice()),
+                    ram: self.debug.inspection_ram(),
                 },
                 &mut variable,
                 frame_info,
             )
             .map_err(|error| format!("展开局部变量失败: {error}"))?;
-        if self.remote_image.is_some() {
+        if self.debug.inspection_ram().is_some() {
             return Ok(());
         }
         self.refresh_cpp_local_values(core, frame_index)
@@ -445,8 +445,7 @@ impl ProbeWorker {
             program_generation: self.program_generation,
             stop_id: self.stop_id,
             target_state: self.target_state,
-            mode: self.debug_mode,
-            remote_image: self.remote_image.is_some(),
+            mode: self.debug.mode(),
             instruction_set: self.instruction_set,
             pc: self.latest_pc,
             last_step_method: self.last_step_method,
@@ -460,7 +459,7 @@ impl ProbeWorker {
             inline_disassembly: self.latest_inline_disassembly.clone(),
             stack_memory: self.latest_stack_memory.clone(),
             warnings: self.latest_debug_warnings.clone(),
-            breakpoint_capacity: self.breakpoint_capacity,
+            breakpoint_capacity: self.debug.capacity(),
             program_path: self.program_path.clone(),
             source_files: self.source_index.files().to_vec(),
             executable_lines: self.source_index.executable_lines(),

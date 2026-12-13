@@ -280,12 +280,11 @@ impl ProbeWorker {
             }
             job.phase("quiesce");
             job.check()?;
-            if let Err(error) = self.disarm_breakpoints(Some(&mut core)) {
+            if let Err(error) = self.debug_stop(Some(&mut core)) {
                 self.publish_debug_error(None, error);
                 return Err("breakpoint_cleanup_failed");
             }
             if let Err(e) = job.begin_flash() {
-                self.reconcile_breakpoints(Some(&mut core));
                 self.publish_debug(None);
                 return Err(e);
             }
@@ -309,7 +308,7 @@ impl ProbeWorker {
         self.debug_info = Some(debug);
         self.source_index = index;
         self.program_code = Some(code);
-        self.remote_image = Some((model.clone(), job.owner.target.memory.ram.clone()));
+        self.deployed_image = Some((model.clone(), job.owner.target.memory.ram.clone()));
         self.emit(ProbeEvent::ImageChanged {
             generation,
             path,
@@ -325,15 +324,16 @@ impl ProbeWorker {
             return Err("reset_failed");
         }
         self.verified_digest = Some(request.artifact.sha256.clone());
-        self.debug_mode = DebugMode::Agent;
-        self.breakpoint_capacity = core.available_breakpoint_units().ok();
         job.phase("arm");
         for view in self.breakpoints.values_mut() {
             if matches!(view.spec, BreakpointSpec::Instruction { .. }) {
                 view.enabled = false;
             }
         }
-        self.reconcile_breakpoints(Some(&mut core));
+        self.activate_debug(
+            DebugOwner::Agent(job.owner.target.memory.ram.clone()),
+            Some(&mut core),
+        );
         if self.breakpoints.values().any(|v| v.enabled && !v.verified) {
             self.publish_stop(&mut core)?;
             return Err("breakpoint_install_failed");
@@ -472,7 +472,7 @@ impl ProbeWorker {
         if self.verified_digest.as_ref() != Some(&digest) || generation != self.program_generation {
             return Err("stale_image");
         }
-        let (model, ram) = self.remote_image.as_ref().ok_or("unverified_image")?;
+        let (model, ram) = self.deployed_image.as_ref().ok_or("unverified_image")?;
         let banks = &job.owner.target.memory.ram;
         let permitted: Vec<_> = ram
             .iter()

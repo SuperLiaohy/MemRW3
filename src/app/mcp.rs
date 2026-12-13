@@ -65,7 +65,7 @@ impl MemRW3App {
 
     fn transfer_to_agent(&mut self, controller: &std::sync::Arc<Controller>) -> Result<(), String> {
         if self.session.connection != ConnectionState::Connected
-            || self.closing_mcp
+            || self.server.as_ref().is_some_and(Server::is_stopping)
             || self.mcp_blocks_gui()
         {
             return Err(tr!("设备未就绪。", "Target is not ready.").into());
@@ -85,13 +85,16 @@ impl MemRW3App {
         }
     }
 
-    pub(super) fn mcp_panel(&mut self, ctx: &egui::Context) {
-        if self.closing_mcp && !self.mcp_blocks_gui() {
-            if let Some(s) = self.server.take() {
-                self.mcp.on_stopped(s.controller.stop_log());
-            }
-            self.closing_mcp = false;
+    pub(super) fn finish_mcp_stop(&mut self) {
+        if self.server.as_ref().is_some_and(Server::is_stopping)
+            && !self.mcp_blocks_gui()
+            && let Some(server) = self.server.take()
+        {
+            self.mcp.on_stopped(server.controller.stop_log());
         }
+    }
+
+    pub(super) fn mcp_panel(&mut self, ctx: &egui::Context) {
         if !self.mcp.open {
             return;
         }
@@ -107,7 +110,7 @@ impl MemRW3App {
                 connected: self.session.connection.is_connected(),
                 busy: self.session.connection.is_busy() || self.mcp_blocks_gui(),
                 acquiring: self.session.acquisition.is_requested(),
-                closing: self.closing_mcp,
+                closing: self.server.as_ref().is_some_and(Server::is_stopping),
             },
         );
         let Some(action) = action else { return };
@@ -121,9 +124,11 @@ impl MemRW3App {
     fn mcp_action(&mut self, action: Action, ctx: &egui::Context) -> Result<(), String> {
         match action {
             Action::Start => self.start_mcp(ctx)?,
-            Action::Stop | Action::TakeOver => {
-                self.take_over_mcp();
-                self.closing_mcp = matches!(action, Action::Stop);
+            Action::TakeOver => self.take_over_mcp(),
+            Action::Stop => {
+                if let Some(server) = &mut self.server {
+                    server.request_stop();
+                }
             }
             Action::HandBack => {
                 if let Some(controller) = self.server.as_ref().map(|s| s.controller.clone()) {
@@ -220,7 +225,8 @@ mod tests {
             if s == &token))
         );
         app.mcp_action(Action::Stop, &ctx).unwrap();
-        app.mcp_panel(&ctx);
+        assert!(app.server.as_ref().unwrap().is_stopping());
+        app.finish_mcp_stop();
         assert!(app.server.is_none());
         assert_eq!(app.mcp.port(), Ok(port));
     }

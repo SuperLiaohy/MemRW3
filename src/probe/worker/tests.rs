@@ -59,22 +59,28 @@ fn stop_interrupts_source_stepping_and_handoff_drops_sampling_debug_state() {
     );
     for mode in [DebugMode::Acquisition, DebugMode::Agent] {
         let (mut worker, c) = worker_and_controller();
-        worker.debug_mode = mode;
+        worker.activate_debug(
+            match mode {
+                DebugMode::Agent => super::DebugOwner::Agent(vec![]),
+                DebugMode::Acquisition => super::DebugOwner::Acquisition,
+                DebugMode::Off => unreachable!(),
+            },
+            None,
+        );
         worker.last_handled_request_id = Some(9);
         worker.temporary_breakpoint = Some(8);
         worker.hw_breakpoints.track_installed(8);
         worker.latest_pc = Some(8);
-        worker.breakpoint_capacity = Some(6);
         worker.target_state = TargetState::Halted {
             reason: ModelHaltReason::HardwareBreakpoint,
         };
         let transfer = c.prepare_control().unwrap();
         assert_eq!(c.describe()["control"], false);
         worker.end_sampling(None, Some(transfer));
-        assert_eq!(worker.debug_mode, DebugMode::Off);
+        assert_eq!(worker.debug.mode(), DebugMode::Off);
         assert!(worker.hw_breakpoints.is_empty());
         assert!(worker.temporary_breakpoint.is_none());
-        assert!(worker.breakpoint_capacity.is_none());
+        assert!(worker.debug.capacity().is_none());
         assert!(worker.latest_pc.is_none());
         assert_eq!(worker.last_handled_request_id, Some(9));
         assert_eq!(c.describe()["control"], true);
@@ -94,11 +100,12 @@ fn release_and_takeover_detach_agent_before_the_gui_can_sample() {
         let (mut worker, c) = worker_and_controller();
         worker.verified_digest = Some("1".repeat(64));
         worker.end_sampling(None, Some(c.prepare_control().unwrap()));
-        worker.debug_mode = DebugMode::Agent;
+        worker.deployed_image = Some((Default::default(), vec![0x20000000..0x20010000]));
+        worker.activate_debug(super::DebugOwner::Agent(vec![0x20000000..0x20010000]), None);
+        assert!(worker.debug.inspection_ram().is_some());
         worker.latest_pc = Some(8);
         worker.temporary_breakpoint = Some(8);
         worker.hw_breakpoints.track_installed(8);
-        worker.breakpoint_capacity = Some(6);
         worker.target_state = TargetState::Halted {
             reason: ModelHaltReason::HardwareBreakpoint,
         };
@@ -137,16 +144,23 @@ fn release_and_takeover_detach_agent_before_the_gui_can_sample() {
         if let Some(response) = response {
             assert_eq!(response.join().unwrap().unwrap()["released"], true);
         }
-        assert_eq!(worker.debug_mode, DebugMode::Off);
+        assert_eq!(worker.debug.mode(), DebugMode::Off);
         assert!(worker.hw_breakpoints.is_empty());
         assert!(worker.temporary_breakpoint.is_none());
-        assert!(worker.breakpoint_capacity.is_none());
+        assert!(worker.debug.capacity().is_none());
         assert!(worker.latest_pc.is_none());
+        assert!(worker.debug.inspection_ram().is_none());
+        assert!(worker.deployed_image.is_some());
         assert_eq!(c.status().state, AgentState::Manual);
         assert!(c.blocks_gui(before));
         assert!(!c.blocks_gui(worker.debug_revision));
         assert_eq!(c.describe()["debug_active"], false);
         assert_eq!(c.describe()["artifact_sha256"], "1".repeat(64));
+        worker.acquisition.start(false);
+        worker.activate_debug(super::DebugOwner::Acquisition, None);
+        assert!(worker.debug.inspection_ram().is_none());
+        assert_eq!(worker.debug.mode(), DebugMode::Acquisition);
+        worker.acquisition.stop();
         worker.end_sampling(None, Some(c.prepare_control().unwrap()));
         assert!(c.describe()["stop_ref"].is_null());
         worker.clear_connection();
@@ -163,10 +177,17 @@ fn server_shutdown_only_detaches_agent_owned_debug() {
         worker.end_sampling(None, Some(c.prepare_control().unwrap()));
         c.revoke();
         drop(c);
-        worker.debug_mode = mode;
+        worker.activate_debug(
+            match mode {
+                DebugMode::Agent => super::DebugOwner::Agent(vec![]),
+                DebugMode::Acquisition => super::DebugOwner::Acquisition,
+                DebugMode::Off => unreachable!(),
+            },
+            None,
+        );
         worker.finish_returned_debug(None);
         assert_eq!(
-            worker.debug_mode == DebugMode::Off,
+            worker.debug.mode() == DebugMode::Off,
             mode == DebugMode::Agent
         );
     }

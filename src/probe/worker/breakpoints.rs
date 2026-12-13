@@ -129,7 +129,7 @@ impl ProbeWorker {
         };
         let address = resolution.address;
         let relocation = breakpoint_relocation(&spec, &resolution);
-        if self.debug_mode == DebugMode::Off {
+        if self.debug.mode() == DebugMode::Off {
             if let Some(view) = self.breakpoints.get_mut(&id) {
                 view.address = Some(address);
                 view.verified = false;

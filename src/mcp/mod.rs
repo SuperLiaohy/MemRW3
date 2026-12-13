@@ -183,13 +183,21 @@ impl Server {
             thread: Some(thread),
         })
     }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stop.is_none()
+    }
+
+    pub fn request_stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            self.controller.revoke();
+            let _ = stop.send(());
+        }
+    }
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        self.controller.revoke();
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
+        self.request_stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

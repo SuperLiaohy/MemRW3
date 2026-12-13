@@ -362,7 +362,6 @@ pub enum DebugMode {
 
 #[derive(Debug, Clone, Default)]
 pub struct DebugSnapshot {
-    pub remote_image: bool,
     pub revision: u64,
     pub last_handled_request_id: Option<u64>,
     pub program_generation: u64,

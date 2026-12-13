@@ -14,6 +14,7 @@ mod variables;
 
 use breakpoints::HwBreakpointTable;
 use code::ProgramCode;
+use debug::DebugOwner;
 use source_index::SourceIndex;
 use variables::LocalValueOverride;
 
@@ -247,7 +248,7 @@ enum DisconnectedExit {
 
 struct ProbeWorker {
     observer: std::sync::Weak<Controller>,
-    remote_image: Option<(crate::dwarf::model::DwarfModel, Vec<std::ops::Range<u64>>)>,
+    deployed_image: Option<(crate::dwarf::model::DwarfModel, Vec<std::ops::Range<u64>>)>,
     verified_digest: Option<String>,
     probe: ProbeSession,
     acquisition: Arc<Acquisition>,
@@ -262,7 +263,7 @@ struct ProbeWorker {
     program_path: Option<String>,
     source_index: SourceIndex,
     target_state: TargetState,
-    debug_mode: DebugMode,
+    debug: debug::DebugSession,
     debug_settings: DebugSettings,
     instruction_set: Option<TargetIsa>,
     debug_revision: u64,
@@ -280,7 +281,6 @@ struct ProbeWorker {
     latest_inline_disassembly: Option<InlineDisassemblyResponse>,
     latest_stack_memory: Vec<StackMemoryWord>,
     latest_debug_warnings: Vec<String>,
-    breakpoint_capacity: Option<u32>,
     last_latest_acquisition: Instant,
     temporary_breakpoint: Option<u64>,
     local_value_overrides: HashMap<(usize, i64), LocalValueOverride>,
@@ -301,7 +301,7 @@ impl ProbeWorker {
         } = io;
         Self {
             observer: Default::default(),
-            remote_image: None,
+            deployed_image: None,
             verified_digest: None,
             probe: ProbeSession::default(),
             acquisition,
@@ -316,7 +316,7 @@ impl ProbeWorker {
             program_path: None,
             source_index: SourceIndex::default(),
             target_state: TargetState::Disconnected,
-            debug_mode: DebugMode::Off,
+            debug: Default::default(),
             debug_settings: DebugSettings::default(),
             instruction_set: None,
             debug_revision: 0,
@@ -334,7 +334,6 @@ impl ProbeWorker {
             latest_inline_disassembly: None,
             latest_stack_memory: Vec::new(),
             latest_debug_warnings: Vec::new(),
-            breakpoint_capacity: None,
             last_latest_acquisition: Instant::now() - Duration::from_secs(1),
             temporary_breakpoint: None,
             local_value_overrides: HashMap::new(),
@@ -401,7 +400,7 @@ impl ProbeWorker {
                         self.finish_link_lost(error);
                     }
                     CoreLoopOutcome::Exit(ConnectedExit::Shutdown) => {
-                        self.acquisition.stop();
+                        self.release_connection();
                         return;
                     }
                     CoreLoopOutcome::OpenCoreFailed(message) => {
@@ -417,7 +416,7 @@ impl ProbeWorker {
                 match self.run_disconnected(&mut session) {
                     DisconnectedExit::Connected => {}
                     DisconnectedExit::Shutdown => {
-                        self.acquisition.stop();
+                        self.release_connection();
                         return;
                     }
                 }
@@ -547,7 +546,7 @@ impl ProbeWorker {
             }
 
             self.finish_returned_debug(Some(core));
-            if self.debug_mode != DebugMode::Off
+            if self.debug.mode() != DebugMode::Off
                 && self.last_status_poll.elapsed() >= Duration::from_millis(50)
             {
                 self.last_status_poll = Instant::now();
@@ -636,7 +635,7 @@ impl ProbeWorker {
             if wait.is_zero() {
                 continue;
             }
-            if self.debug_mode != DebugMode::Off {
+            if self.debug.mode() != DebugMode::Off {
                 wait = wait
                     .min(Duration::from_millis(50).saturating_sub(self.last_status_poll.elapsed()));
             }
@@ -761,13 +760,7 @@ impl ProbeWorker {
     }
 
     fn handle_connect(&mut self, session: &mut Option<Session>, request: ProbeSettings) -> bool {
-        self.last_step_method = None;
-        self.debug_mode = DebugMode::Off;
-        self.instruction_set = None;
-        self.breakpoint_capacity = None;
-        self.temporary_breakpoint = None;
-        self.hw_breakpoints.clear_offline();
-        self.invalidate_halted_data();
+        self.disconnect_debug();
 
         let result = match ProbeSession::connect(&request) {
             Ok(mut new_session) => {
@@ -795,7 +788,7 @@ impl ProbeWorker {
         };
         if connected {
             // Keep the offline display until a new target actually connects.
-            self.forget_remote_image();
+            self.forget_deployed_image();
             self.reconcile_breakpoints(None);
         }
         self.publish_debug(None);
@@ -808,7 +801,7 @@ impl ProbeWorker {
 
     fn handle_flash(&mut self, session: &mut Session, path: &std::path::Path) {
         self.last_step_method = None;
-        self.forget_remote_image();
+        self.forget_deployed_image();
         let result = ProbeSession::flash_firmware(session, path);
         self.target_state = TargetState::Unknown;
         self.invalidate_halted_data();
@@ -817,16 +810,16 @@ impl ProbeWorker {
     }
 
     fn cleanup_before_disconnect(&mut self, core: &mut probe_rs::Core<'_>) {
-        if let Err(error) = self.disarm_breakpoints(Some(core)) {
+        if let Err(error) = self.debug_stop(Some(core)) {
             self.publish_debug_error(None, error);
         }
     }
 
-    fn forget_remote_image(&mut self) {
+    fn forget_deployed_image(&mut self) {
         if let Some(c) = self.observer.upgrade() {
             c.invalidate_image();
         }
-        if self.remote_image.is_some() {
+        if self.deployed_image.is_some() {
             let generation = self.begin_image_change();
             self.emit(ProbeEvent::ImageChanged {
                 generation,
@@ -838,8 +831,7 @@ impl ProbeWorker {
 
     fn begin_image_change(&mut self) -> u64 {
         self.probe.set_acq_plan(AcqPlan::default());
-        self.debug_mode = DebugMode::Off;
-        self.breakpoint_capacity = None;
+        debug_assert_eq!(self.debug.mode(), DebugMode::Off);
         self.target_state = TargetState::Unknown;
         let generation = self.program_generation.wrapping_add(1).max(1);
         self.clear_program_data(generation);
@@ -849,7 +841,7 @@ impl ProbeWorker {
     fn clear_program_data(&mut self, generation: u64) {
         self.last_step_method = None;
         self.verified_digest = None;
-        self.remote_image = None;
+        self.deployed_image = None;
         self.debug_info = None;
         self.program_generation = generation;
         self.program_path = None;
@@ -866,19 +858,18 @@ impl ProbeWorker {
     }
 
     fn clear_connection(&mut self) {
+        self.release_connection();
+        self.publish_debug(None);
+    }
+
+    /// Shutdown uses the same teardown without notifying a closing UI.
+    fn release_connection(&mut self) {
         if let Some(c) = std::mem::take(&mut self.observer).upgrade() {
             c.disconnected();
         }
         self.acquisition.stop();
         self.verified_digest = None;
-        self.last_step_method = None;
-        self.temporary_breakpoint = None;
-        self.hw_breakpoints.clear_offline();
-        self.debug_mode = DebugMode::Off;
-        self.instruction_set = None;
-        self.target_state = TargetState::Disconnected;
-        self.invalidate_halted_data();
-        self.breakpoint_capacity = None;
+        self.disconnect_debug();
         for breakpoint in self.breakpoints.values_mut() {
             breakpoint.verified = false;
             breakpoint.status = if breakpoint.enabled {
@@ -887,7 +878,6 @@ impl ProbeWorker {
                 BreakpointStatus::Disabled
             };
         }
-        self.publish_debug(None);
     }
 
     fn finish_link_lost(&mut self, error: String) {
@@ -907,7 +897,7 @@ impl ProbeWorker {
         reset_debug: bool,
         mut core: Option<&mut probe_rs::Core<'_>>,
     ) {
-        let cleanup = if self.debug_mode == DebugMode::Agent {
+        let cleanup = if self.debug.mode() == DebugMode::Agent {
             self.debug_stop(core.as_deref_mut())
         } else {
             self.disarm_breakpoints(core.as_deref_mut())
@@ -917,8 +907,7 @@ impl ProbeWorker {
             c.invalidate_image();
         }
         if let Err(error) = cleanup {
-            self.debug_mode = DebugMode::Off;
-            self.breakpoint_capacity = None;
+            self.finish_debug_stop(self.target_state);
             self.publish_debug(None);
             self.emit(ProbeEvent::ProgramLoaded {
                 generation,

@@ -463,6 +463,7 @@ fn empty_debug_plugin_renders_without_hardware() {
         let actions = plugin.render(
             ui,
             PluginRenderContext {
+                access: super::HardwareAccess::Gui,
                 pool: &pool,
                 running: false,
                 timer_started: false,
@@ -685,7 +686,7 @@ fn large_source_view_only_renders_visible_rows() {
 
         SOURCE_ROWS_RENDERED.with(|count| count.set(0));
         SOURCE_ROW_WIDTHS.with(|widths| widths.borrow_mut().clear());
-        render_source_code(ui, &mut plugin);
+        render_source_code(ui, &mut plugin, super::HardwareAccess::Gui);
         let rendered = SOURCE_ROWS_RENDERED.with(std::cell::Cell::get);
         assert!(rendered > 0);
         assert!(
@@ -804,7 +805,7 @@ fn long_source_line_expands_uniform_row_width_for_horizontal_scrolling() {
             .insert("/virtual/wide.c".to_owned(), Ok(lines));
 
         SOURCE_ROW_WIDTHS.with(|widths| widths.borrow_mut().clear());
-        render_source_code(ui, &mut plugin);
+        render_source_code(ui, &mut plugin, super::HardwareAccess::Gui);
         let widths = SOURCE_ROW_WIDTHS.with(|widths| widths.borrow().clone());
         assert_eq!(widths.len(), 2);
         assert!(
@@ -929,7 +930,7 @@ fn locating_source_and_disassembly_targets_resets_horizontal_scroll_to_left_edge
             },
             |ui| {
                 eframe::egui::CentralPanel::default().show_inside(ui, |ui| {
-                    render_source_code(ui, &mut plugin);
+                    render_source_code(ui, &mut plugin, super::HardwareAccess::Gui);
                 });
             },
         );
@@ -1102,7 +1103,7 @@ fn hovering_source_gutter_never_switches_to_text_or_hidden_cursor() {
         },
         |ui| {
             eframe::egui::CentralPanel::default().show_inside(ui, |ui| {
-                render_source_code(ui, &mut plugin);
+                render_source_code(ui, &mut plugin, super::HardwareAccess::Gui);
             });
         },
     );
@@ -1117,7 +1118,7 @@ fn hovering_source_gutter_never_switches_to_text_or_hidden_cursor() {
         },
         |ui| {
             eframe::egui::CentralPanel::default().show_inside(ui, |ui| {
-                render_source_code(ui, &mut plugin);
+                render_source_code(ui, &mut plugin, super::HardwareAccess::Gui);
             });
         },
     );
@@ -1136,7 +1137,7 @@ fn hovering_source_gutter_never_switches_to_text_or_hidden_cursor() {
         },
         |ui| {
             eframe::egui::CentralPanel::default().show_inside(ui, |ui| {
-                render_source_code(ui, &mut plugin);
+                render_source_code(ui, &mut plugin, super::HardwareAccess::Gui);
             });
         },
     );
@@ -1164,4 +1165,61 @@ fn paused_debugger_applies_detach_without_an_update_or_render() {
     assert!(!plugin.snapshot.is_active());
     assert!(plugin.snapshot.pc.is_none());
     assert!(!plugin.is_command_pending());
+}
+
+#[test]
+fn source_and_split_views_reopen_local_files_on_the_same_image_after_handoff() {
+    use super::HardwareAccess;
+    use crate::model::{DebugMode, DebugSnapshot};
+    let path = canonical_source_path(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
+    for view in [CodeView::Source, CodeView::Split] {
+        let mut plugin = super::DebugPluginState::default();
+        let mut snapshot = DebugSnapshot {
+            revision: 7,
+            program_generation: 3,
+            mode: DebugMode::Agent,
+            source_files: vec![path.clone()],
+            ..Default::default()
+        };
+        plugin.on_debug_snapshot(&snapshot);
+        plugin.open_source(path.clone());
+        plugin.code_view = view;
+        let draw = |plugin: &mut super::DebugPluginState, access| {
+            eframe::egui::__run_test_ui(|ui| {
+                ui.set_width(1200.0);
+                ui.set_height(620.0);
+                super::code::render_code(ui, plugin, access);
+            });
+        };
+        draw(&mut plugin, HardwareAccess::Agent);
+        assert!(plugin.source_cache.is_empty());
+        snapshot.revision += 1;
+        snapshot.mode = DebugMode::Off;
+        plugin.on_debug_snapshot(&snapshot);
+        // The last worker snapshot can arrive before the UI barrier clears.
+        draw(&mut plugin, HardwareAccess::Agent);
+        assert!(plugin.source_cache.is_empty());
+        draw(&mut plugin, HardwareAccess::Gui);
+        let lines = plugin.source_cache[&path].as_ref().unwrap();
+        assert!(lines.iter().any(|line| line.starts_with("fn main()")));
+        assert_eq!(plugin.code_view, view);
+        plugin.invalidate_source_caches();
+        draw(&mut plugin, HardwareAccess::Agent);
+        assert!(plugin.source_cache.is_empty());
+        draw(&mut plugin, HardwareAccess::Gui);
+        assert!(plugin.source_cache[&path].is_ok());
+    }
+}
+
+#[test]
+fn automatic_source_read_rejects_raw_network_paths_and_directories() {
+    use super::source_paths::read_local_source;
+    let share = "//example.invalid/share/main.c";
+    assert_eq!(
+        read_local_source(share, share).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let local = concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs");
+    assert!(read_local_source(share, local).is_ok());
+    assert!(read_local_source("dir", env!("CARGO_MANIFEST_DIR")).is_err());
 }

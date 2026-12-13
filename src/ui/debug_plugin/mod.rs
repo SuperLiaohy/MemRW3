@@ -11,8 +11,8 @@ use crate::model::{
 };
 use crate::tr;
 use crate::ui::plugin::{
-    MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, VariableBinder,
-    VariableCandidate,
+    HardwareAccess, MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext,
+    VariableBinder, VariableCandidate,
 };
 
 mod workspace;
@@ -460,7 +460,7 @@ impl MemRWPlugin for DebugPluginState {
             |ui| render_navigator(ui, self),
         );
         show_pane(ui, ("debug_editor", ctx.viewport_id), rects.editor, |ui| {
-            render_code(ui, self)
+            render_code(ui, self, ctx.access)
         });
         show_pane(
             ui,

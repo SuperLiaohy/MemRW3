@@ -3,7 +3,77 @@ use super::*;
 use super::code::*;
 use super::source_step::*;
 
+/// Only the debug lifecycle can install or remove an owner. The Agent's
+/// inspection limits expire with its session, even when the ELF is retained.
+pub(super) enum DebugOwner {
+    Acquisition,
+    Agent(Vec<std::ops::Range<u64>>),
+}
+
+#[derive(Default)]
+pub(super) struct DebugSession {
+    owner: Option<DebugOwner>,
+    capacity: Option<u32>,
+}
+
+impl DebugSession {
+    pub(super) fn mode(&self) -> DebugMode {
+        match self.owner {
+            None => DebugMode::Off,
+            Some(DebugOwner::Acquisition) => DebugMode::Acquisition,
+            Some(DebugOwner::Agent(_)) => DebugMode::Agent,
+        }
+    }
+
+    pub(super) fn capacity(&self) -> Option<u32> {
+        self.capacity
+    }
+
+    pub(super) fn inspection_ram(&self) -> Option<&[std::ops::Range<u64>]> {
+        match &self.owner {
+            Some(DebugOwner::Agent(ram)) => Some(ram),
+            _ => None,
+        }
+    }
+}
+
 impl ProbeWorker {
+    pub(super) fn activate_debug(
+        &mut self,
+        owner: DebugOwner,
+        mut core: Option<&mut probe_rs::Core<'_>>,
+    ) {
+        debug_assert_eq!(self.debug.mode(), DebugMode::Off);
+        self.debug = DebugSession {
+            owner: Some(owner),
+            capacity: core
+                .as_deref_mut()
+                .and_then(|c| c.available_breakpoint_units().ok()),
+        };
+        self.last_step_method = None;
+        self.sync_acquisition_with_target();
+        self.reconcile_breakpoints(core);
+    }
+
+    /// Called after disarm, including a failed disarm. Retain failed hardware
+    /// addresses so the next stop can retry the actual removal.
+    pub(super) fn finish_debug_stop(&mut self, target: TargetState) {
+        self.debug = DebugSession::default();
+        self.last_step_method = None;
+        self.invalidate_halted_data();
+        self.target_state = target;
+        self.sync_acquisition_with_target();
+        self.reconcile_breakpoints(None);
+    }
+
+    /// There is no longer a live core on which to retry comparator removals.
+    pub(super) fn disconnect_debug(&mut self) {
+        self.instruction_set = None;
+        self.temporary_breakpoint = None;
+        self.hw_breakpoints.clear_offline();
+        self.finish_debug_stop(TargetState::Disconnected);
+    }
+
     pub(super) fn handle_debug_command(
         &mut self,
         request_id: u64,
@@ -22,13 +92,13 @@ impl ProbeWorker {
                 | DebugCommand::WriteVariable { .. }
                 | DebugCommand::Refresh
         );
-        if requires_active && self.debug_mode == DebugMode::Off {
+        if requires_active && self.debug.mode() == DebugMode::Off {
             self.last_handled_request_id = Some(request_id);
             self.publish_debug_error(Some(request_id), "请先启动 DebugPlugin".to_owned());
             return;
         }
         if requires_active
-            && self.debug_mode == DebugMode::Acquisition
+            && self.debug.mode() == DebugMode::Acquisition
             && !self.acquisition.is_requested()
         {
             self.last_handled_request_id = Some(request_id);
@@ -165,7 +235,7 @@ impl ProbeWorker {
         mode: DebugStartMode,
     ) -> Result<(), String> {
         self.last_step_method = None;
-        if self.debug_mode != DebugMode::Off {
+        if self.debug.mode() != DebugMode::Off {
             return Ok(());
         }
         if !self.acquisition.is_requested() {
@@ -199,11 +269,8 @@ impl ProbeWorker {
         };
 
         self.instruction_set = core.instruction_set().ok().map(TargetIsa::from);
-        self.breakpoint_capacity = core.available_breakpoint_units().ok();
         self.target_state = target_state(status);
-        self.debug_mode = DebugMode::Acquisition;
-        self.sync_acquisition_with_target();
-        self.reconcile_breakpoints(Some(core));
+        self.activate_debug(DebugOwner::Acquisition, Some(core));
         if self.target_state.is_halted() {
             self.stop_id = self.stop_id.wrapping_add(1);
             if let Err(error) = self.refresh_halted_data_at(core, known_pc) {
@@ -219,7 +286,7 @@ impl ProbeWorker {
     /// Run on the worker between jobs, including after a late cancellation.
     /// A stopped server cannot leave an orphaned debug session on the probe.
     pub(super) fn finish_returned_debug(&mut self, core: Option<&mut probe_rs::Core<'_>>) {
-        if self.debug_mode == DebugMode::Agent
+        if self.debug.mode() == DebugMode::Agent
             && self.observer.upgrade().is_none_or(|c| c.return_pending())
         {
             self.end_sampling(core, None);
@@ -246,18 +313,14 @@ impl ProbeWorker {
         &mut self,
         mut core: Option<&mut probe_rs::Core<'_>>,
     ) -> Result<(), String> {
-        if self.debug_mode == DebugMode::Off
+        if self.debug.mode() == DebugMode::Off
             && self.temporary_breakpoint.is_none()
             && self.hw_breakpoints.is_empty()
         {
             return Ok(());
         }
-        self.last_step_method = None;
         let cleanup = self.disarm_breakpoints(core.as_deref_mut());
-        self.debug_mode = DebugMode::Off;
-        self.breakpoint_capacity = None;
-        self.invalidate_halted_data();
-        self.target_state = if let Some(active_core) = core {
+        let target = if let Some(active_core) = core {
             active_core
                 .status()
                 .map(target_state)
@@ -265,8 +328,7 @@ impl ProbeWorker {
         } else {
             TargetState::Disconnected
         };
-        self.sync_acquisition_with_target();
-        self.reconcile_breakpoints(None);
+        self.finish_debug_stop(target);
         cleanup
     }
 
@@ -538,7 +600,7 @@ impl ProbeWorker {
                         kind,
                         origin_pc,
                         program_code: self.program_code.as_ref(),
-                        ram: self.remote_image.as_ref().map(|(_, ram)| ram.as_slice()),
+                        ram: self.debug.inspection_ram(),
                         step_out_target,
                         force_mask_primask: self.debug_settings.force_mask_primask,
                         step_breakpoint: &mut self.temporary_breakpoint,

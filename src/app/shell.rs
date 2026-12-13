@@ -3,7 +3,7 @@ use crate::model::ConnectionState;
 
 use crate::tr;
 use crate::ui;
-use crate::ui::plugin::PluginUpdateContext;
+use crate::ui::plugin::{HardwareAccess, PluginUpdateContext};
 use eframe::egui;
 use egui::Ui;
 use std::time::Duration;
@@ -33,9 +33,20 @@ impl eframe::App for MemRW3App {
 }
 
 impl MemRW3App {
+    fn hardware_access(&self) -> HardwareAccess {
+        if self.mcp_blocks_gui() {
+            HardwareAccess::Agent
+        } else if self.session.connection.is_busy() {
+            HardwareAccess::Busy
+        } else {
+            HardwareAccess::Gui
+        }
+    }
+
     fn update_session(&mut self, ctx: &egui::Context) {
         self.system_theme_monitor.apply(ctx);
         self.poll_probe_events();
+        self.finish_mcp_stop();
         if self.session.connection.is_flashing() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -73,7 +84,7 @@ impl MemRW3App {
         }
         let connected = self.session.connection.is_connected();
         let acquisition_requested = self.session.acquisition.is_requested();
-        let hardware_busy = self.session.connection.is_busy() || self.mcp_blocks_gui();
+        let hardware_busy = !self.hardware_access().interactive();
         let mut update_actions = Vec::new();
         for plugin in &mut self.plugins {
             plugin.on_debug_snapshot(&self.debug_snapshot);
@@ -149,8 +160,7 @@ impl MemRW3App {
                 let dock_h = ui.available_height();
                 if dock_h > 0.0 {
                     let running = self.session.acquisition.is_running();
-                    let interaction_enabled =
-                        !self.session.connection.is_busy() && !self.mcp_blocks_gui();
+                    let access = self.hardware_access();
                     let timer_started = self.session.timer_was_started;
                     let pool = &mut self.session.pool;
                     let actions = ui::dock::show_active_plugin_content(
@@ -160,7 +170,7 @@ impl MemRW3App {
                         pool,
                         running,
                         timer_started,
-                        interaction_enabled,
+                        access,
                         &mut self.variable_tree,
                     );
                     self.handle_plugin_actions(actions);
@@ -171,7 +181,7 @@ impl MemRW3App {
 
     fn show_popouts(&mut self, ctx: &egui::Context) {
         let running = self.session.acquisition.is_running();
-        let interaction_enabled = !self.session.connection.is_busy() && !self.mcp_blocks_gui();
+        let access = self.hardware_access();
         let timer_started = self.session.timer_was_started;
         let pool = &mut self.session.pool;
         let popout_actions = ui::dock::show_plugin_popouts(
@@ -181,7 +191,7 @@ impl MemRW3App {
             pool,
             running,
             timer_started,
-            interaction_enabled,
+            access,
             &mut self.variable_tree,
         );
         self.handle_plugin_actions(popout_actions);
@@ -192,7 +202,7 @@ impl MemRW3App {
             &mut self.plugins,
             &mut self.session.pool,
             &mut variable_tree_actions,
-            |id| interaction_enabled && !self.dock.is_plugin_paused(id),
+            |id| access.interactive() && !self.dock.is_plugin_paused(id),
         );
         self.handle_plugin_actions(variable_tree_actions);
         if let Some(plugin_id) = pop_in_plugin {
@@ -297,6 +307,49 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn closing_mcp_waits_for_detach_and_the_applied_gui_revision() {
+        use crate::automation::{Controller, Target};
+        use crate::model::{DebugMode, DebugSnapshot};
+        let mut app = MemRW3App::new_for_test();
+        let controller = Controller::new(
+            Target {
+                chip: "test".into(),
+                memory: Default::default(),
+            },
+            app.session.acquisition.clone(),
+            Default::default(),
+            Box::new(|_, _| panic!("unexpected job")),
+            Box::new(|| {}),
+        );
+        app.server = Some(
+            crate::mcp::Server::start(0, controller.clone(), crate::automation::nonce()).unwrap(),
+        );
+        assert_eq!(app.hardware_access(), HardwareAccess::Gui);
+        let handoff = controller.prepare_control().unwrap();
+        assert_eq!(app.hardware_access(), HardwareAccess::Agent);
+        handoff.complete(Default::default(), None);
+        controller.observe(DebugSnapshot {
+            revision: 1,
+            mode: DebugMode::Agent,
+            ..Default::default()
+        });
+        app.server.as_mut().unwrap().request_stop();
+        app.finish_mcp_stop();
+        assert_eq!(app.hardware_access(), HardwareAccess::Agent);
+        let detached = DebugSnapshot {
+            revision: 2,
+            ..Default::default()
+        };
+        controller.observe(detached.clone());
+        app.finish_mcp_stop();
+        assert_eq!(app.hardware_access(), HardwareAccess::Agent);
+        app.debug_snapshot = detached;
+        app.finish_mcp_stop();
+        assert!(app.server.is_none());
+        assert_eq!(app.hardware_access(), HardwareAccess::Gui);
     }
 
     #[test]

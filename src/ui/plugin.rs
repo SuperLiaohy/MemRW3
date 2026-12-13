@@ -123,7 +123,23 @@ pub enum PluginAction {
     },
 }
 
+/// Application-owned access for this frame. Never infer ownership from the
+/// origin of an ELF, the connection state alone, or a cached debug snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareAccess {
+    Gui,
+    Busy,
+    Agent,
+}
+
+impl HardwareAccess {
+    pub fn interactive(self) -> bool {
+        self == Self::Gui
+    }
+}
+
 pub struct PluginRenderContext<'a> {
+    pub access: HardwareAccess,
     pub pool: &'a VariablePool,
     pub running: bool,
     pub timer_started: bool,

@@ -60,3 +60,25 @@ pub(super) fn build_source_tree(files: &[String]) -> (SourceTreeNode, String) {
     }
     (root, common_root)
 }
+
+/// Raw paths in DWARF can point to network shares or devices. Permit an
+/// explicit user mapping, but never probe an unmapped UNC path automatically.
+pub(super) fn read_local_source(debug_path: &str, local_path: &str) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    if local_path == debug_path && canonical_source_path(local_path).starts_with("//") {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            tr!(
+                "请先在调试设置中映射到本机源码目录。",
+                "Map this path to a local source directory in Debug settings."
+            ),
+        ));
+    }
+    if !std::fs::metadata(local_path)?.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            tr!("需要普通源码文件。", "Expected a regular source file."),
+        ));
+    }
+    std::fs::read_to_string(local_path)
+}

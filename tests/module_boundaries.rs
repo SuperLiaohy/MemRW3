@@ -25,6 +25,45 @@ fn check_module(directory: &Path, forbidden: &[&str]) {
 }
 
 #[test]
+fn debug_and_server_transitions_stay_in_their_lifecycle_modules() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for (directory, owner, forbidden) in [
+        (
+            "probe/worker",
+            "debug.rs",
+            &["self.debug=", "self.debug_mode="][..],
+        ),
+        ("automation", "control.rs", &[".control=Control::"][..]),
+        (
+            "app",
+            "mcp.rs",
+            &["self.server=", "self.server.take(", "self.closing_mcp="][..],
+        ),
+    ] {
+        for entry in fs::read_dir(root.join(directory)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "rs")
+                || path
+                    .file_name()
+                    .is_some_and(|n| n == owner || n == "tests.rs")
+            {
+                continue;
+            }
+            let source = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+            let production = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            let code: String = production.split_whitespace().collect();
+            for raw in forbidden {
+                assert!(
+                    !code.contains(raw),
+                    "{} bypasses {owner} via {raw}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn hardware_dependencies_stay_in_probe() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for layer in ["model", "dwarf", "app", "ui", "automation", "mcp"] {

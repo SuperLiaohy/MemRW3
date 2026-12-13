@@ -126,7 +126,7 @@ plugins: Vec<Box<dyn MemRWPlugin>>
 
 应用在分派前拒绝调试命令或入队失败时，通过 `on_debug_rejected` 解除对应的待处理请求。只有 Worker 可以更新快照的 `last_handled_request_id`。
 
-插件通过 `MemRWPlugin::on_enabled_changed` 接收 Dock 启停变化。
+停靠和弹出的插件统一由 `DockLayoutState::toggle_plugin_paused` 切换。它同时调用 `MemRWPlugin::on_enabled_changed` 并分派返回的动作。仅配置事务替换整组插件时重置暂停记录。
 
 - **ChartPlugin**：暂停时停用所有曲线的 `Stream` `BindingId`（并丢弃未读流缓冲），安全刷盘并关闭活动 CSV 日志。每次录制采用独占新建，重名时为路径增加编号。恢复时重新启用 `Stream` 绑定，若期间发生时间戳重置则自动清空过期曲线历史。工具栏“清空”仅清空 Chart 内存曲线历史，不会截断 CSV 或清空 Table/SVD。
 - **TablePlugin**：暂停时停用已勾选叶子的 `Latest` `BindingId` 并停止 SVD 轮询（保留用户勾选状态）；恢复时按原勾选状态恢复。
@@ -210,6 +210,9 @@ enum TargetState {
 2. 应用发送 `StopAcquisition` 并进入 `StoppingAcquisition`。Worker 打断源码步进，依次处理先前的命令，退出本轮调试、卸载硬件断点并使停机数据失效。逻辑断点保留，停止动作本身不发送复位或继续运行命令。收到 `AcquisitionStopped` 后应用丢弃在途样本，再允许开始新一轮采集。断链时 Worker 和应用分别清理硬件与本地资源。
 3. MCP 交接先预留控制权，`Preparing` 阶段禁止提交硬件作业。只有 Worker 完成清理并提交新快照，匹配本轮的 `Handoff` 才能授予控制权。用户接管会取消该次交接。掉线、交接丢失或断点清理失败都不会授权。清除失败的硬件地址保留至重试或断开连接。
 4. `DebugSnapshot.mode` 标记调试归属。Agent 释放、用户接管、关闭服务或作业故障撤销控制权时，若仍有 `Agent` 调试，控制器保持 `Returning`，禁止新作业和 GUI 硬件操作。Worker 在安全边界调用与全局停止相同的清理流程，卸载断点、停止调试轮询、清除停机快照并保留 MCU 运行状态。`memrw_release` 等待清理确认。暂停的插件也通过 `on_debug_snapshot` 接收最终状态。
+5. `src/automation/control.rs` 封装控制权切换和令牌轮换。主动释放与 GUI 接管共用 `return_control`，关闭服务和析构共用 `Server::request_stop`。应用在消费最终快照后完成服务回收。Agent 只能检查其控制期间由 Agent 调试产生的停机现场。
+6. `src/probe/worker/debug.rs` 独占调试会话启停。通过 `activate_debug` 绑定调试归属、硬件容量和 Agent 读取范围，通过 `debug_stop` 卸载断点并调用 `finish_debug_stop` 清除会话。掉线或重连通过 `disconnect_debug` 清理离线状态。已烧录的映像和摘要可继续供 CSV 作业核验，不参与 GUI 权限判断。
+7. 应用每帧通过 `hardware_access` 向停靠和弹出视图传递相同的访问状态。Agent 控制及交接期间不读取本机源码。交还完成后，源码视图和分栏视图立即恢复正常路径映射和读取，无需重载 ELF。未经用户映射的 UNC 路径不会自动访问。
 
 ## FullSpeed 与 Halt 调度
 
@@ -363,7 +366,7 @@ Debug 工作区底部拆分为局部变量和 CPU 寄存器两个可调整面板
 ELF。重新连接不会自动启动调试；用户选择 Attach 或 Reset 并启动后，Worker 才查询
 硬件断点容量并安装逻辑断点。异步 UI 使用 `request_id` / `revision` / `program_generation` 确定性对账，防止过期结果覆盖新状态或命令被拒时永久锁死待决状态。
 
-Worker 在构造停机快照和计算源码步进深度时统一处理 probe-rs 的栈展开诊断。展开失败时保留有效帧，剔除诊断占位帧。MCP 载入的映像在两条路径上均受 RAM 分区约束。GUI 显示具体警告，`memrw_inspect` 查询 `frames` 时只额外返回 `unwind_incomplete` 标记。
+Worker 在构造停机快照和计算源码步进深度时统一处理 probe-rs 的栈展开诊断。展开失败时保留有效帧，剔除诊断占位帧。Agent 调试期间，读取停机数据受目标 RAM 分区约束。GUI 接管后重新附加时使用手动调试流程。GUI 显示具体警告，`memrw_inspect` 查询 `frames` 时只额外返回 `unwind_incomplete` 标记。
 
 ## MCP 共享调试
 

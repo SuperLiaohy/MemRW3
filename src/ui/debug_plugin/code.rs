@@ -75,7 +75,7 @@ pub(super) fn find_breakpoint_for_spec<'a>(
     }
 }
 
-pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
+pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState, access: HardwareAccess) {
     let mut activate_source = None;
     let mut close_source = None;
     let mut assembly_clicked = false;
@@ -263,7 +263,7 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
     }
     match state.code_view {
         CodeView::Assembly => render_disassembly(ui, state, "debug_disassembly"),
-        CodeView::Source => render_source_code(ui, state),
+        CodeView::Source => render_source_code(ui, state, access),
         CodeView::Split => {
             let available = ui.available_rect_before_wrap();
             let (source_rect, splitter_rect, assembly_rect, effective_ratio) =
@@ -275,7 +275,7 @@ pub(super) fn render_code(ui: &mut Ui, state: &mut DebugPluginState) {
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             source_ui.set_clip_rect(source_rect);
-            render_source_code(&mut source_ui, state);
+            render_source_code(&mut source_ui, state, access);
             let mut assembly_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("debug_split_assembly")
@@ -880,11 +880,15 @@ pub(super) fn render_inline_source_row(
     );
 }
 
-pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
-    if state.snapshot.remote_image {
+pub(super) fn render_source_code(
+    ui: &mut Ui,
+    state: &mut DebugPluginState,
+    access: HardwareAccess,
+) {
+    if access == HardwareAccess::Agent {
         ui.label(tr!(
-            "MCP 映像禁止自动打开 DWARF 路径。可查看汇编和调用栈。",
-            "Automatic DWARF file access disabled for MCP images. Use disassembly and stack frames."
+            "Agent 控制期间暂停读取本机源码，交还后自动恢复。",
+            "Local source access resumes when the Agent returns control."
         ));
         return;
     }
@@ -982,7 +986,7 @@ pub(super) fn render_source_code(ui: &mut Ui, state: &mut DebugPluginState) {
         .source_cache
         .entry(local_path.clone())
         .or_insert_with(|| {
-            std::fs::read_to_string(&local_path)
+            super::source_paths::read_local_source(&debug_path, &local_path)
                 .map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>().into())
                 .map_err(|error| SourceLoadError {
                     path: local_path.clone(),
