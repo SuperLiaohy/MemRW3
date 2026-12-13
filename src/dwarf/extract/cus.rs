@@ -184,12 +184,8 @@ fn resolve_variable_spec(
                 spec_scope = Some(scope.to_owned());
             }
         }
-        if name.is_some() && type_key.is_some() && (hops == 1 || spec_scope.is_some()) {
-            // Still follow once if we haven't checked a specification's scope yet.
-            let has_spec = entry.attr_value(gimli::DW_AT_specification)?.is_some();
-            if !has_spec {
-                break;
-            }
+        if name.is_some() && type_key.is_some() && spec_scope.is_some() {
+            break;
         }
 
         let next_attr = entry
@@ -319,14 +315,13 @@ fn discover_unit_variables(
                 };
                 let base_name = name_opt.unwrap_or_else(|| "<unnamed>".to_owned());
                 let active_scope = format_scope(&scope_stack);
-                let qualifier = if !active_scope.is_empty() {
-                    Some(active_scope.as_str())
+                // Clang emits the definition in the enclosing namespace. Its
+                // declaration owns the full class-qualified name.
+                let scope = spec_scope.as_deref().unwrap_or(&active_scope);
+                let full_name = if scope.is_empty() {
+                    base_name
                 } else {
-                    spec_scope.as_deref()
-                };
-                let full_name = match qualifier {
-                    Some(scope) if !scope.is_empty() => format!("{scope}::{base_name}"),
-                    _ => base_name,
+                    format!("{scope}::{base_name}")
                 };
                 discovered.push(DiscoveredVariable {
                     full_name,

@@ -77,8 +77,10 @@ pub fn signal(
 ) -> Result<ResolvedTarget> {
     let path = SymbolPath::parse(name).map_err(|_| "invalid_symbol")?;
     let found = model.trace_exact(&path);
-    let [v] = found.as_slice() else {
-        return Err("symbol_not_unique");
+    let v = match found.as_slice() {
+        [] => return Err("symbol_not_found"),
+        [v] => v,
+        _ => return Err("symbol_not_unique"),
     };
     if !matches!(
         model.node(v.node_id).map(|n| &n.kind),

@@ -48,6 +48,62 @@ fn addr_expr(addr: u64) -> WriteAttr {
 }
 
 #[test]
+fn clang_static_definition_keeps_its_declaring_class_inside_a_namespace() {
+    for version in [4, 5] {
+        let mut dwarf = DwarfUnit::new(Encoding {
+            version,
+            ..default_encoding()
+        });
+        let u = &mut dwarf.unit;
+        let root = u.root();
+        u.get_mut(root)
+            .set(gimli::DW_AT_name, WriteAttr::String(b"scope.cpp".to_vec()));
+        let int = u.add(root, gimli::DW_TAG_base_type);
+        u.get_mut(int)
+            .set(gimli::DW_AT_name, WriteAttr::String(b"int".to_vec()));
+        u.get_mut(int).set(
+            gimli::DW_AT_encoding,
+            WriteAttr::Encoding(gimli::DW_ATE_signed),
+        );
+        u.get_mut(int)
+            .set(gimli::DW_AT_byte_size, WriteAttr::Data1(4));
+        let ns = u.add(root, gimli::DW_TAG_namespace);
+        u.get_mut(ns)
+            .set(gimli::DW_AT_name, WriteAttr::String(b"demo".to_vec()));
+        for (name, addr) in [("A", 0x2000_0040), ("B", 0x2000_0044)] {
+            let class = u.add(ns, gimli::DW_TAG_class_type);
+            u.get_mut(class).set(
+                gimli::DW_AT_name,
+                WriteAttr::String(name.as_bytes().to_vec()),
+            );
+            let decl = u.add(class, gimli::DW_TAG_member);
+            u.get_mut(decl)
+                .set(gimli::DW_AT_name, WriteAttr::String(b"count".to_vec()));
+            u.get_mut(decl)
+                .set(gimli::DW_AT_type, WriteAttr::UnitRef(int));
+            u.get_mut(decl)
+                .set(gimli::DW_AT_declaration, WriteAttr::Flag(true));
+            let def = u.add(ns, gimli::DW_TAG_variable);
+            u.get_mut(def)
+                .set(gimli::DW_AT_specification, WriteAttr::UnitRef(decl));
+            u.get_mut(def).set(gimli::DW_AT_location, addr_expr(addr));
+        }
+        let model = build_model_from_unit(dwarf);
+        for (name, addr) in [("A", 0x2000_0040), ("B", 0x2000_0044)] {
+            let path = SymbolPath::parse(&format!("demo::{name}::count")).unwrap();
+            let found = model.trace_exact(&path);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].address, addr);
+        }
+        assert!(
+            model
+                .trace_exact(&SymbolPath::parse("demo::count").unwrap())
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn decodes_arm_gcc_signed_long_and_template_struct_by_encoding_not_name() {
     let mut unit = DwarfUnit::new(default_encoding());
     let root = unit.unit.root();
