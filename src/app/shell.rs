@@ -49,6 +49,7 @@ impl eframe::App for MemRW3App {
         let hardware_busy = self.session.connection.is_busy() || self.mcp_blocks_gui();
         let mut update_actions = Vec::new();
         for plugin in &mut self.plugins {
+            plugin.on_debug_snapshot(&self.debug_snapshot);
             if self.dock.is_plugin_paused(plugin.id()) {
                 continue;
             }
@@ -60,7 +61,6 @@ impl eframe::App for MemRW3App {
                 acquisition_requested,
                 connected,
                 hardware_busy,
-                debug_snapshot: &self.debug_snapshot,
                 egui_ctx: ui.ctx(),
             }));
         }

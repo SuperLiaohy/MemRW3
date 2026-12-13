@@ -52,17 +52,14 @@ fn worker_and_controller() -> (ProbeWorker, Arc<crate::automation::Controller>) 
 #[test]
 fn stop_interrupts_source_stepping_and_handoff_drops_sampling_debug_state() {
     use super::{DebugMode, ProbeCommand};
-    let command = ProbeCommand::StopAcquisition {
-        handoff: None,
-        was_requested: true,
-    };
+    let command = ProbeCommand::StopAcquisition { handoff: None };
     assert_eq!(
         super::interrupt_kind_for_command(&command),
         Some(StepInterruptKind::Stop)
     );
-    for was_requested in [false, true] {
+    for mode in [DebugMode::Acquisition, DebugMode::Agent] {
         let (mut worker, c) = worker_and_controller();
-        worker.debug_mode = DebugMode::Acquisition;
+        worker.debug_mode = mode;
         worker.last_handled_request_id = Some(9);
         worker.temporary_breakpoint = Some(8);
         worker.hw_breakpoints.track_installed(8);
@@ -73,7 +70,7 @@ fn stop_interrupts_source_stepping_and_handoff_drops_sampling_debug_state() {
         };
         let transfer = c.prepare_control().unwrap();
         assert_eq!(c.describe()["control"], false);
-        worker.end_sampling(None, Some(transfer), was_requested);
+        worker.end_sampling(None, Some(transfer));
         assert_eq!(worker.debug_mode, DebugMode::Off);
         assert!(worker.hw_breakpoints.is_empty());
         assert!(worker.temporary_breakpoint.is_none());
@@ -88,25 +85,91 @@ fn stop_interrupts_source_stepping_and_handoff_drops_sampling_debug_state() {
 }
 
 #[test]
-fn handoff_preserves_an_independent_stop_only_without_gui_sampling() {
-    let (mut worker, c) = worker_and_controller();
-    worker.debug_mode = super::DebugMode::Independent;
-    worker.latest_pc = Some(8);
-    worker.verified_digest = Some("1".repeat(64));
-    worker.target_state = TargetState::Halted {
-        reason: ModelHaltReason::HardwareBreakpoint,
-    };
-    worker.end_sampling(None, Some(c.prepare_control().unwrap()), false);
-    assert!(c.describe()["stop_ref"].is_string());
-    assert_eq!(c.describe()["artifact_sha256"], "1".repeat(64));
-    assert_eq!(c.describe()["debug_active"], true);
-    c.revoke();
-    worker.end_sampling(None, Some(c.prepare_control().unwrap()), true);
-    assert_eq!(c.describe()["debug_active"], false);
-    assert!(c.describe()["stop_ref"].is_null());
-    worker.clear_connection();
-    assert_eq!(c.describe()["connected"], false);
-    assert!(c.describe()["artifact_sha256"].is_null());
+fn release_and_takeover_detach_agent_before_the_gui_can_sample() {
+    use super::DebugMode;
+    use crate::model::AgentState;
+    use serde_json::json;
+
+    for release in [true, false] {
+        let (mut worker, c) = worker_and_controller();
+        worker.verified_digest = Some("1".repeat(64));
+        worker.end_sampling(None, Some(c.prepare_control().unwrap()));
+        worker.debug_mode = DebugMode::Agent;
+        worker.latest_pc = Some(8);
+        worker.temporary_breakpoint = Some(8);
+        worker.hw_breakpoints.track_installed(8);
+        worker.breakpoint_capacity = Some(6);
+        worker.target_state = TargetState::Halted {
+            reason: ModelHaltReason::HardwareBreakpoint,
+        };
+        worker.publish_debug(None);
+        let before = worker.debug_revision;
+        worker.finish_returned_debug(None);
+        let state = c.describe();
+        assert!(state["stop_ref"].is_string());
+        assert_eq!(state["debug_active"], true);
+        assert!(!worker.acquisition.is_requested());
+
+        let response =
+            if release {
+                let controller = Arc::clone(&c);
+                Some(std::thread::spawn(move || {
+                    controller.call("memrw_release",
+                json!({"session_id":state["session_id"],"state_token":state["state_token"]}))
+                }))
+            } else {
+                c.revoke();
+                None
+            };
+        let start = Instant::now();
+        while !c.return_pending() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        assert!(response.as_ref().is_none_or(|t| !t.is_finished()));
+        assert_eq!(c.status().state, AgentState::Returning);
+        assert!(c.blocks_gui(before));
+        assert!(c.prepare_control().is_err());
+        assert_eq!(c.describe()["takeover_pending"], true);
+        assert!(c.describe()["stop_ref"].is_null());
+
+        worker.finish_returned_debug(None);
+        if let Some(response) = response {
+            assert_eq!(response.join().unwrap().unwrap()["released"], true);
+        }
+        assert_eq!(worker.debug_mode, DebugMode::Off);
+        assert!(worker.hw_breakpoints.is_empty());
+        assert!(worker.temporary_breakpoint.is_none());
+        assert!(worker.breakpoint_capacity.is_none());
+        assert!(worker.latest_pc.is_none());
+        assert_eq!(c.status().state, AgentState::Manual);
+        assert!(c.blocks_gui(before));
+        assert!(!c.blocks_gui(worker.debug_revision));
+        assert_eq!(c.describe()["debug_active"], false);
+        assert_eq!(c.describe()["artifact_sha256"], "1".repeat(64));
+        worker.end_sampling(None, Some(c.prepare_control().unwrap()));
+        assert!(c.describe()["stop_ref"].is_null());
+        worker.clear_connection();
+        assert_eq!(c.describe()["connected"], false);
+        assert!(c.describe()["artifact_sha256"].is_null());
+    }
+}
+
+#[test]
+fn server_shutdown_only_detaches_agent_owned_debug() {
+    use super::DebugMode;
+    for mode in [DebugMode::Agent, DebugMode::Acquisition] {
+        let (mut worker, c) = worker_and_controller();
+        worker.end_sampling(None, Some(c.prepare_control().unwrap()));
+        c.revoke();
+        drop(c);
+        worker.debug_mode = mode;
+        worker.finish_returned_debug(None);
+        assert_eq!(
+            worker.debug_mode == DebugMode::Off,
+            mode == DebugMode::Agent
+        );
+    }
 }
 
 #[test]

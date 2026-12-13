@@ -147,9 +147,10 @@ fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() 
     let poll_snapshot = crate::model::DebugSnapshot {
         revision: 1,
         last_handled_request_id: None,
-        active: true,
+        mode: crate::model::DebugMode::Acquisition,
         ..Default::default()
     };
+    plugin.on_debug_snapshot(&poll_snapshot);
     plugin.update(PluginUpdateContext {
         pool: &pool,
         frame_data: &frame_data,
@@ -158,7 +159,6 @@ fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() 
         acquisition_requested: true,
         connected: true,
         hardware_busy: false,
-        debug_snapshot: &poll_snapshot,
         egui_ctx: &context,
     });
     assert!(plugin.is_command_pending());
@@ -167,9 +167,10 @@ fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() 
     let done_snapshot = crate::model::DebugSnapshot {
         revision: 2,
         last_handled_request_id: Some(req_id),
-        active: true,
+        mode: crate::model::DebugMode::Acquisition,
         ..Default::default()
     };
+    plugin.on_debug_snapshot(&done_snapshot);
     plugin.update(PluginUpdateContext {
         pool: &pool,
         frame_data: &frame_data,
@@ -178,7 +179,6 @@ fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() 
         acquisition_requested: true,
         connected: true,
         hardware_busy: false,
-        debug_snapshot: &done_snapshot,
         egui_ctx: &context,
     });
     assert!(!plugin.is_command_pending());
@@ -349,6 +349,7 @@ fn a_new_stop_centers_the_program_counter_in_assembly() {
         ..Default::default()
     };
     let context = eframe::egui::Context::default();
+    plugin.on_debug_snapshot(&snapshot);
     plugin.update(PluginUpdateContext {
         pool: &pool,
         frame_data: &frame_data,
@@ -357,7 +358,6 @@ fn a_new_stop_centers_the_program_counter_in_assembly() {
         acquisition_requested: true,
         connected: true,
         hardware_busy: false,
-        debug_snapshot: &snapshot,
         egui_ctx: &context,
     });
     assert_eq!(plugin.assembly_cursor, Some(0x0800_1235));
@@ -517,13 +517,14 @@ fn a_stale_active_snapshot_never_queues_a_deferred_stop() {
     let register_data = crate::model::RegisterData::default();
     let snapshot = crate::model::DebugSnapshot {
         revision: 1,
-        active: true,
+        mode: crate::model::DebugMode::Acquisition,
         ..Default::default()
     };
     let context = eframe::egui::Context::default();
     plugin.enqueue_command(DebugCommand::Halt);
     assert!(plugin.on_acquisition_stopped().is_empty());
     assert!(!plugin.is_command_pending());
+    plugin.on_debug_snapshot(&snapshot);
     let actions = plugin.update(PluginUpdateContext {
         pool: &pool,
         frame_data: &frame_data,
@@ -532,11 +533,11 @@ fn a_stale_active_snapshot_never_queues_a_deferred_stop() {
         acquisition_requested: false,
         connected: true,
         hardware_busy: true,
-        debug_snapshot: &snapshot,
         egui_ctx: &context,
     });
     assert!(actions.is_empty());
 
+    plugin.on_debug_snapshot(&snapshot);
     let repeated = plugin.update(PluginUpdateContext {
         pool: &pool,
         frame_data: &frame_data,
@@ -545,7 +546,6 @@ fn a_stale_active_snapshot_never_queues_a_deferred_stop() {
         acquisition_requested: false,
         connected: true,
         hardware_busy: false,
-        debug_snapshot: &snapshot,
         egui_ctx: &context,
     });
     assert!(repeated.is_empty());
@@ -577,7 +577,7 @@ fn toolbar_height_is_stable_across_status_pending_and_error_changes() {
 
         plugin.connected = true;
         plugin.pending_request_id = Some(1);
-        plugin.snapshot.active = true;
+        plugin.snapshot.mode = crate::model::DebugMode::Acquisition;
         plugin.snapshot.target_state = crate::model::TargetState::Halted {
             reason: HaltReason::HardwareBreakpoint,
         };
@@ -1144,4 +1144,24 @@ fn hovering_source_gutter_never_switches_to_text_or_hidden_cursor() {
         out2.platform_output.cursor_icon,
         eframe::egui::CursorIcon::PointingHand
     );
+}
+
+#[test]
+fn paused_debugger_applies_detach_without_an_update_or_render() {
+    let mut plugin = super::DebugPluginState::default();
+    plugin.on_debug_snapshot(&crate::model::DebugSnapshot {
+        revision: 1,
+        mode: crate::model::DebugMode::Acquisition,
+        pc: Some(8),
+        ..Default::default()
+    });
+    let _ = plugin.on_enabled_changed(false);
+    plugin.on_debug_snapshot(&crate::model::DebugSnapshot {
+        revision: 2,
+        last_handled_request_id: plugin.pending_request_id,
+        ..Default::default()
+    });
+    assert!(!plugin.snapshot.is_active());
+    assert!(plugin.snapshot.pc.is_none());
+    assert!(!plugin.is_command_pending());
 }

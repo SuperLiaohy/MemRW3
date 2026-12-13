@@ -138,7 +138,6 @@ pub struct PluginUpdateContext<'a> {
     pub acquisition_requested: bool,
     pub connected: bool,
     pub hardware_busy: bool,
-    pub debug_snapshot: &'a DebugSnapshot,
     pub egui_ctx: &'a egui::Context,
 }
 
@@ -183,6 +182,9 @@ pub trait MemRWPlugin {
     fn on_acquisition_stopped(&mut self) -> Vec<PluginAction> {
         Vec::new()
     }
+
+    /// A paused view must still consume stop acknowledgements and release stale data.
+    fn on_debug_snapshot(&mut self, _snapshot: &DebugSnapshot) {}
 
     /// A local rejection never produces a worker acknowledgement.
     fn on_debug_rejected(&mut self, _request_id: u64) {}

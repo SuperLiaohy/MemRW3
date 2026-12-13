@@ -216,19 +216,23 @@ impl ProbeWorker {
         Ok(())
     }
 
-    /// A FIFO barrier: the GUI stopped requesting samples before sending it.
-    /// Only an already independent halt with no GUI sampling may survive a transfer.
+    /// Run on the worker between jobs, including after a late cancellation.
+    /// A stopped server cannot leave an orphaned debug session on the probe.
+    pub(super) fn finish_returned_debug(&mut self, core: Option<&mut probe_rs::Core<'_>>) {
+        if self.debug_mode == DebugMode::Agent
+            && self.observer.upgrade().is_none_or(|c| c.return_pending())
+        {
+            self.end_sampling(core, None);
+        }
+    }
+
+    /// A FIFO barrier. Neither direction of control transfer inherits a live debugger.
     pub(super) fn end_sampling(
         &mut self,
         core: Option<&mut probe_rs::Core<'_>>,
         handoff: Option<Handoff>,
-        was_requested: bool,
     ) {
-        let preserve = handoff.is_some()
-            && !was_requested
-            && self.debug_mode == DebugMode::Independent
-            && self.temporary_breakpoint.is_none();
-        if !preserve && let Err(error) = self.debug_stop(core) {
+        if let Err(error) = self.debug_stop(core) {
             self.publish_debug_error(None, error);
             return; // The uncompleted handoff faults the controller.
         }

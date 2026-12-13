@@ -84,7 +84,7 @@
     },
     {
       "name": "memrw_release",
-      "description": "Return idle control to the GUI. Does not resume the target.",
+      "description": "Return idle control to the GUI after stopping Agent debugging and removing breakpoints. Invalidates stop_ref and preserves the target's run/halt state.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

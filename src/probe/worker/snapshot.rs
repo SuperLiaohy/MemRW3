@@ -445,7 +445,7 @@ impl ProbeWorker {
             program_generation: self.program_generation,
             stop_id: self.stop_id,
             target_state: self.target_state,
-            active: self.debug_mode != DebugMode::Off,
+            mode: self.debug_mode,
             remote_image: self.remote_image.is_some(),
             instruction_set: self.instruction_set,
             pc: self.latest_pc,

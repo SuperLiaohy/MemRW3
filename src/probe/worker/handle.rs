@@ -56,12 +56,8 @@ impl ProbeWorkerHandle {
     pub fn stop_acquisition(
         &self,
         handoff: Option<crate::automation::Handoff>,
-        was_requested: bool,
     ) -> Result<(), String> {
-        self.send(ProbeCommand::StopAcquisition {
-            handoff,
-            was_requested,
-        })
+        self.send(ProbeCommand::StopAcquisition { handoff })
     }
 
     pub fn list_probes(&self) -> Result<(), String> {

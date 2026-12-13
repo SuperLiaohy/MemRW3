@@ -120,8 +120,8 @@ impl Acquisition {
         self.transition(Self::STREAMING, Self::SUSPENDED);
     }
 
-    pub fn stop(&self) -> bool {
-        self.state.swap(Self::STOPPED, Ordering::AcqRel) != Self::STOPPED
+    pub fn stop(&self) {
+        self.state.store(Self::STOPPED, Ordering::Release);
     }
 
     fn transition(&self, from: u8, to: u8) {

@@ -40,7 +40,7 @@ use probe_rs_debug::{
 
 use crate::model::{
     Acquisition, BreakpointRelocation, BreakpointSpec, BreakpointStatus, BreakpointView,
-    CodeLocation, DebugCommand, DebugSettings, DebugSnapshot, DebugStartMode,
+    CodeLocation, DebugCommand, DebugMode, DebugSettings, DebugSnapshot, DebugStartMode,
     HaltReason as ModelHaltReason, InlineDisassemblyResponse, InstructionView, ProbeDescriptor,
     ProbeSettings, RegisterReadRequest, RegisterView, SourceLocationView, StackFrameView,
     StackMemoryWord, StepExecutionMethod, StepKind, TargetIsa, TargetState, VariableView,
@@ -143,7 +143,6 @@ fn interrupt_kind_for_command(command: &ProbeCommand) -> Option<StepInterruptKin
 enum ProbeCommand {
     StopAcquisition {
         handoff: Option<Handoff>,
-        was_requested: bool,
     },
     Automate(Job, Box<Work>),
     ListProbes,
@@ -244,13 +243,6 @@ enum ConnectedCommandControl {
 enum DisconnectedExit {
     Connected,
     Shutdown,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DebugMode {
-    Off,
-    Acquisition,
-    Independent,
 }
 
 struct ProbeWorker {
@@ -467,7 +459,7 @@ impl ProbeWorker {
             self.step_interrupt.ack(kind);
         }
         match command {
-            ProbeCommand::StopAcquisition { handoff, .. } => {
+            ProbeCommand::StopAcquisition { handoff } => {
                 if let Some(handoff) = handoff {
                     handoff.disconnected();
                 }
@@ -554,6 +546,7 @@ impl ProbeWorker {
                 }
             }
 
+            self.finish_returned_debug(Some(core));
             if self.debug_mode != DebugMode::Off
                 && self.last_status_poll.elapsed() >= Duration::from_millis(50)
             {
@@ -669,11 +662,8 @@ impl ProbeWorker {
             self.step_interrupt.ack(kind);
         }
         match command {
-            ProbeCommand::StopAcquisition {
-                handoff,
-                was_requested,
-            } => {
-                self.end_sampling(Some(core), handoff, was_requested);
+            ProbeCommand::StopAcquisition { handoff } => {
+                self.end_sampling(Some(core), handoff);
                 self.emit(ProbeEvent::AcquisitionStopped);
             }
             ProbeCommand::Automate(job, work) => {
@@ -917,12 +907,11 @@ impl ProbeWorker {
         reset_debug: bool,
         mut core: Option<&mut probe_rs::Core<'_>>,
     ) {
-        let cleanup =
-            if self.debug_mode == DebugMode::Independent && !self.acquisition.is_requested() {
-                self.debug_stop(core.as_deref_mut())
-            } else {
-                self.disarm_breakpoints(core.as_deref_mut())
-            };
+        let cleanup = if self.debug_mode == DebugMode::Agent {
+            self.debug_stop(core.as_deref_mut())
+        } else {
+            self.disarm_breakpoints(core.as_deref_mut())
+        };
         self.clear_program_data(generation);
         if let Some(c) = self.observer.upgrade() {
             c.invalidate_image();

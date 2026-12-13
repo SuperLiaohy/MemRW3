@@ -351,6 +351,15 @@ pub struct InlineDisassemblyResponse {
     pub result: Result<Vec<InstructionView>, String>,
 }
 
+/// The owner determines which lifecycle must tear down the debug session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DebugMode {
+    #[default]
+    Off,
+    Acquisition,
+    Agent,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DebugSnapshot {
     pub remote_image: bool,
@@ -359,7 +368,7 @@ pub struct DebugSnapshot {
     pub program_generation: u64,
     pub stop_id: u64,
     pub target_state: TargetState,
-    pub active: bool,
+    pub mode: DebugMode,
     pub instruction_set: Option<TargetIsa>,
     pub pc: Option<u64>,
     pub last_step_method: Option<StepExecutionMethod>,
@@ -378,6 +387,12 @@ pub struct DebugSnapshot {
     pub program_path: Option<String>,
     pub source_files: Vec<String>,
     pub executable_lines: std::sync::Arc<[ExecutableLineView]>,
+}
+
+impl DebugSnapshot {
+    pub fn is_active(&self) -> bool {
+        self.mode != DebugMode::Off
+    }
 }
 
 #[cfg(test)]

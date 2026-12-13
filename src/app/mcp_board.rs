@@ -4,7 +4,7 @@ use super::MemRW3App;
 use crate::{
     automation::{Target, artifact},
     mcp::tests::rpc,
-    model::{ConnectionState, DebugCommand, TargetState},
+    model::{ConnectionState, DebugCommand, DebugStartMode, TargetState},
     probe::ProbeEvent,
 };
 use serde_json::{Value, json};
@@ -233,14 +233,29 @@ fn authorized_mcp_board_loop() {
         json!({"session_id":s["session_id"],"state_token":s["state_token"]}),
     );
     assert_eq!(released["released"], true);
-    app.poll_probe_events();
+    update(&mut app, |a| !a.mcp_blocks_gui());
+    let session = call(&app, "memrw_session", json!({}));
+    assert_eq!(session["debug_active"], false);
+    assert_eq!(session["acquisition_requested"], false);
+    assert!(session["stop_ref"].is_null());
+    assert!(!app.debug_snapshot.is_active());
     if app.debug_snapshot.target_state.is_halted() {
-        app.probe_worker
-            .debug(5001, DebugCommand::Continue)
-            .unwrap();
+        app.start_acquisition();
+        for (id, command) in [
+            (5001, DebugCommand::Start(DebugStartMode::Attach)),
+            (5002, DebugCommand::Continue),
+        ] {
+            app.probe_worker.debug(id, command).unwrap();
+            update(&mut app, |a| {
+                a.debug_snapshot.last_handled_request_id == Some(id)
+            });
+            assert!(app.debug_snapshot.last_error.is_none());
+        }
+        app.stop_acquisition(None).unwrap();
         update(&mut app, |a| {
-            a.debug_snapshot.last_handled_request_id == Some(5001)
+            a.session.connection == ConnectionState::Connected
         });
+        assert!(!app.debug_snapshot.is_active());
     }
     let state = app.debug_snapshot.target_state;
     eprintln!("Original image final state {state:?}");

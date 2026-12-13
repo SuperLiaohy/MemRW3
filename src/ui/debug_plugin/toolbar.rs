@@ -27,7 +27,7 @@ pub(super) fn render_debug_header(
     actions: &mut Vec<PluginAction>,
 ) {
     let colors = theme::palette(ui);
-    let active = state.snapshot.active;
+    let active = state.snapshot.is_active();
     let (status, status_color, halt_detail) = if !active {
         (tr!("未启动", "Idle"), colors.text_muted, None)
     } else {
@@ -246,7 +246,7 @@ pub(super) fn render_debug_header(
 
 pub(super) fn render_toolbar(ui: &mut Ui, state: &mut DebugPluginState) {
     let colors = theme::palette(ui);
-    let active = state.snapshot.active;
+    let active = state.snapshot.is_active();
     let halted = active && state.snapshot.target_state.is_halted();
     let command_pending = state.is_command_pending();
     let row_width = ui.available_width().max(1.0);

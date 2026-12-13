@@ -8,7 +8,8 @@ mod log;
 #[cfg(test)]
 mod tests;
 use crate::model::{
-    Acquisition, AgentEvent, AgentState, AgentStatus, DebugSnapshot, TargetMemory, TargetState,
+    Acquisition, AgentEvent, AgentState, AgentStatus, DebugMode, DebugSnapshot, TargetMemory,
+    TargetState,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -72,7 +73,7 @@ impl Handoff {
         if let Some(c) = observer.upgrade() {
             let mut s = c.state.lock().unwrap();
             if matches!(&s.control, Control::Preparing(ticket) if ticket == &self.ticket) {
-                if c.acquisition.is_requested() {
+                if c.acquisition.is_requested() || snapshot.is_active() {
                     s.control = Control::Fault;
                     s.history.push(None, AgentEvent::ControlFailed);
                 } else {
@@ -127,6 +128,15 @@ struct State {
     snapshot: DebugSnapshot,
     digest: Option<String>,
 }
+impl State {
+    // Revocation denies new work immediately. A cancelled job can still publish
+    // its last stop before the worker has a safe opportunity to detach.
+    fn return_pending(&self) -> bool {
+        matches!(self.control, Control::Manual | Control::Fault)
+            && self.snapshot.mode == DebugMode::Agent
+    }
+}
+
 pub struct Controller {
     id: String,
     pub target: Target,
@@ -281,10 +291,15 @@ impl Controller {
             wake,
         })
     }
+    pub fn return_pending(&self) -> bool {
+        self.state.lock().unwrap().return_pending()
+    }
+
     pub fn blocks_gui(&self, applied_revision: u64) -> bool {
         let s = self.state.lock().unwrap();
         s.active.is_some()
             || matches!(s.control, Control::Preparing(_) | Control::Agent)
+            || s.return_pending()
             || applied_revision < s.last_agent_revision
     }
 
@@ -292,7 +307,7 @@ impl Controller {
     /// can complete this transfer, after preceding commands have drained.
     pub fn prepare_control(self: &Arc<Self>) -> Result<Handoff> {
         let mut s = self.state.lock().unwrap();
-        if s.control != Control::Manual || s.active.is_some() {
+        if s.control != Control::Manual || s.active.is_some() || s.return_pending() {
             return Err("cannot_resume");
         }
         let ticket = nonce();
@@ -332,6 +347,7 @@ impl Controller {
         s.snapshot = Default::default();
         s.digest = None;
         drop(s);
+        self.changed.notify_all();
         (self.wake)();
     }
     pub fn observe(&self, snapshot: DebugSnapshot) {
@@ -339,7 +355,8 @@ impl Controller {
         if s.control == Control::Disconnected || snapshot.revision < s.snapshot.revision {
             return;
         }
-        if s.active.is_some() || s.control == Control::Agent {
+        let returning = s.return_pending();
+        if returning || s.active.is_some() || s.control == Control::Agent {
             s.last_agent_revision = snapshot.revision;
         }
         if snapshot.program_generation != s.snapshot.program_generation {
@@ -349,16 +366,24 @@ impl Controller {
             s.token = nonce();
         } else if snapshot.stop_id != s.snapshot.stop_id
             || snapshot.target_state != s.snapshot.target_state
-            || snapshot.active != s.snapshot.active
+            || snapshot.mode != s.snapshot.mode
             || snapshot.selected_frame != s.snapshot.selected_frame
         {
             s.token = nonce()
         }
         s.snapshot = snapshot;
+        if returning && !s.return_pending() {
+            if s.snapshot.last_error.is_some() {
+                s.control = Control::Fault;
+                s.history.push(None, AgentEvent::ControlFailed);
+            }
+            self.changed.notify_all();
+        }
     }
     fn stop_ref(&self, s: &State) -> Option<String> {
         let snap = &s.snapshot;
         (!matches!(s.control, Control::Disconnected | Control::Preparing(_))
+            && !s.return_pending()
             && snap.target_state.is_halted()
             && snap.pc.is_some())
         .then(|| {
@@ -376,6 +401,7 @@ impl Controller {
         let state = match (&s.control, s.active.is_some()) {
             (Control::Agent, true) => AgentState::Working,
             (_, true) => AgentState::Returning,
+            _ if s.return_pending() => AgentState::Returning,
             (Control::Preparing(_), false) => AgentState::Preparing,
             (Control::Disconnected, false) => AgentState::Disconnected,
             (Control::Fault, false) => AgentState::Fault,
@@ -426,11 +452,11 @@ impl Controller {
             "session_id":self.id,"state_token":s.token,"connected":s.control != Control::Disconnected,
             "target":self.target.chip,"core":0,"target_state":target,
             "acquisition_requested":requested,
-            "acquisition_running":running,"debug_active":s.snapshot.active,
+            "acquisition_running":running,"debug_active":s.snapshot.is_active(),
             "generation":s.snapshot.program_generation.to_string(),
             "artifact_sha256":s.digest,"stop_ref":self.stop_ref(&s),
             "control":control,"flash_count":s.flash_count,"csv_count":s.csv_count,"audit":audit,
-            "operation":active,"takeover_pending":!control && s.active.is_some(),
+            "operation":active,"takeover_pending":!control && (s.active.is_some() || s.return_pending()),
             "preparing":matches!(s.control,Control::Preparing(_)),
             "requires_restart":matches!(s.control,Control::Disconnected | Control::Fault)
         })
@@ -470,6 +496,19 @@ impl Controller {
             s.control = Control::Manual;
             s.token = nonce();
             (self.wake)();
+            // The HTTP thread can wait for the probe. The GUI never waits here.
+            let (s, _) = self
+                .changed
+                .wait_timeout_while(s, Duration::from_secs(2), |s| s.return_pending())
+                .unwrap();
+            if s.return_pending() {
+                return Err("cleanup_pending");
+            }
+            match s.control {
+                Control::Disconnected => return Err("disconnected"),
+                Control::Fault => return Err("breakpoint_cleanup_failed"),
+                _ => {}
+            }
             return Ok(json!({"released":true}));
         }
         let id = args["operation_id"]

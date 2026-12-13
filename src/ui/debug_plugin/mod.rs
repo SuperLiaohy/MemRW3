@@ -308,17 +308,16 @@ impl MemRWPlugin for DebugPluginState {
         egui::vec2(800.0, 500.0)
     }
 
-    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
-        let snapshot_changed = self.snapshot.revision != ctx.debug_snapshot.revision
-            || self.snapshot.program_generation != ctx.debug_snapshot.program_generation
-            || self.snapshot.last_handled_request_id != ctx.debug_snapshot.last_handled_request_id;
+    fn on_debug_snapshot(&mut self, snapshot: &DebugSnapshot) {
+        let snapshot_changed = self.snapshot.revision != snapshot.revision
+            || self.snapshot.program_generation != snapshot.program_generation
+            || self.snapshot.last_handled_request_id != snapshot.last_handled_request_id;
         let old_stop_id = self.snapshot.stop_id;
         let old_selected_frame = self.snapshot.selected_frame;
-        let was_connected = self.connected;
-        let was_active = self.snapshot.active;
+        let was_active = self.snapshot.is_active();
 
         if snapshot_changed {
-            self.snapshot = ctx.debug_snapshot.clone();
+            self.snapshot = snapshot.clone();
             if let (Some(pending), Some(handled)) = (
                 self.pending_request_id,
                 self.snapshot.last_handled_request_id,
@@ -338,11 +337,7 @@ impl MemRWPlugin for DebugPluginState {
             self.resolve_pending_assembly_scroll();
         }
 
-        if was_connected && !ctx.connected {
-            self.pending_request_id = None;
-            self.pending.clear();
-        }
-        if (was_connected && !ctx.connected) || (was_active && !self.snapshot.active) {
+        if was_active && !self.snapshot.is_active() {
             self.expanded_variables.clear();
             self.variable_edits.clear();
         }
@@ -360,8 +355,6 @@ impl MemRWPlugin for DebugPluginState {
             self.variable_edits.clear();
         }
 
-        self.connected = ctx.connected;
-        self.acquisition_requested = ctx.acquisition_requested;
         if old_stop_id != self.snapshot.stop_id
             || old_selected_frame != self.snapshot.selected_frame
         {
@@ -376,7 +369,16 @@ impl MemRWPlugin for DebugPluginState {
                 self.code_view = current_view;
             }
         }
+    }
 
+    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
+        if self.connected && !ctx.connected {
+            self.pending_request_id = None;
+            self.pending.clear();
+            self.reset_data();
+        }
+        self.connected = ctx.connected;
+        self.acquisition_requested = ctx.acquisition_requested;
         // Keep deferred settings and breakpoint restoration until the GUI owns
         // the hardware again. Global stop is a worker command, not a frame edge.
         if ctx.hardware_busy {

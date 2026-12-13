@@ -325,7 +325,7 @@ impl ProbeWorker {
             return Err("reset_failed");
         }
         self.verified_digest = Some(request.artifact.sha256.clone());
-        self.debug_mode = DebugMode::Independent;
+        self.debug_mode = DebugMode::Agent;
         self.breakpoint_capacity = core.available_breakpoint_units().ok();
         job.phase("arm");
         for view in self.breakpoints.values_mut() {

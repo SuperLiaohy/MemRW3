@@ -281,7 +281,7 @@ pub(super) fn handle_debug_shortcuts(ui: &Ui, state: &mut DebugPluginState) {
     }
 
     let pending = state.is_command_pending();
-    let active = state.snapshot.active;
+    let active = state.snapshot.is_active();
     let halted = active && state.snapshot.target_state.is_halted();
     let top_frame_selected = state.snapshot.selected_frame == 0;
 

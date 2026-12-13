@@ -164,7 +164,7 @@ Acquisition slots
 循环调度顺序：
 
 1. 每轮优先处理有限数量的控制命令，避免控制请求或采集任一方饥饿。
-2. `DebugMode::Off` 关闭调试轮询。手动启动的 `Acquisition` 和 Agent 烧录验证后的 `Independent` 模式约每 50 ms 查询一次 `Core::status()`。
+2. `DebugMode::Off` 关闭调试轮询。手动启动的 `Acquisition` 和 Agent 烧录验证后的 `Agent` 模式约每 50 ms 查询一次 `Core::status()`。
 3. 全局采集开启后，Running/Sleeping 或尚未确定目标状态时，执行全速和到期的周期采集。
 4. Halted 时停止 Stream。采集意图仍有效时，约每秒执行一次 Table Latest 读取。
 5. 空闲时使用有超时的通道等待，不进行忙循环。
@@ -207,7 +207,7 @@ enum TargetState {
 1. 手动停止、开启 MCP 和交还 Agent 都调用 `MemRW3App::stop_acquisition`。应用先结束采集请求、清零采集率并通知所有插件 `on_acquisition_stopped`。即使插件被暂停或本帧不可见，也会完成日志刷盘和本地请求清理。
 2. 应用发送 `StopAcquisition` 并进入 `StoppingAcquisition`。Worker 打断源码步进，依次处理先前的命令，退出本轮调试、卸载硬件断点并使停机数据失效。逻辑断点保留，停止动作本身不发送复位或继续运行命令。收到 `AcquisitionStopped` 后应用丢弃在途样本，再允许开始新一轮采集。断链时 Worker 和应用分别清理硬件与本地资源。
 3. MCP 交接先预留控制权，`Preparing` 阶段禁止提交硬件作业。只有 Worker 完成清理并提交新快照，匹配本轮的 `Handoff` 才能授予控制权。用户接管会取消该次交接。掉线、交接丢失或断点清理失败都不会授权。清除失败的硬件地址保留至重试或断开连接。
-4. `Independent` 模式允许用户接管 Agent 的停机现场。没有 GUI 采集请求且没有未清理的临时断点时，交还 Agent 会保留该现场。启动过 GUI 采集后再停止或交接，则完整退出调试。
+4. `DebugSnapshot.mode` 标记调试归属。Agent 释放、用户接管、关闭服务或作业故障撤销控制权时，若仍有 `Agent` 调试，控制器保持 `Returning`，禁止新作业和 GUI 硬件操作。Worker 在安全边界调用与全局停止相同的清理流程，卸载断点、停止调试轮询、清除停机快照并保留 MCU 运行状态。`memrw_release` 等待清理确认。暂停的插件也通过 `on_debug_snapshot` 接收最终状态。
 
 ## FullSpeed 与 Halt 调度
 
@@ -373,7 +373,7 @@ MCP 窗口在服务启动前编辑端口和 Bearer Token，服务运行时锁定
 2. `src/automation/` 管理作业和取消信号，同时只执行一个硬件作业。保留最近 512 项结果，同 ID 同参数返回已有受理记录。提交和结束时都轮换状态令牌，已淘汰的原始请求无法再次执行。`files.rs` 校验 Agent 提供的绝对路径和文件类型。后台预检核对固件摘要、映像和符号，再通过 `ProbeWorkerHandle` 提交作业。HTTP 查询等待条件变量，GUI 仍是 `ProbeEvent` 队列的唯一消费者。作业在移交或执行中被丢弃时发布失败终态。
 3. `src/probe/worker/automation.rs` 在已有 Session 中独占执行。从已连接目标取得 core 0 可访问的程序 Flash 和 RAM 分区，每次提交前再次检查目标、载荷和完整页及扇区。分区之间的空洞不可读写。载荷、静态符号、调试信息、源码行和反汇编来自同一份字节。通过 `ImageChanged` 更新 GUI 代次并重新追踪原绑定，未解析或类型不符时禁止采集和写入。写入结果未知时使旧映像失效。
 4. 复位停机后重装用户源码断点，禁用原绝对地址断点。临时检查点复用引用计数表。Cortex-M 仅报告断点而不区分类型时，额外检查硬件比较器、目标非 BKPT 指令和 PC。普通未知停因不能判通过。只在本次命中后直接读 RAM。清理失败会覆盖成功结论。
-5. 会话通过 `target_state` 表达 MCU 状态，通过同一次原子读取生成 GUI 采集的 `acquisition_requested` 和 `acquisition_running`。Worker 给 GUI 发布快照的同时更新控制器，MCP 只读查询无需 GUI 重绘。独立调试不启动 Chart、Table 或日志。接管取消后续动作，已提交烧录等到安全边界。交还时轮换状态令牌，连接和 Bearer Token 不变。断链或写入状态未知时禁止交还。Agent 释放、用户接管或关闭服务后，GUI 需先消费到最后一次 Agent 快照的 `revision`。由于 `ImageChanged` 在同一队列中先于快照到达，下一次采集会用已更新的地址。SVD 保留独立请求路径。
+5. 会话通过 `target_state` 表达 MCU 状态，通过同一次原子读取生成 GUI 采集的 `acquisition_requested` 和 `acquisition_running`。Worker 给 GUI 发布快照的同时更新控制器，MCP 只读查询无需 GUI 重绘。Agent 调试不启动 Chart、Table 或日志。接管取消后续动作，已提交烧录等到安全边界。交还时轮换状态令牌，连接和 Bearer Token 不变。断链或写入状态未知时禁止交还。Agent 释放、用户接管或关闭服务后，GUI 需先消费到 Worker 完成退出调试后发布的快照的 `revision`。由于 `ImageChanged` 在同一队列中先于快照到达，下一次采集会用已更新的地址。SVD 保留独立请求路径。
 6. `src/automation/capture.rs` 在继续运行之前独占新建目标 CSV，按绝对截止时间采集，通过有界队列在专用线程写盘并计算 SHA-256。查询按路径读入有大小限制的文件，只有与当前会话中最近一次同路径录制摘要匹配的数据会关联固件和录制质量。文件 I/O 和统计都在控制器锁外完成。
 7. `src/automation/log.rs` 维护最近 1024 条事件，排除凭据、完整文件路径和请求正文。窗口通过 `AgentStatus` 读取快照，日志滚动独立于采集和调试。密钥和控制状态不写入工程配置。
 

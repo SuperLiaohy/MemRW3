@@ -30,8 +30,8 @@ impl MemRW3App {
 
     /// Finish local resources even if the worker already stopped the atomic
     /// stream on link loss. Keep the last displayed data until a new epoch.
-    pub(super) fn finish_acquisition(&mut self) -> bool {
-        let was_requested = self.session.acquisition.stop();
+    pub(super) fn finish_acquisition(&mut self) {
+        self.session.acquisition.stop();
         self.session.reset_sampling_rate();
         let actions = self
             .plugins
@@ -39,7 +39,6 @@ impl MemRW3App {
             .flat_map(|plugin| plugin.on_acquisition_stopped())
             .collect();
         self.handle_plugin_actions(actions);
-        was_requested
     }
 
     pub(super) fn stop_acquisition(
@@ -49,9 +48,8 @@ impl MemRW3App {
         if self.session.connection != ConnectionState::Connected {
             return Err(tr!("设备未就绪。", "Target is not ready.").into());
         }
-        let was_requested = self.finish_acquisition();
-        self.probe_worker
-            .stop_acquisition(transfer, was_requested)?;
+        self.finish_acquisition();
+        self.probe_worker.stop_acquisition(transfer)?;
         self.session.connection = ConnectionState::StoppingAcquisition;
         Ok(())
     }

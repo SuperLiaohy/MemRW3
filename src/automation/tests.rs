@@ -113,7 +113,7 @@ fn session_distinguishes_target_execution_from_gui_sampling() {
     let (c, _) = fixture();
     c.observe(DebugSnapshot {
         target_state: TargetState::Running,
-        active: true,
+        mode: DebugMode::Agent,
         ..Default::default()
     });
     let state = c.describe();
@@ -122,6 +122,14 @@ fn session_distinguishes_target_execution_from_gui_sampling() {
     assert_eq!(state["acquisition_requested"], false);
     assert!(state.get("running").is_none());
     c.revoke();
+    assert!(c.blocks_gui(0));
+    c.observe(DebugSnapshot {
+        revision: 1,
+        target_state: TargetState::Running,
+        ..Default::default()
+    });
+    assert!(!c.blocks_gui(1));
+    assert_eq!(c.describe()["debug_active"], false);
     c.acquisition.start(false);
     assert_eq!(c.describe()["acquisition_running"], true);
     c.acquisition.suspend();
@@ -778,13 +786,51 @@ fn gui_must_apply_the_final_worker_snapshot_before_sampling_after_release() {
     c.revoke();
     c.observe(DebugSnapshot {
         revision: 10,
+        mode: DebugMode::Agent,
         program_generation: 3,
         ..Default::default()
     });
     assert!(c.blocks_gui(10));
     job.finish(Err("cancelled"));
-    assert!(c.blocks_gui(9));
-    assert!(!c.blocks_gui(10));
+    assert!(c.blocks_gui(10));
+    assert_eq!(c.status().state, AgentState::Returning);
+    c.observe(DebugSnapshot {
+        revision: 11,
+        program_generation: 3,
+        ..Default::default()
+    });
+    assert!(c.blocks_gui(10));
+    assert!(!c.blocks_gui(11));
     c.disconnected();
     assert!(!c.blocks_gui(0));
+}
+
+#[test]
+fn cleanup_errors_and_disconnects_end_the_pending_return() {
+    for disconnected in [false, true] {
+        let (c, _) = fixture();
+        c.observe(DebugSnapshot {
+            revision: 3,
+            mode: DebugMode::Agent,
+            ..Default::default()
+        });
+        c.revoke();
+        assert!(c.return_pending());
+        if disconnected {
+            c.disconnected();
+            assert_eq!(c.status().state, AgentState::Disconnected);
+            assert!(!c.blocks_gui(0));
+        } else {
+            c.observe(DebugSnapshot {
+                revision: 4,
+                last_error: Some("cleanup failed".into()),
+                ..Default::default()
+            });
+            assert_eq!(c.status().state, AgentState::Fault);
+            assert!(c.blocks_gui(3));
+            assert!(!c.blocks_gui(4));
+        }
+        assert!(!c.return_pending());
+        assert!(c.prepare_control().is_err());
+    }
 }

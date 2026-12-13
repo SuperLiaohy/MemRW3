@@ -31,9 +31,9 @@ MemRW3 提供本机 Streamable HTTP 服务。Agent 在自己的环境中改代�
 | 录制 CSV | `memrw_csv_start` | 指定新文件的绝对路径、静态 RAM 标量、采样周期和时长，随后查询结果 |
 | 按窗口分析 | `memrw_csv_read` | 指定已有文件的绝对路径，获取原始行或统计量 |
 | 取消作业 | `memrw_cancel` | 传会话和作业 ID。烧录已提交时返回 `deferred`，等写入和校验完成 |
-| 交还调试 | `memrw_release` | 空闲时传 `session_id` 和最新 `state_token`，目标保持当时的运行或停机状态 |
+| 交还调试 | `memrw_release` | 空闲时传 `session_id` 和最新 `state_token`，等待调试退出并清理断点，MCU 保持当时的运行或停机状态 |
 
-交接中会返回 `preparing=true`，硬件作业暂不受理。等待交接完成后重新读取会话。用户接管会取消待完成的交接。若 `requires_restart=true`，请检查连接和调试状态后重开服务。
+交接中会返回 `preparing=true`，硬件作业暂不受理。等待交接完成后重新读取会话。用户接管会取消待完成的交接。`memrw_release` 若返回 `cleanup_pending`，请查询 `memrw_session`，等待 `takeover_pending=false`。若 `requires_restart=true`，请检查连接和调试状态后重开服务。
 
 判断 MCU 是否运行请读取 `memrw_session.target_state`。例如 MCU 正在运行、GUI 未采集时，`target_state` 为 `"running"`，`acquisition_running` 为 `false`。`acquisition_requested` 表示 GUI 采集是否已开启，目标停机导致采集暂停时仍为 `true`。这两个采集字段不反映 MCP 的 CSV 作业进度，请用 `memrw_result` 查询作业。
 
@@ -43,7 +43,7 @@ MemRW3 提供本机 Streamable HTTP 服务。Agent 在自己的环境中改代�
 
 `accepted=true` 表示作业已受理。用原 ID 查询结果，状态为 `pending` 时继续等待。最近 512 个作业可查，同 ID 同参数不会重复执行。响应丢失时先查询原 ID。若结果未知、`flash=unknown` 或探针断链，停止自动写入并核对目标状态。
 
-用户可随时从顶栏 **接管**。进行中的烧录先完成校验，后续硬件动作停止。接管后仍可查询结果和 CSV。在服务窗口点击 **交还 Agent 控制** 可复用当前连接和 Bearer Token。如果用户没有开启 GUI 采集，交还时保留 Agent 的独立停机现场。若用户开启了采集，则结束采集和调试，原 `stop_ref` 失效。
+用户可随时从顶栏 **接管**。进行中的烧录先完成校验，后续硬件动作停止。接管后仍可查询结果和 CSV。在服务窗口点击 **交还 Agent 控制** 可复用当前连接和 Bearer Token。每次切换控制权都会退出原有调试、卸载硬件断点并使原 `stop_ref` 失效。Agent 释放、用户接管或关闭服务时，GUI 采集保持关闭。若 MCU 已停机，用户可在开启采集后选择附加（Attach）并继续运行。
 
 ## 构建与验证
 
