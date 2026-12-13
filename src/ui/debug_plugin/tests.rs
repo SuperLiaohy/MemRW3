@@ -19,7 +19,7 @@ use crate::model::{
     SourcePathMappingRule, TargetIsa,
 };
 use crate::ui::plugin::{
-    FrameData, MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext,
+    Config, DebugSink, FrameData, Lifecycle, Panel, PluginRenderContext, PluginUpdateContext,
 };
 
 #[test]
@@ -137,8 +137,6 @@ fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() 
     let mut plugin = super::DebugPluginState::default();
     let pool = VariablePool::default();
     let frame_data = FrameData::default();
-    let register_data = crate::model::RegisterData::default();
-    let context = eframe::egui::Context::default();
 
     let req_id = plugin.enqueue_command(DebugCommand::Step(crate::model::StepKind::Over));
     assert!(plugin.is_command_pending());
@@ -154,12 +152,11 @@ fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() 
     plugin.update(PluginUpdateContext {
         pool: &pool,
         frame_data: &frame_data,
-        register_data: &register_data,
+
         running: false,
         acquisition_requested: true,
         connected: true,
         hardware_busy: false,
-        egui_ctx: &context,
     });
     assert!(plugin.is_command_pending());
 
@@ -174,12 +171,11 @@ fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() 
     plugin.update(PluginUpdateContext {
         pool: &pool,
         frame_data: &frame_data,
-        register_data: &register_data,
+
         running: false,
         acquisition_requested: true,
         connected: true,
         hardware_busy: false,
-        egui_ctx: &context,
     });
     assert!(!plugin.is_command_pending());
 }
@@ -330,7 +326,7 @@ fn a_new_stop_centers_the_program_counter_in_assembly() {
     };
     let pool = VariablePool::default();
     let frame_data = FrameData::default();
-    let register_data = crate::model::RegisterData::default();
+
     let snapshot = crate::model::DebugSnapshot {
         revision: 1,
         stop_id: 1,
@@ -348,17 +344,15 @@ fn a_new_stop_centers_the_program_counter_in_assembly() {
         }],
         ..Default::default()
     };
-    let context = eframe::egui::Context::default();
     plugin.on_debug_snapshot(&snapshot);
     plugin.update(PluginUpdateContext {
         pool: &pool,
         frame_data: &frame_data,
-        register_data: &register_data,
+
         running: false,
         acquisition_requested: true,
         connected: true,
         hardware_busy: false,
-        egui_ctx: &context,
     });
     assert_eq!(plugin.assembly_cursor, Some(0x0800_1235));
     assert_eq!(plugin.assembly_scroll_target, Some(0x0800_1235));
@@ -499,12 +493,13 @@ fn disabling_debug_plugin_requests_debug_stop_without_auto_restart() {
         ..Default::default()
     };
     let actions = plugin.on_enabled_changed(false);
+    assert_eq!(actions.len(), 1);
     assert!(matches!(
-        actions.as_slice(),
-        [PluginAction::Debug {
-            command: DebugCommand::Stop,
-            ..
-        }]
+        actions[0]
+            .request::<crate::ui::plugin::DebugRequest>()
+            .unwrap()
+            .command,
+        DebugCommand::Stop
     ));
     assert!(plugin.on_enabled_changed(true).is_empty());
     assert_eq!(plugin.start_mode, DebugStartMode::Reset);
@@ -515,13 +510,12 @@ fn a_stale_active_snapshot_never_queues_a_deferred_stop() {
     let mut plugin = super::DebugPluginState::default();
     let pool = VariablePool::default();
     let frame_data = FrameData::default();
-    let register_data = crate::model::RegisterData::default();
+
     let snapshot = crate::model::DebugSnapshot {
         revision: 1,
         mode: crate::model::DebugMode::Acquisition,
         ..Default::default()
     };
-    let context = eframe::egui::Context::default();
     plugin.enqueue_command(DebugCommand::Halt);
     assert!(plugin.on_acquisition_stopped().is_empty());
     assert!(!plugin.is_command_pending());
@@ -529,12 +523,11 @@ fn a_stale_active_snapshot_never_queues_a_deferred_stop() {
     let actions = plugin.update(PluginUpdateContext {
         pool: &pool,
         frame_data: &frame_data,
-        register_data: &register_data,
+
         running: false,
         acquisition_requested: false,
         connected: true,
         hardware_busy: true,
-        egui_ctx: &context,
     });
     assert!(actions.is_empty());
 
@@ -542,12 +535,11 @@ fn a_stale_active_snapshot_never_queues_a_deferred_stop() {
     let repeated = plugin.update(PluginUpdateContext {
         pool: &pool,
         frame_data: &frame_data,
-        register_data: &register_data,
+
         running: false,
         acquisition_requested: false,
         connected: true,
         hardware_busy: false,
-        egui_ctx: &context,
     });
     assert!(repeated.is_empty());
 }

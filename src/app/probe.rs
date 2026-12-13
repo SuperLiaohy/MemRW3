@@ -57,9 +57,9 @@ impl MemRW3App {
         self.target_memory = Default::default();
         self.finish_acquisition();
         self.session.timer_was_started = false;
-        self.register_data.clear_results();
-        self.pending_stream_clear_vars.clear();
-        self.frame_data.clear();
+        self.clear_registers();
+
+        self.updates.reset(&mut self.plugins);
         if let Some(server) = &self.server {
             server.controller.disconnected();
         }
@@ -127,8 +127,8 @@ impl MemRW3App {
                     variable.discard_stream();
                     variable.clear_latest();
                 }
-                self.register_data.clear_results();
-                self.pending_stream_clear_vars.clear();
+                self.clear_registers();
+
                 let handoff = self.handoff.take();
                 match result {
                     Ok(digest) => {
@@ -255,7 +255,7 @@ impl MemRW3App {
                 };
                 // A read already in progress when sampling stopped may have
                 // published one last value before the worker handled Flash.
-                self.register_data.clear_results();
+                self.clear_registers();
                 for variable in self.session.pool.iter() {
                     variable.discard_stream();
                     variable.clear_latest();
@@ -286,7 +286,9 @@ impl MemRW3App {
                 kind,
                 result,
             } => {
-                let _ = request_id;
+                if !self.accept_write(request_id) {
+                    return;
+                }
                 match (kind, result) {
                     (WriteKind::Variable, Ok(())) => {
                         self.toasts
@@ -309,14 +311,7 @@ impl MemRW3App {
                 request_id,
                 results,
             } => {
-                if *self.service.phase() != ConnectionState::Connected || self.mcp_blocks_gui() {
-                    self.register_data.mark_completed(request_id);
-                    return;
-                }
-                self.register_sequence = self.register_sequence.wrapping_add(1).max(1);
-                let sequence = self.register_sequence;
-                self.register_data
-                    .record_batch(request_id, sequence, results);
+                self.accept_registers(request_id, results);
             }
             ProbeEvent::LinkLost(epoch, error) => {
                 if !self.service.lost(epoch) {

@@ -3,7 +3,8 @@ use crate::model::ConnectionState;
 
 use crate::tr;
 use crate::ui;
-use crate::ui::plugin::{HardwareAccess, PluginUpdateContext};
+use crate::ui::host::Bindings;
+use crate::ui::plugin::HardwareAccess;
 use eframe::egui;
 use egui::Ui;
 use std::time::Duration;
@@ -53,22 +54,10 @@ impl MemRW3App {
         let running = self.session.acquisition.is_running();
         self.session.update_sampling_rate();
 
-        let mut frame_data = std::mem::take(&mut self.frame_data);
-        frame_data.retain(|id, samples| {
-            samples.clear();
-            self.session
-                .pool
-                .get(*id)
-                .is_some_and(|var| var.stream_buffer().is_some())
-        });
+        let streaming = self
+            .updates
+            .collect(&mut self.plugins, &self.session.pool, running);
         if running {
-            let mut streaming = false;
-            for var in self.session.pool.iter() {
-                if let Some(buffer) = var.stream_buffer() {
-                    streaming = true;
-                    buffer.drain_into(frame_data.entry(var.id).or_default());
-                }
-            }
             if streaming {
                 if ctx.input(|i| i.viewport().visible() == Some(false)) {
                     // There is no root swapchain to pace full-speed streaming.
@@ -85,24 +74,17 @@ impl MemRW3App {
         let connected = self.service.phase().is_connected();
         let acquisition_requested = self.session.acquisition.is_requested();
         let hardware_busy = !self.hardware_access().interactive();
-        let mut update_actions = Vec::new();
-        for plugin in &mut self.plugins {
-            plugin.on_debug_snapshot(&self.debug_snapshot);
-            if self.dock.is_plugin_paused(plugin.id()) {
-                continue;
-            }
-            update_actions.extend(plugin.update(PluginUpdateContext {
-                pool: &self.session.pool,
-                frame_data: &frame_data,
-                register_data: &self.register_data,
-                running,
-                acquisition_requested,
-                connected,
-                hardware_busy,
-                egui_ctx: ctx,
-            }));
-        }
-        self.frame_data = frame_data;
+        let update_actions = self.plugins.update(ui::host::Frame {
+            snapshot: &self.debug_snapshot,
+            pool: &self.session.pool,
+            data: self.updates.data(),
+            running,
+            requested: acquisition_requested,
+            connected,
+            busy: hardware_busy,
+            ctx,
+        });
+
         self.handle_plugin_actions(update_actions);
     }
 
@@ -119,7 +101,7 @@ impl MemRW3App {
         let dialog_open = self
             .plugins
             .iter()
-            .any(|plugin| !self.dock.is_plugin_paused(plugin.id()) && plugin.is_dialog_open());
+            .any(|plugin| !plugin.paused() && plugin.is_dialog_open());
 
         let colors = ui::theme::palette(ui);
         egui::Frame::NONE.fill(colors.app_bg).show(ui, |ui| {
@@ -162,7 +144,7 @@ impl MemRW3App {
                     let running = self.session.acquisition.is_running();
                     let access = self.hardware_access();
                     let timer_started = self.session.timer_was_started;
-                    let pool = &mut self.session.pool;
+                    let pool = &mut Bindings::new(&mut self.session.pool);
                     let actions = ui::dock::show_active_plugin_content(
                         ui,
                         &mut self.dock,
@@ -183,7 +165,7 @@ impl MemRW3App {
         let running = self.session.acquisition.is_running();
         let access = self.hardware_access();
         let timer_started = self.session.timer_was_started;
-        let pool = &mut self.session.pool;
+        let pool = &mut Bindings::new(&mut self.session.pool);
         let popout_actions = ui::dock::show_plugin_popouts(
             ctx,
             &mut self.dock,
@@ -200,9 +182,9 @@ impl MemRW3App {
         let pop_in_plugin = self.variable_tree.show_popout(
             ctx,
             &mut self.plugins,
-            &mut self.session.pool,
+            &mut Bindings::new(&mut self.session.pool),
             &mut variable_tree_actions,
-            |id| access.interactive() && !self.dock.is_plugin_paused(id),
+            |_| access.interactive(),
         );
         self.handle_plugin_actions(variable_tree_actions);
         if let Some(plugin_id) = pop_in_plugin {
@@ -282,14 +264,14 @@ mod tests {
             });
             let mut app = MemRW3App::new_for_test();
             app.mcp.request_open();
-            for plugin in &app.plugins {
+            for plugin in app.plugins.iter() {
                 app.dock.set_popped(plugin.id(), true);
             }
             app.variable_tree.open("chart", ViewportId::ROOT);
             app.variable_tree.set_popped(true);
             root_pass(&mut app, &ctx, false, false);
             let mut expected = std::mem::take(&mut *seen.lock().unwrap());
-            assert_eq!(expected.len(), 5);
+            assert_eq!(expected.len(), app.plugins.iter().count() + 2);
             for (minimized, occluded) in [(true, false), (false, true), (false, false)] {
                 root_pass(&mut app, &ctx, minimized, occluded);
                 assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), expected);
@@ -376,6 +358,6 @@ mod tests {
             .unwrap()
             .push((0.5, [7; 8]));
         root_pass(&mut app, &ctx, true, false);
-        assert_eq!(app.frame_data[&id], [(0.5, [7; 8])]);
+        assert_eq!(app.updates.data()[&id], [(0.5, [7; 8])]);
     }
 }

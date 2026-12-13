@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 use super::svd_panel::{SavedSvdRegister, SvdPanelState, render_svd_panel};
 use super::tree::{CheckState, MAX_SAMPLE_HZ, SavedTableNodeV2, TableLeaf, TableNode, sample_rate};
 use crate::model::ScalarType;
-use crate::model::{BindingId, SamplingDemand, VariablePool};
+use crate::model::{BindingId, SamplingDemand};
 use crate::tr;
 use crate::ui::plugin::{
-    MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, ToastLevel,
+    CompositeTarget, Config, LatestSink, Lifecycle, Panel, Plugin, PluginAction,
+    PluginRenderContext, RegisterSink, RestoreBindings, Samples, ScalarTarget, ToastLevel,
     VariableBinder, VariableCandidate, temp_text_value,
 };
 use crate::ui::theme;
@@ -102,7 +103,7 @@ fn default_svd_split_ratio() -> f32 {
     DEFAULT_SVD_SPLIT_RATIO
 }
 
-impl MemRWPlugin for TablePluginState {
+impl Panel for TablePluginState {
     fn id(&self) -> &'static str {
         "table"
     }
@@ -131,48 +132,6 @@ impl MemRWPlugin for TablePluginState {
         egui::vec2(720.0, 420.0)
     }
 
-    fn supports_composite_variables(&self) -> bool {
-        true
-    }
-
-    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
-        if !ctx.hardware_busy {
-            for root in &mut self.roots {
-                root.update_values(ctx.pool, format_value_into);
-            }
-        }
-        self.svd.update(
-            ctx.register_data,
-            ctx.connected,
-            ctx.hardware_busy,
-            ctx.egui_ctx,
-        )
-    }
-
-    fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
-        if !enabled {
-            self.svd.clear_in_flight();
-        }
-        let mut bindings = Vec::new();
-        for root in &self.roots {
-            root.collect_enabled_bindings(&mut bindings);
-        }
-        bindings
-            .into_iter()
-            .map(|binding_id| PluginAction::SetVariableEnabled {
-                binding_id,
-                enabled,
-            })
-            .collect()
-    }
-
-    fn reset_data(&mut self) {
-        for root in &mut self.roots {
-            root.reset_values();
-        }
-        self.svd.reset_values();
-    }
-
     fn render_header(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
         let mut actions = Vec::new();
         let colors = theme::palette(ui);
@@ -194,10 +153,7 @@ impl MemRWPlugin for TablePluginState {
             ))
             .clicked()
         {
-            actions.push(PluginAction::OpenVariableTree {
-                plugin_id: self.id().to_owned(),
-                viewport_id: ctx.viewport_id,
-            });
+            actions.push(PluginAction::open_tree(ctx.viewport_id));
         }
         let leaf_count = self.roots.iter().map(TableNode::leaf_count).sum::<usize>();
         ui.label(
@@ -234,31 +190,53 @@ impl MemRWPlugin for TablePluginState {
     fn render(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
         let mut actions = Vec::new();
         if table_panel(ui, self, ctx.pool) {
-            actions.push(PluginAction::OpenVariableTree {
-                plugin_id: self.id().to_owned(),
-                viewport_id: ctx.viewport_id,
-            });
+            actions.push(PluginAction::open_tree(ctx.viewport_id));
         }
-        actions.extend(self.pending_enabled.drain(..).map(|(binding_id, enabled)| {
-            PluginAction::SetVariableEnabled {
-                binding_id,
-                enabled,
-            }
-        }));
+        actions.extend(
+            self.pending_enabled
+                .drain(..)
+                .map(|(binding_id, enabled)| PluginAction::set_enabled(binding_id, enabled)),
+        );
         actions.extend(
             self.pending_removals
                 .drain(..)
-                .map(|binding_id| PluginAction::RemoveVariable { binding_id }),
+                .map(|binding_id| PluginAction::remove(binding_id)),
         );
         actions.append(&mut self.pending_variable_actions);
-        actions.extend(self.errors.drain(..).map(|message| PluginAction::Toast {
-            level: ToastLevel::Error,
-            message,
-        }));
+        actions.extend(
+            self.errors
+                .drain(..)
+                .map(|message| PluginAction::toast(ToastLevel::Error, message)),
+        );
         actions.append(&mut self.pending_svd_actions);
         actions
     }
+}
 
+impl Lifecycle for TablePluginState {
+    fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
+        if !enabled {
+            self.svd.clear_in_flight();
+        }
+        let mut bindings = Vec::new();
+        for root in &self.roots {
+            root.collect_enabled_bindings(&mut bindings);
+        }
+        bindings
+            .into_iter()
+            .map(|binding_id| PluginAction::set_enabled(binding_id, enabled))
+            .collect()
+    }
+
+    fn reset_data(&mut self) {
+        for root in &mut self.roots {
+            root.reset_values();
+        }
+        self.svd.reset_values();
+    }
+}
+
+impl ScalarTarget for TablePluginState {
     fn add_variable_ui(
         &mut self,
         ui: &mut Ui,
@@ -293,7 +271,9 @@ impl MemRWPlugin for TablePluginState {
         let display_name = candidate.name.clone();
         self.add_candidate_root(display_name, candidate, pool)
     }
+}
 
+impl CompositeTarget for TablePluginState {
     fn add_composite_candidate(
         &mut self,
         display_name: String,
@@ -302,8 +282,10 @@ impl MemRWPlugin for TablePluginState {
     ) -> Result<bool, String> {
         self.add_candidate_root(display_name, candidate, pool)
     }
+}
 
-    fn save_config(&self, pool: &VariablePool) -> serde_json::Value {
+impl Config for TablePluginState {
+    fn save_config(&self, pool: &dyn Samples) -> serde_json::Value {
         let config = SavedTableConfigV2 {
             roots: self.roots.iter().map(|root| root.to_saved(pool)).collect(),
             svd_path: self.svd.path().map(|path| path.display().to_string()),
@@ -317,7 +299,7 @@ impl MemRWPlugin for TablePluginState {
     fn load_config(
         &mut self,
         payload: &serde_json::Value,
-        pool: &mut VariablePool,
+        pool: &mut dyn RestoreBindings,
     ) -> Result<(), String> {
         let config: SavedTableConfigV2 =
             serde_json::from_value(payload.clone()).map_err(|error| error.to_string())?;
@@ -343,6 +325,40 @@ impl MemRWPlugin for TablePluginState {
             DEFAULT_SVD_SPLIT_RATIO
         };
         Ok(())
+    }
+}
+
+impl Plugin for TablePluginState {
+    fn scalar(&mut self) -> Option<&mut dyn ScalarTarget> {
+        Some(self)
+    }
+    fn composite(&mut self) -> Option<&mut dyn CompositeTarget> {
+        Some(self)
+    }
+    fn latest(&mut self) -> Option<&mut dyn LatestSink> {
+        Some(self)
+    }
+    fn registers(&mut self) -> Option<&mut dyn RegisterSink> {
+        Some(self)
+    }
+}
+
+impl LatestSink for TablePluginState {
+    fn on_latest(&mut self, samples: &dyn Samples) {
+        for root in &mut self.roots {
+            root.update_values(samples, format_value_into);
+        }
+    }
+}
+impl RegisterSink for TablePluginState {
+    fn on_registers(
+        &mut self,
+        data: &crate::model::RegisterData,
+        connected: bool,
+        busy: bool,
+        ctx: &egui::Context,
+    ) -> Vec<PluginAction> {
+        self.svd.update(data, connected, busy, ctx)
     }
 }
 
@@ -374,7 +390,7 @@ impl TablePluginState {
     }
 }
 
-fn table_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &VariablePool) -> bool {
+fn table_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &dyn Samples) -> bool {
     let total_size = ui.available_size().max(egui::vec2(1.0, 1.0));
     let (total_rect, _) = ui.allocate_exact_size(total_size, egui::Sense::hover());
 
@@ -473,7 +489,7 @@ fn table_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &VariablePool) -
     open_tree
 }
 
-fn render_variable_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &VariablePool) -> bool {
+fn render_variable_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &dyn Samples) -> bool {
     let mut open_tree = false;
     let colors = theme::palette(ui);
     let cols = TableColumns::compute((ui.available_width() - 12.0).max(1.0));
@@ -575,7 +591,7 @@ fn render_variable_panel(ui: &mut Ui, state: &mut TablePluginState, pool: &Varia
     open_tree
 }
 
-fn sampling_tooltip(ui: &mut Ui, leaf: &TableLeaf, pool: &VariablePool) {
+fn sampling_tooltip(ui: &mut Ui, leaf: &TableLeaf, pool: &dyn Samples) {
     ui.label(tr!(
         "目标采集率：{} Hz",
         "Target sampling rate: {} Hz",
@@ -585,10 +601,7 @@ fn sampling_tooltip(ui: &mut Ui, leaf: &TableLeaf, pool: &VariablePool) {
         ui.label(tr!("未启用", "Disabled"));
         return;
     }
-    match pool
-        .get(leaf.variable_id)
-        .and_then(|v| v.effective_demand())
-    {
+    match pool.get(leaf.variable_id).and_then(|v| v.demand) {
         Some(SamplingDemand::FullSpeed) => {
             ui.label(tr!(
                 "复用全速采样，按设定频率取值",
@@ -630,7 +643,7 @@ fn render_node(
     is_root: bool,
     cols: TableColumns,
     row_counter: &mut usize,
-    pool: &VariablePool,
+    pool: &dyn Samples,
     enabled_changes: &mut Vec<(BindingId, bool)>,
     pending_variable_actions: &mut Vec<PluginAction>,
     errors: &mut Vec<String>,
@@ -749,10 +762,7 @@ fn render_node(
                                 );
                                 if response.changed() {
                                     leaf.reset_rate();
-                                    pending_variable_actions.push(PluginAction::SetPeriodicRate {
-                                        binding_id: leaf.binding_id,
-                                        hz: sample_rate(leaf.sample_hz),
-                                    });
+                                    pending_variable_actions.push(PluginAction::set_rate(leaf.binding_id,sample_rate(leaf.sample_hz)));
                                 }
                                 response.on_hover_ui(|ui| sampling_tooltip(ui, leaf, pool));
                             },
@@ -788,7 +798,7 @@ fn render_node(
                                     && let Some(variable) = pool.get(leaf.variable_id)
                                 {
                                     match validate_write(&leaf.edit_buffer, &variable.ext_type) {
-                                        Ok(value) => pending_variable_actions.push(PluginAction::WriteVariable { var_id: leaf.variable_id, value }),
+                                        Ok(value) => pending_variable_actions.push(PluginAction::write_variable(leaf.binding_id,value)),
                                         Err(error) => errors.push(error),
                                     }
                                 }
@@ -959,7 +969,7 @@ mod tests {
     use super::{TableColumns, TablePluginState, validate_write};
     use crate::model::ScalarType;
     use crate::model::{VariablePool, VariableSpec};
-    use crate::ui::plugin::{MemRWPlugin, PluginAction, VariableCandidate};
+    use crate::ui::plugin::{CompositeTarget, Config, Lifecycle, VariableCandidate};
 
     #[test]
     fn table_columns_always_preserve_minimum_name_and_fixed_right_columns() {
@@ -1027,23 +1037,19 @@ mod tests {
 
         let pause_actions = state.on_enabled_changed(false);
         assert_eq!(pause_actions.len(), 1);
-        assert!(matches!(
-            pause_actions[0],
-            PluginAction::SetVariableEnabled {
-                binding_id,
-                enabled: false
-            } if binding_id == binding_a
-        ));
+        assert!(
+            pause_actions[0]
+                .request::<crate::ui::plugin::SetVariableEnabled>()
+                .is_some_and(|a| a.binding_id == binding_a && a.enabled == false)
+        );
 
         let resume_actions = state.on_enabled_changed(true);
         assert_eq!(resume_actions.len(), 1);
-        assert!(matches!(
-            resume_actions[0],
-            PluginAction::SetVariableEnabled {
-                binding_id,
-                enabled: true
-            } if binding_id == binding_a
-        ));
+        assert!(
+            resume_actions[0]
+                .request::<crate::ui::plugin::SetVariableEnabled>()
+                .is_some_and(|a| a.binding_id == binding_a && a.enabled == true)
+        );
     }
 
     #[test]

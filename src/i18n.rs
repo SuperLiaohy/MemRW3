@@ -37,7 +37,7 @@ impl Lang {
     }
 
     /// 按语言选择静态文案。返回 `&'static str`，因此可以直接满足
-    /// [`crate::ui::plugin::MemRWPlugin::title`] 等要求 `'static` 的签名。
+    /// [`crate::ui::plugin::Panel::title`] 等要求 `'static` 的签名。
     pub const fn text(self, zh: &'static str, en: &'static str) -> &'static str {
         match self {
             Self::Zh => zh,

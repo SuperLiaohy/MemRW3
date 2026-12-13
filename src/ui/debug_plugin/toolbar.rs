@@ -75,10 +75,7 @@ pub(super) fn render_debug_header(
         .on_hover_text(tr!("打开静态变量树", "Open static variable tree"))
         .clicked()
     {
-        actions.push(PluginAction::OpenVariableTree {
-            plugin_id: state.id().to_owned(),
-            viewport_id,
-        });
+        actions.push(PluginAction::open_tree(viewport_id));
     }
     if row_ui
         .add(
@@ -94,10 +91,10 @@ pub(super) fn render_debug_header(
             .add_filter("ELF/AXF", &["elf", "axf", "out"])
             .pick_file()
     {
-        actions.push(PluginAction::LoadProgram {
-            path: path.display().to_string(),
-            trace: false,
-        });
+        actions.push(PluginAction::load_program(
+            path.display().to_string(),
+            false,
+        ));
     }
 
     toolbar_divider(&mut row_ui);

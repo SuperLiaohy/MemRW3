@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-use crate::model::{BindingId, LatestSample, SamplingRequest, VariablePool};
+use crate::model::{BindingId, LatestSample, SamplingDemand};
 use crate::tr;
-use crate::ui::plugin::{VariableBinder, VariableCandidate};
+use crate::ui::plugin::{RestoreBindings, Samples, VariableBinder, VariableCandidate};
 use std::num::NonZeroU32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +96,7 @@ impl TableNode {
             let (variable_id, binding_id) = pool.bind_candidate(
                 candidate,
                 true,
-                SamplingRequest::periodic_latest(sample_rate(default_sample_hz())),
+                SamplingDemand::Periodic(sample_rate(default_sample_hz())),
             );
             TableLeaf {
                 variable_id,
@@ -130,7 +130,7 @@ impl TableNode {
 
     pub fn from_saved(
         saved: SavedTableNodeV2,
-        pool: &mut VariablePool,
+        pool: &mut dyn RestoreBindings,
         next_id: &mut u64,
     ) -> Result<Self, String> {
         let id = *next_id;
@@ -155,7 +155,7 @@ impl TableNode {
                     .bind(
                         variable_id,
                         saved_leaf.enabled,
-                        SamplingRequest::periodic_latest(sample_rate(saved_leaf.sample_hz)),
+                        SamplingDemand::Periodic(sample_rate(saved_leaf.sample_hz)),
                     )
                     .ok_or_else(|| {
                         tr!(
@@ -196,7 +196,7 @@ impl TableNode {
         })
     }
 
-    pub fn to_saved(&self, pool: &VariablePool) -> SavedTableNodeV2 {
+    pub fn to_saved(&self, pool: &dyn Samples) -> SavedTableNodeV2 {
         let leaf = self.leaf.as_ref().and_then(|leaf| {
             let pool_index = pool.index_of(leaf.variable_id)?;
             Some(SavedTableLeafV2 {
@@ -279,7 +279,7 @@ impl TableNode {
         }
     }
 
-    pub fn live_name<'a>(&'a self, pool: &'a VariablePool) -> &'a str {
+    pub fn live_name<'a>(&'a self, pool: &'a dyn Samples) -> &'a str {
         if let Some(leaf) = &self.leaf
             && let Some(variable) = pool.get(leaf.variable_id)
         {
@@ -288,7 +288,7 @@ impl TableNode {
         self.source_name.as_str()
     }
 
-    pub fn live_address(&self, pool: &VariablePool) -> u64 {
+    pub fn live_address(&self, pool: &dyn Samples) -> u64 {
         if let Some(leaf) = &self.leaf
             && let Some(variable) = pool.get(leaf.variable_id)
         {
@@ -299,14 +299,14 @@ impl TableNode {
 
     pub fn update_values(
         &mut self,
-        pool: &VariablePool,
+        pool: &dyn Samples,
         formatter: fn(&[u8], &crate::model::ScalarType, &mut String),
     ) {
         if let Some(leaf) = &mut self.leaf {
             if !leaf.enabled {
                 leaf.reset_rate();
             } else if let Some(variable) = pool.get(leaf.variable_id)
-                && let Some(sample) = variable.latest(leaf.binding_id).and_then(|v| v.load())
+                && let Some(sample) = pool.latest(leaf.binding_id)
                 && sample.version > leaf.last_seen_version
             {
                 leaf.observe(sample);
@@ -331,7 +331,7 @@ impl TableNode {
         }
     }
 
-    pub fn matches_root(&self, candidate: &VariableCandidate, pool: &VariablePool) -> bool {
+    pub fn matches_root(&self, candidate: &VariableCandidate, pool: &dyn Samples) -> bool {
         self.live_name(pool) == candidate.name && self.live_address(pool) == candidate.address
     }
 }

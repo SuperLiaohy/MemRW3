@@ -3,7 +3,6 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::model::{RegisterData, RegisterWidth};
-use crate::ui::plugin::PluginAction;
 use crate::ui::table_plugin::svd::{SvdAccess, SvdPeripheral, SvdRegister, SvdTree};
 
 use super::{
@@ -125,15 +124,11 @@ fn checked_registers_are_batched_throttled_and_gated_by_in_flight_request() {
     let ctx = egui::Context::default();
     let mut register_data = RegisterData::default();
     let actions = state.update(&register_data, true, false, &ctx);
-    let [
-        PluginAction::ReadRegisters {
-            request_id,
-            requests,
-        },
-    ] = actions.as_slice()
-    else {
-        panic!("expected one batched register read action");
-    };
+    assert_eq!(actions.len(), 1);
+    let crate::ui::plugin::ReadRegisters {
+        request_id,
+        requests,
+    } = actions[0].request().unwrap();
     assert_eq!(requests.len(), 2);
     let first_req_id = *request_id;
     let id_a = requests[0].id;

@@ -8,24 +8,18 @@ use std::time::Duration;
 impl MemRW3App {
     pub(super) fn reset_sampling_data(&mut self) {
         self.session.timer_was_started = false;
-        self.frame_data.clear();
-        self.pending_stream_clear_vars.clear();
-        self.register_data.clear_results();
+        self.updates.reset(&mut self.plugins);
+
+        self.clear_registers();
         for variable in self.session.pool.iter() {
             variable.discard_stream();
             variable.clear_latest();
         }
-        for plugin in &mut self.plugins {
-            plugin.reset_data();
-        }
+        self.plugins.reset(true);
     }
 
     pub(super) fn reset_active_plugin_data(&mut self) {
-        for plugin in &mut self.plugins {
-            if !self.dock.is_plugin_paused(plugin.id()) {
-                plugin.reset_data();
-            }
-        }
+        self.plugins.reset(false);
     }
 
     /// Finish local resources even if the worker already stopped the atomic
@@ -33,11 +27,7 @@ impl MemRW3App {
     pub(super) fn finish_acquisition(&mut self) {
         self.session.acquisition.stop();
         self.session.reset_sampling_rate();
-        let actions = self
-            .plugins
-            .iter_mut()
-            .flat_map(|plugin| plugin.on_acquisition_stopped())
-            .collect();
+        let actions = self.plugins.stop();
         self.handle_plugin_actions(actions);
     }
 
@@ -63,12 +53,13 @@ impl MemRW3App {
             return;
         }
         let reset_timer = !self.session.timer_was_started;
+        self.updates.reset(&mut self.plugins);
         // Clear old deliveries before the sole producer can publish a new frame.
         for variable in self.session.pool.iter() {
             variable.discard_stream();
             variable.clear_latest();
         }
-        self.pending_stream_clear_vars.clear();
+
         match self.service.submit(ConnectionState::Starting, |id| {
             self.probe_worker
                 .start_acquisition(id, &self.session.pool, reset_timer)
@@ -98,21 +89,6 @@ impl MemRW3App {
         ));
     }
 
-    pub(super) fn clear_stream_buffers(&mut self, var_ids: &[usize]) {
-        for &var_id in var_ids {
-            if let Some(variable) = self.session.pool.get(var_id) {
-                variable.discard_stream();
-            }
-            if let Some(samples) = self.frame_data.get_mut(&var_id) {
-                samples.clear();
-            }
-        }
-        if !self.session.acquisition.is_running() {
-            self.pending_stream_clear_vars
-                .extend(var_ids.iter().copied());
-        }
-    }
-
     pub(super) fn reset_acquisition_timer(&mut self) {
         if let Err(error) = self.probe_worker.reset_timer() {
             self.show_toast(ToastLevel::Error, error);
@@ -121,16 +97,14 @@ impl MemRW3App {
         for variable in self.session.pool.iter() {
             variable.discard_stream();
         }
-        for samples in self.frame_data.values_mut() {
-            samples.clear();
-        }
+        self.updates.reset(&mut self.plugins);
         if self.session.acquisition.is_requested() {
             self.toasts
                 .success(tr!("采集计时器已归零", "Acquisition timer reset to 0s"))
                 .duration(Some(Duration::from_secs(2)));
         } else {
             self.session.timer_was_started = false;
-            self.pending_stream_clear_vars.clear();
+
             self.toasts
                 .success(tr!(
                     "计时器已归零，下次开始采集将从 0s 计时",
@@ -165,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_stream_buffers_discards_paused_and_trailing_samples_before_next_start() {
+    fn start_discards_trailing_samples_before_new_publications() {
         let mut app = test_app();
         app.service.set_for_test(ConnectionState::Connected);
         app.session.timer_was_started = true;
@@ -184,17 +158,7 @@ mod tests {
         var.stream_buffer().unwrap().push((2.0, [2; 8]));
 
         // Clearing while paused discards existing buffered samples immediately.
-        app.clear_stream_buffers(&[var_id]);
         let mut drained = Vec::new();
-        app.session
-            .pool
-            .get(var_id)
-            .unwrap()
-            .stream_buffer()
-            .unwrap()
-            .drain_into(&mut drained);
-        assert!(drained.is_empty());
-
         // Simulate a trailing in-flight SWD sample arriving after Clear while still paused.
         app.session
             .pool

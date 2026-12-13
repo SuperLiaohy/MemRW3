@@ -3,18 +3,18 @@ use super::legend::{
     ChartLegend, DEFAULT_TD_LINE_WIDTH, LegendId, MAX_LINE_WIDTH, MIN_LINE_WIDTH, preset_colors,
 };
 use crate::model::ScalarType;
-use crate::model::{BindingId, SamplingRequest, VariablePool};
+use crate::model::{BindingId, SamplingDemand};
 use crate::tr;
 use crate::ui::plugin::{
-    MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext, ToastLevel,
-    VariableBinder, VariableCandidate, temp_text_value,
+    Config, Lifecycle, Panel, Plugin, PluginAction, PluginRenderContext, PluginUpdateContext,
+    RestoreBindings, Samples, ScalarTarget, StreamSink, ToastLevel, VariableBinder,
+    VariableCandidate, temp_text_value,
 };
 use crate::ui::theme;
 use crate::ui::widgets::{TOOLBAR_BUTTON_HEIGHT, status_pill};
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_plot::{Line, Plot, PlotBounds, PlotPoint, PlotPoints, Points};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 
 pub(super) const ZOOM_MODE_BUTTON_SIZE: [f32; 2] = [32.0, TOOLBAR_BUTTON_HEIGHT];
@@ -181,7 +181,7 @@ impl ChartPluginState {
         &mut self,
         variable_id: usize,
         binding_id: Option<BindingId>,
-        pool: &VariablePool,
+        pool: &dyn Samples,
         curve_name: String,
         color: Color32,
     ) -> Option<LegendId> {
@@ -230,6 +230,7 @@ impl ChartPluginState {
         self.fft_reset_auto_bounds = true;
     }
 
+    #[cfg(test)]
     pub(super) fn legend_variable_ids(&self) -> Vec<usize> {
         let mut var_ids: Vec<usize> = self.legends.iter().map(|l| l.variable_id).collect();
         var_ids.sort_unstable();
@@ -267,7 +268,7 @@ impl ChartPluginState {
         actions.extend(
             self.pending_toasts
                 .drain(..)
-                .map(|(level, message)| PluginAction::Toast { level, message }),
+                .map(|(level, message)| PluginAction::toast(level, message)),
         );
     }
 
@@ -330,7 +331,7 @@ fn default_td_split_ratio() -> f32 {
     DEFAULT_TD_SPLIT_RATIO
 }
 
-impl MemRWPlugin for ChartPluginState {
+impl Panel for ChartPluginState {
     fn id(&self) -> &'static str {
         "chart"
     }
@@ -359,53 +360,6 @@ impl MemRWPlugin for ChartPluginState {
         egui::vec2(360.0, 240.0)
     }
 
-    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
-        update_chart_data(
-            self,
-            ctx.pool,
-            ctx.frame_data,
-            ctx.running,
-            ctx.acquisition_requested,
-        );
-        let mut actions = Vec::new();
-        self.drain_toasts(&mut actions);
-        actions
-    }
-
-    fn on_acquisition_stopped(&mut self) -> Vec<PluginAction> {
-        self.stop_logging()
-            .map(|(level, message)| PluginAction::Toast { level, message })
-            .into_iter()
-            .collect()
-    }
-
-    fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
-        self.paused = !enabled;
-        let mut actions = if enabled {
-            Vec::new()
-        } else {
-            self.needs_monotonic_check = true;
-            self.on_acquisition_stopped()
-        };
-        for legend in &self.legends {
-            if let Some(binding_id) = legend.binding_id {
-                actions.push(PluginAction::SetVariableEnabled {
-                    binding_id,
-                    enabled,
-                });
-            }
-        }
-        actions
-    }
-
-    fn reset_data(&mut self) {
-        if let Some(toast) = self.stop_logging() {
-            self.pending_toasts.push(toast);
-        }
-        self.clear_history_only();
-        self.needs_monotonic_check = false;
-    }
-
     fn render_header(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
         let mut actions = Vec::new();
         let colors = theme::palette(ui);
@@ -431,10 +385,7 @@ impl MemRWPlugin for ChartPluginState {
             ))
             .clicked()
         {
-            actions.push(PluginAction::OpenVariableTree {
-                plugin_id: self.id().to_owned(),
-                viewport_id: ctx.viewport_id,
-            });
+            actions.push(PluginAction::open_tree(ctx.viewport_id));
         }
         if !self.auto_scroll {
             let pill_resp = status_pill(
@@ -464,33 +415,81 @@ impl MemRWPlugin for ChartPluginState {
         let mut actions = Vec::new();
         let outcome = chart_panel(ui, self, ctx.pool, ctx.running, ctx.timer_started);
         if outcome.open_tree {
-            actions.push(PluginAction::OpenVariableTree {
-                plugin_id: self.id().to_owned(),
-                viewport_id: ctx.viewport_id,
-            });
+            actions.push(PluginAction::open_tree(ctx.viewport_id));
         }
-        if outcome.clear_stream_buffers {
-            let var_ids = self.legend_variable_ids();
-            if !var_ids.is_empty() {
-                actions.push(PluginAction::ClearStreamBuffers { var_ids });
-            }
+        if outcome.clear_history {
+            actions.push(PluginAction::clear_history());
         }
         if outcome.reset_timer {
             if ctx.running {
                 self.clear_history_only();
                 self.needs_monotonic_check = true;
             }
-            actions.push(PluginAction::ResetAcquisitionTimer);
+            actions.push(PluginAction::reset_timer());
         }
 
         for binding_id in self.removed_binding_ids.drain(..) {
-            actions.push(PluginAction::RemoveVariable { binding_id });
+            actions.push(PluginAction::remove(binding_id));
         }
         self.drain_toasts(&mut actions);
 
         actions
     }
 
+    fn is_dialog_open(&self) -> bool {
+        self.show_line_dialog
+    }
+}
+
+impl StreamSink for ChartPluginState {
+    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
+        update_chart_data(
+            self,
+            ctx.pool,
+            ctx.frame_data,
+            ctx.running,
+            ctx.acquisition_requested,
+        );
+        let mut actions = Vec::new();
+        self.drain_toasts(&mut actions);
+        actions
+    }
+}
+
+impl Lifecycle for ChartPluginState {
+    fn on_acquisition_stopped(&mut self) -> Vec<PluginAction> {
+        self.stop_logging()
+            .map(|(level, message)| PluginAction::toast(level, message))
+            .into_iter()
+            .collect()
+    }
+
+    fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
+        self.paused = !enabled;
+        let mut actions = if enabled {
+            Vec::new()
+        } else {
+            self.needs_monotonic_check = true;
+            self.on_acquisition_stopped()
+        };
+        for legend in &self.legends {
+            if let Some(binding_id) = legend.binding_id {
+                actions.push(PluginAction::set_enabled(binding_id, enabled));
+            }
+        }
+        actions
+    }
+
+    fn reset_data(&mut self) {
+        if let Some(toast) = self.stop_logging() {
+            self.pending_toasts.push(toast);
+        }
+        self.clear_history_only();
+        self.needs_monotonic_check = false;
+    }
+}
+
+impl ScalarTarget for ChartPluginState {
     fn add_variable_ui(
         &mut self,
         ui: &mut Ui,
@@ -529,7 +528,7 @@ impl MemRWPlugin for ChartPluginState {
         if added && !self.is_logging() {
             let candidate = candidate()?;
             let (variable_id, binding_id) =
-                pool.bind_candidate(&candidate, !self.paused, SamplingRequest::FULL_SPEED_STREAM);
+                pool.bind_candidate(&candidate, !self.paused, SamplingDemand::FullSpeed);
             self.add_legend(
                 variable_id,
                 Some(binding_id),
@@ -558,7 +557,7 @@ impl MemRWPlugin for ChartPluginState {
         let color = preset_colors()[self.legends.len() % preset_colors().len()];
         let curve_name = candidate.name.clone();
         let (variable_id, binding_id) =
-            pool.bind_candidate(&candidate, !self.paused, SamplingRequest::FULL_SPEED_STREAM);
+            pool.bind_candidate(&candidate, !self.paused, SamplingDemand::FullSpeed);
         self.add_legend(
             variable_id,
             Some(binding_id),
@@ -568,12 +567,10 @@ impl MemRWPlugin for ChartPluginState {
         );
         Ok(true)
     }
+}
 
-    fn is_dialog_open(&self) -> bool {
-        self.show_line_dialog
-    }
-
-    fn save_config(&self, pool: &VariablePool) -> serde_json::Value {
+impl Config for ChartPluginState {
+    fn save_config(&self, pool: &dyn Samples) -> serde_json::Value {
         let legends: Vec<SavedChartLegendV2> = self
             .legends
             .iter()
@@ -607,7 +604,7 @@ impl MemRWPlugin for ChartPluginState {
     fn load_config(
         &mut self,
         payload: &serde_json::Value,
-        pool: &mut VariablePool,
+        pool: &mut dyn RestoreBindings,
     ) -> Result<(), String> {
         let config: SavedChartConfigV2 =
             serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
@@ -648,7 +645,7 @@ impl MemRWPlugin for ChartPluginState {
                 )
             })?;
             let binding_id = pool
-                .bind(var_id, true, SamplingRequest::FULL_SPEED_STREAM)
+                .bind(var_id, true, SamplingDemand::FullSpeed)
                 .ok_or_else(|| {
                     tr!(
                         "图表变量 \"{}\" 绑定失败",
@@ -673,6 +670,15 @@ impl MemRWPlugin for ChartPluginState {
             self.legends.push(legend);
         }
         Ok(())
+    }
+}
+
+impl Plugin for ChartPluginState {
+    fn scalar(&mut self) -> Option<&mut dyn ScalarTarget> {
+        Some(self)
+    }
+    fn streams(&mut self) -> Option<&mut dyn StreamSink> {
+        Some(self)
     }
 }
 

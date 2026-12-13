@@ -3,11 +3,9 @@ use std::collections::HashMap;
 use eframe::egui::{self, RichText, Ui};
 
 use crate::i18n::{self, Lang};
-use crate::model::VariablePool;
 use crate::tr;
-use crate::ui::plugin::{
-    HardwareAccess, MemRWPlugin, PluginAction, PluginRenderContext, VariableBinder,
-};
+use crate::ui::host::{Bindings, PluginHost, Slot};
+use crate::ui::plugin::{HardwareAccess, PluginAction};
 use crate::ui::theme;
 use crate::ui::variable_tree_panel::VariableTreePanel;
 use crate::ui::widgets::{
@@ -19,7 +17,6 @@ use crate::ui::widgets::{
 pub struct DockLayoutState {
     popped: HashMap<String, bool>,
     pinned_popouts: HashMap<String, bool>,
-    paused: HashMap<String, bool>,
     active_plugin: Option<String>,
     pending_pop_in: Option<String>,
 }
@@ -46,26 +43,6 @@ impl DockLayoutState {
         next
     }
 
-    pub fn is_plugin_paused(&self, plugin_id: &str) -> bool {
-        self.paused.get(plugin_id).copied().unwrap_or(false)
-    }
-
-    fn toggle_plugin_paused(
-        &mut self,
-        plugin: &mut dyn MemRWPlugin,
-        actions: &mut Vec<PluginAction>,
-    ) {
-        let paused = !self.is_plugin_paused(plugin.id());
-        self.paused.insert(plugin.id().to_owned(), paused);
-        actions.extend(plugin.on_enabled_changed(!paused));
-    }
-
-    /// Newly constructed plugins are enabled. Never resume existing instances
-    /// by clearing their flags without running their lifecycle callbacks.
-    pub fn on_plugins_replaced(&mut self) {
-        self.paused.clear();
-    }
-
     pub fn active_plugin_id(&self) -> Option<&str> {
         self.active_plugin.as_deref()
     }
@@ -90,11 +67,7 @@ impl DockLayoutState {
     }
 }
 
-pub fn show_plugin_activity_bar(
-    ui: &mut Ui,
-    dock: &mut DockLayoutState,
-    plugins: &mut [Box<dyn MemRWPlugin>],
-) {
+pub fn show_plugin_activity_bar(ui: &mut Ui, dock: &mut DockLayoutState, plugins: &mut PluginHost) {
     if plugins.is_empty() {
         return;
     }
@@ -107,8 +80,8 @@ pub fn show_plugin_activity_bar(
 pub fn show_active_plugin_content(
     ui: &mut Ui,
     dock: &mut DockLayoutState,
-    plugins: &mut [Box<dyn MemRWPlugin>],
-    pool: &mut dyn VariableBinder,
+    plugins: &mut PluginHost,
+    pool: &mut Bindings<'_>,
     running: bool,
     timer_started: bool,
     access: HardwareAccess,
@@ -125,15 +98,11 @@ pub fn show_active_plugin_content(
 
     ensure_active_plugin(dock, plugins);
     let active_id = dock.active_plugin.clone();
-    let Some(active_idx) = active_id
-        .as_deref()
-        .and_then(|id| plugins.iter().position(|plugin| plugin.id() == id))
-    else {
+    let Some(plugin) = active_id.as_deref().and_then(|id| plugins.by_id(id)) else {
         show_empty_dock(ui);
         return actions;
     };
 
-    let plugin = plugins[active_idx].as_mut();
     show_plugin_docked(
         ui,
         dock,
@@ -152,8 +121,8 @@ pub fn show_active_plugin_content(
 pub fn show_plugin_popouts(
     ctx: &egui::Context,
     dock: &mut DockLayoutState,
-    plugins: &mut [Box<dyn MemRWPlugin>],
-    pool: &mut dyn VariableBinder,
+    plugins: &mut PluginHost,
+    pool: &mut Bindings<'_>,
     running: bool,
     timer_started: bool,
     access: HardwareAccess,
@@ -183,7 +152,7 @@ fn show_empty_dock(ui: &mut Ui) {
     });
 }
 
-fn ensure_active_plugin(dock: &mut DockLayoutState, plugins: &[Box<dyn MemRWPlugin>]) {
+fn ensure_active_plugin(dock: &mut DockLayoutState, plugins: &PluginHost) {
     let active_is_available = dock.active_plugin_id().is_some_and(|active_id| {
         plugins
             .iter()
@@ -200,7 +169,7 @@ fn ensure_active_plugin(dock: &mut DockLayoutState, plugins: &[Box<dyn MemRWPlug
         .map(|plugin| plugin.id().to_owned());
 }
 
-fn show_activity_bar(ui: &mut Ui, dock: &mut DockLayoutState, plugins: &[Box<dyn MemRWPlugin>]) {
+fn show_activity_bar(ui: &mut Ui, dock: &mut DockLayoutState, plugins: &PluginHost) {
     let colors = theme::palette(ui);
     let bar_rect = ui.max_rect();
     egui::Frame::NONE
@@ -213,13 +182,12 @@ fn show_activity_bar(ui: &mut Ui, dock: &mut DockLayoutState, plugins: &[Box<dyn
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.add_space(6.0);
 
-                for plugin in plugins {
+                for plugin in plugins.iter() {
                     let plugin_id = plugin.id();
                     let is_active = dock.active_plugin_id() == Some(plugin_id);
                     let is_popped = dock.is_popped(plugin_id);
-                    let is_paused = dock.is_plugin_paused(plugin_id);
-                    let response =
-                        activity_button(ui, plugin.as_ref(), is_active, is_popped, is_paused);
+                    let is_paused = plugin.paused();
+                    let response = activity_button(ui, plugin, is_active, is_popped, is_paused);
                     let button_rect = response.rect;
 
                     if response.clicked() {
@@ -246,11 +214,7 @@ fn show_activity_bar(ui: &mut Ui, dock: &mut DockLayoutState, plugins: &[Box<dyn
         });
 }
 
-fn show_pop_in_confirmation(
-    ctx: &egui::Context,
-    dock: &mut DockLayoutState,
-    plugins: &[Box<dyn MemRWPlugin>],
-) {
+fn show_pop_in_confirmation(ctx: &egui::Context, dock: &mut DockLayoutState, plugins: &PluginHost) {
     let Some(plugin_id) = dock.pending_pop_in.clone() else {
         return;
     };
@@ -292,7 +256,7 @@ fn show_pop_in_confirmation(
 
 fn activity_button(
     ui: &mut Ui,
-    plugin: &dyn MemRWPlugin,
+    plugin: &Slot,
     is_active: bool,
     is_popped: bool,
     is_paused: bool,
@@ -376,7 +340,7 @@ fn activity_button(
         })
 }
 
-fn native_window_title(plugin: &dyn MemRWPlugin) -> String {
+fn native_window_title(plugin: &Slot) -> String {
     let title = plugin
         .native_window_title()
         .chars()
@@ -393,8 +357,8 @@ fn native_window_title(plugin: &dyn MemRWPlugin) -> String {
 fn show_plugin_docked(
     ui: &mut Ui,
     dock: &mut DockLayoutState,
-    plugin: &mut dyn MemRWPlugin,
-    pool: &mut dyn VariableBinder,
+    plugin: &mut Slot,
+    pool: &mut Bindings<'_>,
     running: bool,
     timer_started: bool,
     access: HardwareAccess,
@@ -409,11 +373,11 @@ fn show_plugin_docked(
         .show(ui, |ui| {
             ui.set_height(ui.available_height());
             let overlay_open = variable_tree.is_open_in(ui.ctx().viewport_id(), Some(plugin.id()));
-            let paused = dock.is_plugin_paused(plugin.id());
+            let paused = plugin.paused();
             let controls = unified_plugin_header(
                 ui,
                 plugin,
-                pool.variables(),
+                pool,
                 running,
                 timer_started,
                 tr!("↗ 弹出", "↗ Pop out"),
@@ -428,18 +392,18 @@ fn show_plugin_docked(
                 actions,
             );
             if controls.toggle_paused {
-                dock.toggle_plugin_paused(plugin, actions);
+                actions.extend(plugin.set_enabled(plugin.paused()));
             }
             if controls.move_viewport {
                 variable_tree.close_in(ui.ctx().viewport_id());
                 dock.set_popped(plugin.id(), true);
             } else {
-                let paused = dock.is_plugin_paused(plugin.id());
+                let paused = plugin.paused();
                 ui.add_enabled_ui(access.interactive() && !overlay_open && !paused, |ui| {
                     render_plugin_content(
                         ui,
                         plugin,
-                        pool.variables(),
+                        pool,
                         running,
                         timer_started,
                         access,
@@ -447,7 +411,7 @@ fn show_plugin_docked(
                     );
                 });
             }
-            let enabled = access.interactive() && !dock.is_plugin_paused(plugin.id());
+            let enabled = access.interactive() && !plugin.paused();
             variable_tree.show(ui, plugin, pool, actions, enabled);
         });
 }
@@ -456,8 +420,8 @@ fn show_plugin_docked(
 fn show_popout_viewports(
     ctx: &egui::Context,
     dock: &mut DockLayoutState,
-    plugins: &mut [Box<dyn MemRWPlugin>],
-    pool: &mut dyn VariableBinder,
+    plugins: &mut PluginHost,
+    pool: &mut Bindings<'_>,
     running: bool,
     timer_started: bool,
     access: HardwareAccess,
@@ -471,7 +435,7 @@ fn show_popout_viewports(
 
         let plugin_id = plugin.id().to_owned();
         let viewport_id = egui::ViewportId::from_hash_of(format!("{plugin_id}_popout_viewport"));
-        let title = native_window_title(plugin.as_ref());
+        let title = native_window_title(plugin);
         let initial_pinned = dock.is_popout_pinned(&plugin_id);
         let keep_popped = ctx.show_viewport_immediate(
             viewport_id,
@@ -489,12 +453,12 @@ fn show_popout_viewports(
                 egui::CentralPanel::default().show_inside(viewport_ui, |ui| {
                     let overlay_open =
                         variable_tree.is_open_in(ui.ctx().viewport_id(), Some(plugin.id()));
-                    let paused = dock.is_plugin_paused(plugin.id());
+                    let paused = plugin.paused();
                     let pinned = dock.is_popout_pinned(plugin.id());
                     let controls = unified_plugin_header(
                         ui,
-                        plugin.as_mut(),
-                        pool.variables(),
+                        plugin,
+                        pool,
                         running,
                         timer_started,
                         tr!("↙ 嵌入", "↙ Pop in"),
@@ -513,17 +477,17 @@ fn show_popout_viewports(
                         apply_window_always_on_top(ui.ctx(), new_pinned);
                     }
                     if controls.toggle_paused {
-                        dock.toggle_plugin_paused(plugin.as_mut(), actions);
+                        actions.extend(plugin.set_enabled(plugin.paused()));
                     }
                     if controls.move_viewport {
                         pop_in = true;
                     }
-                    let paused = dock.is_plugin_paused(plugin.id());
+                    let paused = plugin.paused();
                     ui.add_enabled_ui(access.interactive() && !overlay_open && !paused, |ui| {
                         render_plugin_content(
                             ui,
-                            plugin.as_mut(),
-                            pool.variables(),
+                            plugin,
+                            pool,
                             running,
                             timer_started,
                             access,
@@ -531,8 +495,8 @@ fn show_popout_viewports(
                         );
                     });
                 });
-                let enabled = access.interactive() && !dock.is_plugin_paused(plugin.id());
-                variable_tree.show(viewport_ui, plugin.as_mut(), pool, actions, enabled);
+                let enabled = access.interactive() && !plugin.paused();
+                variable_tree.show(viewport_ui, plugin, pool, actions, enabled);
                 !pop_in
             },
         );
@@ -548,23 +512,14 @@ fn show_popout_viewports(
 
 fn render_plugin_content(
     ui: &mut Ui,
-    plugin: &mut dyn MemRWPlugin,
-    pool: &VariablePool,
+    plugin: &mut Slot,
+    pool: &Bindings<'_>,
     running: bool,
     timer_started: bool,
     access: HardwareAccess,
     actions: &mut Vec<PluginAction>,
 ) {
-    actions.extend(plugin.render(
-        ui,
-        PluginRenderContext {
-            access,
-            pool,
-            running,
-            timer_started,
-            viewport_id: ui.ctx().viewport_id(),
-        },
-    ));
+    actions.extend(plugin.render(ui, pool, running, timer_started, access, false));
 }
 
 #[derive(Default)]
@@ -577,8 +532,8 @@ struct DockControlAction {
 #[allow(clippy::too_many_arguments)]
 fn unified_plugin_header(
     ui: &mut Ui,
-    plugin: &mut dyn MemRWPlugin,
-    pool: &VariablePool,
+    plugin: &mut Slot,
+    pool: &Bindings<'_>,
     running: bool,
     timer_started: bool,
     move_label: &str,
@@ -659,16 +614,7 @@ fn unified_plugin_header(
         let header_enabled =
             access.interactive() && !overlay_open && !paused && !plugin.is_dialog_open();
         header_ui.add_enabled_ui(header_enabled, |ui| {
-            actions.extend(plugin.render_header(
-                ui,
-                PluginRenderContext {
-                    access,
-                    pool,
-                    running,
-                    timer_started,
-                    viewport_id: ui.ctx().viewport_id(),
-                },
-            ));
+            actions.extend(plugin.render(ui, pool, running, timer_started, access, true));
         });
     }
 
@@ -683,43 +629,36 @@ mod tests {
 
     #[test]
     fn plugins_are_active_by_default_and_pause_independently() {
-        let mut dock = DockLayoutState::default();
-        assert!(!dock.is_plugin_paused("chart"));
-        assert!(!dock.is_plugin_paused("table"));
-
-        let mut chart = crate::ui::chart_plugin::ChartPluginState::default();
-        let mut table = crate::ui::table_plugin::TablePluginState::default();
-        let mut actions = Vec::new();
-        dock.toggle_plugin_paused(&mut chart, &mut actions);
-        assert!(dock.is_plugin_paused("chart"));
-        assert!(!dock.is_plugin_paused("table"));
-
-        dock.toggle_plugin_paused(&mut chart, &mut actions);
-        assert!(!dock.is_plugin_paused("chart"));
-
-        dock.toggle_plugin_paused(&mut table, &mut actions);
-        assert!(dock.is_plugin_paused("table"));
-        dock.on_plugins_replaced();
-        assert!(!dock.is_plugin_paused("table"));
+        let registry = crate::ui::builtins::registry();
+        let mut host = registry.instantiate().unwrap();
+        let chart = host.by_id("chart").unwrap();
+        assert!(!chart.paused());
+        chart.set_enabled(false);
+        assert!(chart.paused());
+        assert!(!host.by_id("table").unwrap().paused());
+        host.by_id("chart").unwrap().set_enabled(true);
+        assert!(!host.by_id("chart").unwrap().paused());
+        host.by_id("table").unwrap().set_enabled(false);
+        assert!(host.by_id("table").unwrap().paused());
+        let mut restored = registry.instantiate().unwrap();
+        assert!(!restored.by_id("table").unwrap().paused());
     }
 
     #[test]
     fn pausing_debug_always_dispatches_the_stop_command() {
-        let mut dock = DockLayoutState::default();
-        let mut plugin = crate::ui::debug_plugin::DebugPluginState::default();
-        let mut actions = Vec::new();
-        dock.toggle_plugin_paused(&mut plugin, &mut actions);
+        let mut host = crate::ui::builtins::registry().instantiate().unwrap();
+        let plugin = host.by_id("debug").unwrap();
+        let actions = plugin.set_enabled(false);
+        assert_eq!(actions.len(), 1);
         assert!(matches!(
-            actions.as_slice(),
-            [crate::ui::plugin::PluginAction::Debug {
-                command: crate::model::DebugCommand::Stop,
-                ..
-            }]
+            actions[0]
+                .request::<crate::ui::plugin::DebugRequest>()
+                .unwrap()
+                .command,
+            crate::model::DebugCommand::Stop
         ));
-        actions.clear();
-        dock.toggle_plugin_paused(&mut plugin, &mut actions);
-        assert!(actions.is_empty());
-        assert!(!dock.is_plugin_paused("debug"));
+        assert!(plugin.set_enabled(true).is_empty());
+        assert!(!plugin.paused());
     }
 
     #[test]

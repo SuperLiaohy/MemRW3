@@ -45,8 +45,8 @@ fn create_log(base: &std::path::Path) -> std::io::Result<(std::path::PathBuf, st
 
 pub(super) fn update_chart_data(
     state: &mut ChartPluginState,
-    pool: &VariablePool,
-    frame_data: &HashMap<usize, Vec<(f64, [u8; 8])>>,
+    pool: &dyn Samples,
+    frame_data: &dyn crate::ui::plugin::Frames,
     running: bool,
     acquisition_requested: bool,
 ) {
@@ -156,8 +156,8 @@ pub(super) fn write_log_frame(
     writer: &mut impl Write,
     positions: &mut Vec<usize>,
     legends: &[ChartLegend],
-    pool: &VariablePool,
-    frame_data: &HashMap<usize, Vec<(f64, [u8; 8])>>,
+    pool: &dyn Samples,
+    frame_data: &dyn crate::ui::plugin::Frames,
 ) -> std::io::Result<bool> {
     positions.clear();
     positions.resize(legends.len(), 0);

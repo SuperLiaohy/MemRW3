@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use eframe::egui;
 
 use crate::model::{SamplingRequest, ScalarType, VariablePool, VariableSpec};
-use crate::ui::plugin::{MemRWPlugin, PluginAction, ToastLevel};
+use crate::ui::plugin::{Config, Lifecycle, ToastLevel};
 
 use super::data::{
     csv_escape, sparse_visible_points, update_chart_data, visible_history_bounds, write_log_frame,
@@ -613,20 +613,16 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
     // Pausing disables stream bindings and flushes/closes the CSV safely.
     let pause_actions = state.on_enabled_changed(false);
     assert!(!state.is_logging());
-    assert!(pause_actions.iter().any(|action| matches!(
-        action,
-        PluginAction::SetVariableEnabled {
-            binding_id: id,
-            enabled: false
-        } if *id == binding_id
-    )));
-    assert!(pause_actions.iter().any(|action| matches!(
-        action,
-        PluginAction::Toast {
-            level: ToastLevel::Success,
-            ..
-        }
-    )));
+    assert!(pause_actions.iter().any(|action| {
+        action
+            .request::<crate::ui::plugin::SetVariableEnabled>()
+            .is_some_and(|a| a.binding_id == binding_id && a.enabled == false)
+    }));
+    assert!(pause_actions.iter().any(|action| {
+        action
+            .request::<crate::ui::plugin::Toast>()
+            .is_some_and(|a| matches!(a.level, ToastLevel::Success))
+    }));
 
     let csv_contents = std::fs::read_to_string(&csv_path).unwrap();
     assert!(csv_contents.starts_with("timestamp,\"sig, \"\"1\"\"\"\n"));
@@ -634,13 +630,11 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
 
     // Resuming re-enables stream bindings; if timestamps restarted at 0.0, stale points clear.
     let resume_actions = state.on_enabled_changed(true);
-    assert!(resume_actions.iter().any(|action| matches!(
-        action,
-        PluginAction::SetVariableEnabled {
-            binding_id: id,
-            enabled: true
-        } if *id == binding_id
-    )));
+    assert!(resume_actions.iter().any(|action| {
+        action
+            .request::<crate::ui::plugin::SetVariableEnabled>()
+            .is_some_and(|a| a.binding_id == binding_id && a.enabled == true)
+    }));
 
     let mut restarted_frame = HashMap::new();
     restarted_frame.insert(var_id, vec![(0.0, [1; 8]), (0.5, [2; 8])]);

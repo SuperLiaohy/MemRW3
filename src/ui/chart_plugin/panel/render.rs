@@ -33,14 +33,15 @@ pub fn chart_add_config_ui(
 #[derive(Default)]
 pub(super) struct ChartPanelOutcome {
     pub open_tree: bool,
-    pub clear_stream_buffers: bool,
+    pub clear_history: bool,
+
     pub reset_timer: bool,
 }
 
 pub(super) fn chart_panel(
     ui: &mut Ui,
     state: &mut ChartPluginState,
-    pool: &VariablePool,
+    pool: &dyn Samples,
     running: bool,
     timer_started: bool,
 ) -> ChartPanelOutcome {
@@ -61,7 +62,8 @@ pub(super) fn chart_panel(
                     .clicked()
                 {
                     state.clear_history_only();
-                    outcome.clear_stream_buffers = true;
+                    outcome.clear_history=true;
+
                 }
 
                 let can_reset_timer = timer_started && !state.is_logging();

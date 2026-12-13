@@ -1,0 +1,17 @@
+//! The only composition point for built-in panels.
+use super::host::{Grants, PluginRegistry};
+
+pub fn registry() -> PluginRegistry {
+    let mut plugins = PluginRegistry::default();
+    plugins.register::<super::chart_plugin::ChartPluginState>(Grants {
+        timer: true,
+        ..Default::default()
+    });
+    plugins.register::<super::table_plugin::TablePluginState>(Grants {
+        write: true,
+        registers: true,
+        ..Default::default()
+    });
+    plugins.debug::<super::debug_plugin::DebugPluginState>();
+    plugins
+}

@@ -8,7 +8,8 @@ use crate::tr;
 use crate::ui::composite_add_dialog::{
     CompositeAddDialog, CompositeAddOutcome, MAX_COMPOSITE_ADD_LEAVES,
 };
-use crate::ui::plugin::{MemRWPlugin, PluginAction, ToastLevel, VariableBinder, VariableCandidate};
+use crate::ui::host::{Bindings, PluginHost, Slot};
+use crate::ui::plugin::{PluginAction, ToastLevel, VariableCandidate};
 use crate::ui::theme;
 use crate::ui::variable_tree_state::{NodeEditConfig, VariableTreeState};
 use crate::ui::widgets::{
@@ -100,8 +101,8 @@ impl VariableTreePanel {
     pub fn show(
         &mut self,
         host_ui: &mut Ui,
-        plugin: &mut dyn MemRWPlugin,
-        pool: &mut dyn VariableBinder,
+        plugin: &mut Slot,
+        pool: &mut Bindings<'_>,
         actions: &mut Vec<PluginAction>,
         enabled: bool,
     ) {
@@ -202,8 +203,8 @@ impl VariableTreePanel {
     pub fn show_popout(
         &mut self,
         ctx: &egui::Context,
-        plugins: &mut [Box<dyn MemRWPlugin>],
-        pool: &mut dyn VariableBinder,
+        plugins: &mut PluginHost,
+        pool: &mut Bindings<'_>,
         actions: &mut Vec<PluginAction>,
         enabled: impl FnOnce(&str) -> bool,
     ) -> Option<String> {
@@ -215,7 +216,7 @@ impl VariableTreePanel {
             self.close();
             return None;
         };
-        let enabled = enabled(plugin.id());
+        let enabled = enabled(plugin.id()) && !plugin.paused();
         let viewport_id = egui::ViewportId::from_hash_of("variable_tree_popout");
         let host_viewport_id = ctx.viewport_id();
         let title = variable_tree_window_title(plugin.native_window_title());
@@ -237,9 +238,7 @@ impl VariableTreePanel {
                     return;
                 }
                 egui::CentralPanel::default().show_inside(viewport_ui, |ui| {
-                    ui.add_enabled_ui(enabled, |ui| {
-                        self.show_contents(ui, plugin.as_mut(), pool, actions)
-                    });
+                    ui.add_enabled_ui(enabled, |ui| self.show_contents(ui, plugin, pool, actions));
                 });
             },
         );
@@ -266,8 +265,8 @@ impl VariableTreePanel {
     fn show_contents(
         &mut self,
         ui: &mut Ui,
-        plugin: &mut dyn MemRWPlugin,
-        pool: &mut dyn VariableBinder,
+        plugin: &mut Slot,
+        pool: &mut Bindings<'_>,
         actions: &mut Vec<PluginAction>,
     ) {
         let is_popped = self.target.as_ref().is_some_and(|target| target.popped);
@@ -305,10 +304,7 @@ impl VariableTreePanel {
                     .pick_file()
             {
                 self.elf_path = path.display().to_string();
-                actions.push(PluginAction::LoadProgram {
-                    path: self.elf_path.clone(),
-                    trace: false,
-                });
+                actions.push(PluginAction::load_program(self.elf_path.clone(), false).from_tree());
             }
             if ui
                 .add(
@@ -317,10 +313,7 @@ impl VariableTreePanel {
                 )
                 .clicked()
             {
-                actions.push(PluginAction::LoadProgram {
-                    path: self.elf_path.clone(),
-                    trace: false,
-                });
+                actions.push(PluginAction::load_program(self.elf_path.clone(), false).from_tree());
             }
             if ui
                 .add(
@@ -333,10 +326,7 @@ impl VariableTreePanel {
                 ))
                 .clicked()
             {
-                actions.push(PluginAction::LoadProgram {
-                    path: self.elf_path.clone(),
-                    trace: true,
-                });
+                actions.push(PluginAction::load_program(self.elf_path.clone(), true).from_tree());
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -412,7 +402,7 @@ impl VariableTreePanel {
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             right_ui.set_clip_rect(right_rect);
-            self.show_selected_properties(&mut right_ui, plugin, pool, actions);
+            self.show_selected_properties(&mut right_ui, plugin, pool);
         });
 
         // Handle double-click quick-add on readable scalar leaf nodes
@@ -420,15 +410,15 @@ impl VariableTreePanel {
             if let Some(node_id) = activated_node {
                 self.try_quick_add_node(node_id, plugin, pool, actions);
             }
-            self.show_composite_dialog(ui.ctx(), plugin, pool, actions);
+            self.show_composite_dialog(ui.ctx(), plugin, pool);
         }
     }
 
     fn try_quick_add_node(
         &mut self,
         node_id: NodeId,
-        plugin: &mut dyn MemRWPlugin,
-        pool: &mut dyn VariableBinder,
+        plugin: &mut Slot,
+        pool: &mut Bindings<'_>,
         actions: &mut Vec<PluginAction>,
     ) {
         let Some(node) = self.tree.model.node(node_id) else {
@@ -450,33 +440,29 @@ impl VariableTreePanel {
         let candidate = match variable_candidate(model, node_id, config) {
             Ok(c) => c,
             Err(message) => {
-                actions.push(PluginAction::Toast {
-                    level: ToastLevel::Error,
-                    message,
-                });
+                actions.push(PluginAction::toast(ToastLevel::Error, message).from_tree());
                 return;
             }
         };
         let sym_name = candidate.name.clone();
         match plugin.quick_add_scalar(candidate, pool) {
             Ok(true) => {
-                actions.push(PluginAction::RebuildSlots);
-                actions.push(PluginAction::Toast {
-                    level: ToastLevel::Success,
-                    message: tr!(
-                        "已添加到 {}: {}",
-                        "Added to {}: {}",
-                        plugin.short_label(),
-                        sym_name
-                    ),
-                });
+                actions.push(
+                    PluginAction::toast(
+                        ToastLevel::Success,
+                        tr!(
+                            "已添加到 {}: {}",
+                            "Added to {}: {}",
+                            plugin.short_label(),
+                            sym_name
+                        ),
+                    )
+                    .from_tree(),
+                );
             }
             Ok(false) => {}
             Err(message) => {
-                actions.push(PluginAction::Toast {
-                    level: ToastLevel::Error,
-                    message,
-                });
+                actions.push(PluginAction::toast(ToastLevel::Error, message).from_tree());
             }
         }
     }
@@ -484,9 +470,8 @@ impl VariableTreePanel {
     fn show_composite_dialog(
         &mut self,
         ctx: &egui::Context,
-        plugin: &mut dyn MemRWPlugin,
-        pool: &mut dyn VariableBinder,
-        actions: &mut Vec<PluginAction>,
+        plugin: &mut Slot,
+        pool: &mut Bindings<'_>,
     ) {
         let Some(dialog) = self.composite_dialog.as_mut() else {
             return;
@@ -504,11 +489,8 @@ impl VariableTreePanel {
                 display_name,
                 candidate,
             } => match plugin.add_composite_candidate(display_name, candidate, pool) {
-                Ok(added) => {
+                Ok(_) => {
                     self.composite_dialog = None;
-                    if added {
-                        actions.push(PluginAction::RebuildSlots);
-                    }
                 }
                 Err(error) => {
                     if let Some(dialog) = self.composite_dialog.as_mut() {
@@ -522,9 +504,8 @@ impl VariableTreePanel {
     fn show_selected_properties(
         &mut self,
         ui: &mut Ui,
-        plugin: &mut dyn MemRWPlugin,
-        pool: &mut dyn VariableBinder,
-        actions: &mut Vec<PluginAction>,
+        plugin: &mut Slot,
+        pool: &mut Bindings<'_>,
     ) {
         let Some(node_id) = self.tree.selected_node else {
             ui.label(tr!(
@@ -548,7 +529,7 @@ impl VariableTreePanel {
         config.sync_from_model(model, node_id, selected_array_indices, false);
 
         let mut open_composite_dialog: Option<(String, String, u64)> = None;
-        let added = crate::ui::vari_properties_ui(
+        crate::ui::vari_properties_ui(
             ui,
             model,
             node_id,
@@ -593,9 +574,6 @@ impl VariableTreePanel {
                 address,
                 plugin.id().to_owned(),
             );
-        }
-        if added {
-            actions.push(PluginAction::RebuildSlots);
         }
     }
 

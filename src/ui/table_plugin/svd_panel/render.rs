@@ -398,25 +398,17 @@ fn render_register_write(
         let width = match register_width(register.size_bits) {
             Ok(width) => width,
             Err(error) => {
-                actions.push(PluginAction::Toast {
-                    level: ToastLevel::Error,
-                    message: error,
-                });
+                actions.push(PluginAction::toast(ToastLevel::Error, error));
                 return;
             }
         };
         match parse_register_value(&runtime.write_text, width) {
-            Ok(value) => actions.push(PluginAction::WriteRegister {
-                request: RegisterWriteRequest {
-                    address: register.address,
-                    width,
-                    value,
-                },
-            }),
-            Err(error) => actions.push(PluginAction::Toast {
-                level: ToastLevel::Error,
-                message: error,
-            }),
+            Ok(value) => actions.push(PluginAction::write_register(RegisterWriteRequest {
+                address: register.address,
+                width,
+                value,
+            })),
+            Err(error) => actions.push(PluginAction::toast(ToastLevel::Error, error)),
         }
     });
 }

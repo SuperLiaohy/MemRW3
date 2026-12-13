@@ -218,7 +218,7 @@ impl SvdPanelState {
             self.load_path(path);
         }
         if self.poll() {
-            actions.push(PluginAction::ClearRegisterCache);
+            actions.push(PluginAction::clear_registers());
         } else {
             self.apply_results(register_data);
         }
@@ -296,10 +296,7 @@ impl SvdPanelState {
             self.in_flight_request_id = Some(request_id);
             // The follow-up repaint applies results written by the app after this update pass.
             egui_ctx.request_repaint();
-            actions.push(PluginAction::ReadRegisters {
-                request_id,
-                requests,
-            });
+            actions.push(PluginAction::read_registers(request_id, requests));
         }
         actions
     }

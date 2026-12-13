@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::{
-    BindingId, DebugCommand, DebugSnapshot, RegisterData, RegisterReadRequest,
-    RegisterWriteRequest, SamplingRequest, ScalarType, VariablePool, VariableSpec,
+    BindingId, DebugCommand, DebugSnapshot, LatestSample, RegisterData, RegisterReadRequest,
+    RegisterWriteRequest, SamplingDemand, ScalarType, VariableSpec,
 };
 
 pub type FrameData = HashMap<usize, Vec<(f64, [u8; 8])>>;
@@ -36,31 +36,39 @@ impl VariableCandidate {
     }
 }
 
-/// Live plugins can inspect the pool and bind a new candidate. Removal and
-/// enable/disable changes go through PluginAction so the app can rebuild slots.
-pub trait VariableBinder {
-    fn variables(&self) -> &VariablePool;
-    fn bind_candidate(
-        &mut self,
-        candidate: &VariableCandidate,
-        enabled: bool,
-        request: SamplingRequest,
-    ) -> (usize, BindingId);
+/// Read capabilities expose metadata and samples, never the shared producer handles.
+pub struct VariableInfo<'a> {
+    pub name: &'a String,
+    pub address: u64,
+    pub ext_type: ScalarType,
+    pub size: u32,
+    pub demand: Option<SamplingDemand>,
 }
 
-impl VariableBinder for VariablePool {
-    fn variables(&self) -> &VariablePool {
-        self
-    }
+pub trait Samples {
+    fn get(&self, id: usize) -> Option<VariableInfo<'_>>;
+    fn index_of(&self, id: usize) -> Option<usize>;
+    fn latest(&self, id: BindingId) -> Option<LatestSample>;
+}
 
+pub trait Frames {
+    fn get(&self, id: &usize) -> Option<&[(f64, [u8; 8])]>;
+}
+
+pub trait RestoreBindings {
+    fn id_at_index(&self, index: usize) -> Option<usize>;
+    fn get(&self, id: usize) -> Option<VariableInfo<'_>>;
+    fn bind(&mut self, id: usize, enabled: bool, request: SamplingDemand) -> Option<BindingId>;
+}
+
+pub trait VariableBinder {
+    fn variables(&self) -> &dyn Samples;
     fn bind_candidate(
         &mut self,
         candidate: &VariableCandidate,
         enabled: bool,
-        request: SamplingRequest,
-    ) -> (usize, BindingId) {
-        self.intern_and_bind(&candidate.to_spec(), enabled, request)
-    }
+        request: SamplingDemand,
+    ) -> (usize, BindingId);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,53 +83,8 @@ pub enum ToastLevel {
     Error,
 }
 
-#[derive(Debug)]
-pub enum PluginAction {
-    OpenVariableTree {
-        plugin_id: String,
-        viewport_id: egui::ViewportId,
-    },
-    LoadProgram {
-        path: String,
-        trace: bool,
-    },
-    RemoveVariable {
-        binding_id: BindingId,
-    },
-    SetVariableEnabled {
-        binding_id: BindingId,
-        enabled: bool,
-    },
-    SetPeriodicRate {
-        binding_id: BindingId,
-        hz: std::num::NonZeroU32,
-    },
-    WriteVariable {
-        var_id: usize,
-        value: u64,
-    },
-    ReadRegisters {
-        request_id: u64,
-        requests: Vec<RegisterReadRequest>,
-    },
-    ClearRegisterCache,
-    ClearStreamBuffers {
-        var_ids: Vec<usize>,
-    },
-    ResetAcquisitionTimer,
-    WriteRegister {
-        request: RegisterWriteRequest,
-    },
-    RebuildSlots,
-    Debug {
-        request_id: u64,
-        command: DebugCommand,
-    },
-    Toast {
-        level: ToastLevel,
-        message: String,
-    },
-}
+mod actions;
+pub use actions::*;
 
 /// Application-owned access for this frame. Never infer ownership from the
 /// origin of an ELF, the connection state alone, or a cached debug snapshot.
@@ -140,24 +103,22 @@ impl HardwareAccess {
 
 pub struct PluginRenderContext<'a> {
     pub access: HardwareAccess,
-    pub pool: &'a VariablePool,
+    pub pool: &'a dyn Samples,
     pub running: bool,
     pub timer_started: bool,
     pub viewport_id: egui::ViewportId,
 }
 
 pub struct PluginUpdateContext<'a> {
-    pub pool: &'a VariablePool,
-    pub frame_data: &'a FrameData,
-    pub register_data: &'a RegisterData,
+    pub pool: &'a dyn Samples,
+    pub frame_data: &'a dyn Frames,
     pub running: bool,
     pub acquisition_requested: bool,
     pub connected: bool,
     pub hardware_busy: bool,
-    pub egui_ctx: &'a egui::Context,
 }
 
-pub trait MemRWPlugin {
+pub trait Panel {
     fn id(&self) -> &'static str;
     fn title(&self) -> &'static str;
 
@@ -181,32 +142,6 @@ pub trait MemRWPlugin {
         egui::vec2(320.0, 220.0)
     }
 
-    fn supports_composite_variables(&self) -> bool {
-        false
-    }
-
-    fn update(&mut self, _ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
-        Vec::new()
-    }
-
-    fn on_enabled_changed(&mut self, _enabled: bool) -> Vec<PluginAction> {
-        Vec::new()
-    }
-
-    /// End the global sampling session immediately, even for hidden or paused
-    /// plugins. A target halt is only a suspension and never triggers this hook.
-    fn on_acquisition_stopped(&mut self) -> Vec<PluginAction> {
-        Vec::new()
-    }
-
-    /// A paused view must still consume stop acknowledgements and release stale data.
-    fn on_debug_snapshot(&mut self, _snapshot: &DebugSnapshot) {}
-
-    /// A local rejection never produces a worker acknowledgement.
-    fn on_debug_rejected(&mut self, _request_id: u64) {}
-
-    fn reset_data(&mut self) {}
-
     /// Render the plugin-owned left/center section of the unified plugin header bar.
     /// Dock-level controls (Pause/Resume and Pop out/in) are placed to the right by the dock.
     fn render_header(&mut self, ui: &mut Ui, _ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
@@ -221,6 +156,50 @@ pub trait MemRWPlugin {
 
     fn render(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction>;
 
+    fn is_dialog_open(&self) -> bool {
+        false
+    }
+}
+
+pub trait Lifecycle {
+    fn on_enabled_changed(&mut self, _enabled: bool) -> Vec<PluginAction> {
+        Vec::new()
+    }
+
+    /// End the global sampling session immediately, even for hidden or paused
+    /// plugins. A target halt is only a suspension and never triggers this hook.
+    fn on_acquisition_stopped(&mut self) -> Vec<PluginAction> {
+        Vec::new()
+    }
+
+    fn reset_data(&mut self) {}
+}
+
+pub trait DebugSink {
+    fn on_debug_snapshot(&mut self, snapshot: &DebugSnapshot);
+    fn on_debug_rejected(&mut self, request_id: u64);
+    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction>;
+}
+
+pub trait StreamSink {
+    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction>;
+}
+
+pub trait LatestSink {
+    fn on_latest(&mut self, samples: &dyn Samples);
+}
+
+pub trait RegisterSink {
+    fn on_registers(
+        &mut self,
+        data: &RegisterData,
+        connected: bool,
+        busy: bool,
+        ctx: &egui::Context,
+    ) -> Vec<PluginAction>;
+}
+
+pub trait ScalarTarget {
     fn add_variable_ui(
         &mut self,
         ui: &mut Ui,
@@ -239,31 +218,46 @@ pub trait MemRWPlugin {
     ) -> Result<bool, String> {
         Ok(false)
     }
+}
 
+pub trait CompositeTarget {
     fn add_composite_candidate(
         &mut self,
-        _display_name: String,
-        _candidate: VariableCandidate,
-        _pool: &mut dyn VariableBinder,
-    ) -> Result<bool, String> {
-        Err(crate::tr!(
-            "该插件不支持添加复合变量",
-            "This plugin does not support composite variables."
-        )
-        .to_owned())
-    }
+        display_name: String,
+        candidate: VariableCandidate,
+        pool: &mut dyn VariableBinder,
+    ) -> Result<bool, String>;
+}
 
-    fn is_dialog_open(&self) -> bool {
-        false
-    }
+pub trait Config {
+    fn save_config(&self, pool: &dyn Samples) -> Value;
+    fn load_config(
+        &mut self,
+        payload: &Value,
+        pool: &mut dyn RestoreBindings,
+    ) -> Result<(), String>;
+}
 
-    fn save_config(&self, _pool: &VariablePool) -> Value {
-        Value::Null
+/// Each returned interface borrows the same instance. An absent interface
+/// cannot accidentally receive callbacks or advertise an empty UI operation.
+pub trait Plugin: Panel + Lifecycle + Config {
+    fn scalar(&mut self) -> Option<&mut dyn ScalarTarget> {
+        None
     }
-
-    /// The app passes a temporary pool here, never the live session's pool.
-    fn load_config(&mut self, _payload: &Value, _pool: &mut VariablePool) -> Result<(), String> {
-        Ok(())
+    fn composite(&mut self) -> Option<&mut dyn CompositeTarget> {
+        None
+    }
+    fn streams(&mut self) -> Option<&mut dyn StreamSink> {
+        None
+    }
+    fn latest(&mut self) -> Option<&mut dyn LatestSink> {
+        None
+    }
+    fn registers(&mut self) -> Option<&mut dyn RegisterSink> {
+        None
+    }
+    fn debugger(&mut self) -> Option<&mut dyn DebugSink> {
+        None
     }
 }
 

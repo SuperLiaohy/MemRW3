@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 use crate::model::{
     BreakpointSpec, BreakpointView, CodeLocation, DebugCommand, DebugSettings, DebugSnapshot,
     DebugStartMode, InstructionView, LogicalBreakpoint, SourceLocationView, SourcePathMappingRule,
-    StepExecutionMethod, StepKind, TargetIsa, TargetState, VariablePool, VariableView,
+    StepExecutionMethod, StepKind, TargetIsa, TargetState, VariableView,
 };
 use crate::tr;
 use crate::ui::plugin::{
-    HardwareAccess, MemRWPlugin, PluginAction, PluginRenderContext, PluginUpdateContext,
-    VariableBinder, VariableCandidate,
+    Config, DebugSink, HardwareAccess, Lifecycle, Panel, Plugin, PluginAction, PluginRenderContext,
+    PluginUpdateContext, RestoreBindings, Samples,
 };
 
 mod workspace;
@@ -212,10 +212,7 @@ impl DebugPluginState {
     fn drain_pending_actions(&mut self) -> Vec<PluginAction> {
         self.pending
             .drain(..)
-            .map(|(request_id, command)| PluginAction::Debug {
-                request_id,
-                command,
-            })
+            .map(|(request_id, command)| PluginAction::debug(request_id, command))
             .collect()
     }
 
@@ -279,7 +276,7 @@ struct SavedDebugConfig {
     settings: DebugSettings,
 }
 
-impl MemRWPlugin for DebugPluginState {
+impl Panel for DebugPluginState {
     fn id(&self) -> &'static str {
         "debug"
     }
@@ -306,124 +303,6 @@ impl MemRWPlugin for DebugPluginState {
 
     fn min_viewport_size(&self) -> egui::Vec2 {
         egui::vec2(800.0, 500.0)
-    }
-
-    fn on_debug_snapshot(&mut self, snapshot: &DebugSnapshot) {
-        let snapshot_changed = self.snapshot.revision != snapshot.revision
-            || self.snapshot.program_generation != snapshot.program_generation
-            || self.snapshot.last_handled_request_id != snapshot.last_handled_request_id;
-        let old_stop_id = self.snapshot.stop_id;
-        let old_selected_frame = self.snapshot.selected_frame;
-        let was_active = self.snapshot.is_active();
-
-        if snapshot_changed {
-            self.snapshot = snapshot.clone();
-            if let (Some(pending), Some(handled)) = (
-                self.pending_request_id,
-                self.snapshot.last_handled_request_id,
-            ) && handled >= pending
-            {
-                self.pending_request_id = None;
-            }
-        }
-
-        // Handle program_generation reset BEFORE capturing inline disassembly or scroll targets.
-        if self.project_generation != self.snapshot.program_generation {
-            self.reset_program_state();
-        }
-
-        if snapshot_changed {
-            self.capture_inline_assembly();
-            self.resolve_pending_assembly_scroll();
-        }
-
-        if was_active && !self.snapshot.is_active() {
-            self.expanded_variables.clear();
-            self.variable_edits.clear();
-        }
-
-        if old_stop_id != self.snapshot.stop_id {
-            self.expanded_variables.clear();
-            self.variable_edits.clear();
-            if let Some(pc) = self.snapshot.pc {
-                let normalized_pc =
-                    code::normalize_code_address_for_isa(pc, self.snapshot.instruction_set);
-                self.assembly_cursor = Some(normalized_pc);
-                self.assembly_scroll_target = Some(normalized_pc);
-            }
-        } else if old_selected_frame != self.snapshot.selected_frame {
-            self.variable_edits.clear();
-        }
-
-        if old_stop_id != self.snapshot.stop_id
-            || old_selected_frame != self.snapshot.selected_frame
-        {
-            if let Some(source) = self
-                .snapshot
-                .frames
-                .get(self.snapshot.selected_frame)
-                .and_then(|frame| frame.source.clone())
-            {
-                let current_view = self.code_view;
-                self.navigate_to_source(source.path.clone(), source.line, false);
-                self.code_view = current_view;
-            }
-        }
-    }
-
-    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
-        if self.connected && !ctx.connected {
-            self.pending_request_id = None;
-            self.pending.clear();
-            self.reset_data();
-        }
-        self.connected = ctx.connected;
-        self.acquisition_requested = ctx.acquisition_requested;
-        // Keep deferred settings and breakpoint restoration until the GUI owns
-        // the hardware again. Global stop is a worker command, not a frame edge.
-        if ctx.hardware_busy {
-            return Vec::new();
-        }
-        if !self.queued_after_load.is_empty() {
-            let breakpoints = std::mem::take(&mut self.queued_after_load);
-            self.enqueue_command(DebugCommand::ReplaceBreakpoints(breakpoints));
-        }
-        if self.queued_settings_sync {
-            self.queued_settings_sync = false;
-            let settings = self.debug_settings;
-            self.enqueue_command(DebugCommand::UpdateSettings(settings));
-        }
-
-        self.drain_pending_actions()
-    }
-
-    fn reset_data(&mut self) {
-        self.expanded_variables.clear();
-        self.variable_edits.clear();
-    }
-
-    fn on_debug_rejected(&mut self, request_id: u64) {
-        if self.pending_request_id == Some(request_id) {
-            self.pending_request_id = None;
-        }
-    }
-
-    fn on_acquisition_stopped(&mut self) -> Vec<PluginAction> {
-        self.acquisition_requested = false;
-        self.pending.clear();
-        self.pending_request_id = None;
-        self.reset_data();
-        Vec::new()
-    }
-
-    fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
-        if enabled {
-            Vec::new()
-        } else {
-            self.pending.clear();
-            self.enqueue_command(DebugCommand::Stop);
-            self.drain_pending_actions()
-        }
     }
 
     fn is_dialog_open(&self) -> bool {
@@ -492,19 +371,132 @@ impl MemRWPlugin for DebugPluginState {
         ui.style_mut().spacing.scroll = original_scroll;
         actions
     }
+}
 
-    fn add_variable_ui(
-        &mut self,
-        _ui: &mut Ui,
-        _node_id: usize,
-        _default_name: &str,
-        _candidate: &mut dyn FnMut() -> Result<VariableCandidate, String>,
-        _pool: &mut dyn VariableBinder,
-    ) -> Result<bool, String> {
-        Ok(false)
+impl DebugSink for DebugPluginState {
+    fn on_debug_snapshot(&mut self, snapshot: &DebugSnapshot) {
+        let snapshot_changed = self.snapshot.revision != snapshot.revision
+            || self.snapshot.program_generation != snapshot.program_generation
+            || self.snapshot.last_handled_request_id != snapshot.last_handled_request_id;
+        let old_stop_id = self.snapshot.stop_id;
+        let old_selected_frame = self.snapshot.selected_frame;
+        let was_active = self.snapshot.is_active();
+
+        if snapshot_changed {
+            self.snapshot = snapshot.clone();
+            if let (Some(pending), Some(handled)) = (
+                self.pending_request_id,
+                self.snapshot.last_handled_request_id,
+            ) && handled >= pending
+            {
+                self.pending_request_id = None;
+            }
+        }
+
+        // Handle program_generation reset BEFORE capturing inline disassembly or scroll targets.
+        if self.project_generation != self.snapshot.program_generation {
+            self.reset_program_state();
+        }
+
+        if snapshot_changed {
+            self.capture_inline_assembly();
+            self.resolve_pending_assembly_scroll();
+        }
+
+        if was_active && !self.snapshot.is_active() {
+            self.expanded_variables.clear();
+            self.variable_edits.clear();
+        }
+
+        if old_stop_id != self.snapshot.stop_id {
+            self.expanded_variables.clear();
+            self.variable_edits.clear();
+            if let Some(pc) = self.snapshot.pc {
+                let normalized_pc =
+                    code::normalize_code_address_for_isa(pc, self.snapshot.instruction_set);
+                self.assembly_cursor = Some(normalized_pc);
+                self.assembly_scroll_target = Some(normalized_pc);
+            }
+        } else if old_selected_frame != self.snapshot.selected_frame {
+            self.variable_edits.clear();
+        }
+
+        if old_stop_id != self.snapshot.stop_id
+            || old_selected_frame != self.snapshot.selected_frame
+        {
+            if let Some(source) = self
+                .snapshot
+                .frames
+                .get(self.snapshot.selected_frame)
+                .and_then(|frame| frame.source.clone())
+            {
+                let current_view = self.code_view;
+                self.navigate_to_source(source.path.clone(), source.line, false);
+                self.code_view = current_view;
+            }
+        }
     }
 
-    fn save_config(&self, _pool: &VariablePool) -> serde_json::Value {
+    fn on_debug_rejected(&mut self, request_id: u64) {
+        if self.pending_request_id == Some(request_id) {
+            self.pending_request_id = None;
+        }
+    }
+
+    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
+        if self.connected && !ctx.connected {
+            self.pending_request_id = None;
+            self.pending.clear();
+            self.reset_data();
+        }
+        self.connected = ctx.connected;
+        self.acquisition_requested = ctx.acquisition_requested;
+        // Keep deferred settings and breakpoint restoration until the GUI owns
+        // the hardware again. Global stop is a worker command, not a frame edge.
+        if ctx.hardware_busy {
+            return Vec::new();
+        }
+        if !self.queued_after_load.is_empty() {
+            let breakpoints = std::mem::take(&mut self.queued_after_load);
+            self.enqueue_command(DebugCommand::ReplaceBreakpoints(breakpoints));
+        }
+        if self.queued_settings_sync {
+            self.queued_settings_sync = false;
+            let settings = self.debug_settings;
+            self.enqueue_command(DebugCommand::UpdateSettings(settings));
+        }
+
+        self.drain_pending_actions()
+    }
+}
+
+impl Lifecycle for DebugPluginState {
+    fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
+        if enabled {
+            Vec::new()
+        } else {
+            self.pending.clear();
+            self.enqueue_command(DebugCommand::Stop);
+            self.drain_pending_actions()
+        }
+    }
+
+    fn reset_data(&mut self) {
+        self.expanded_variables.clear();
+        self.variable_edits.clear();
+    }
+
+    fn on_acquisition_stopped(&mut self) -> Vec<PluginAction> {
+        self.acquisition_requested = false;
+        self.pending.clear();
+        self.pending_request_id = None;
+        self.reset_data();
+        Vec::new()
+    }
+}
+
+impl Config for DebugPluginState {
+    fn save_config(&self, _pool: &dyn Samples) -> serde_json::Value {
         let breakpoints = self
             .snapshot
             .breakpoints
@@ -528,7 +520,7 @@ impl MemRWPlugin for DebugPluginState {
     fn load_config(
         &mut self,
         payload: &serde_json::Value,
-        _pool: &mut VariablePool,
+        _pool: &mut dyn RestoreBindings,
     ) -> Result<(), String> {
         if payload.is_null() {
             return Ok(());
@@ -550,6 +542,12 @@ impl MemRWPlugin for DebugPluginState {
         self.debug_settings = config.settings;
         self.queued_settings_sync = true;
         Ok(())
+    }
+}
+
+impl Plugin for DebugPluginState {
+    fn debugger(&mut self) -> Option<&mut dyn DebugSink> {
+        Some(self)
     }
 }
 

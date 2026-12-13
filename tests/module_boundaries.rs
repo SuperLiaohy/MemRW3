@@ -116,3 +116,87 @@ fn app_routes_sampling_transitions_through_the_lifecycle_module() {
         }
     }
 }
+
+fn check_production(path: &Path, forbidden: &[&str]) {
+    if path.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            check_production(&entry.unwrap().path(), forbidden);
+        }
+    } else if path.extension().is_some_and(|ext| ext == "rs")
+        && path.file_name().unwrap() != "tests.rs"
+    {
+        let source = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let code: String = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap()
+            .lines()
+            .map(|line| line.split("//").next().unwrap())
+            .flat_map(str::split_whitespace)
+            .collect();
+        for dependency in forbidden {
+            assert!(
+                !code.contains(dependency),
+                "{} depends directly on {dependency}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn plugins_are_independent_and_cannot_reach_shared_buffers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let plugins: Vec<_> = fs::read_dir(root.join("ui"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .ends_with("_plugin")
+        })
+        .collect();
+    assert!(!plugins.is_empty());
+    let names: Vec<_> = plugins
+        .iter()
+        .map(|p| p.file_name().unwrap().to_str().unwrap())
+        .collect();
+    for (path, name) in plugins.iter().zip(&names) {
+        check_production(
+            path,
+            &[
+                "VariablePool",
+                "PooledVariable",
+                "stream_buffer(",
+                "StreamBuffer",
+                "ui::host",
+                "ui::builtins",
+                "crate::automation",
+                "ProbeWorker",
+                "dynAny",
+                "PluginHost",
+            ],
+        );
+        for other in &names {
+            if name != other {
+                check_production(path, &[other]);
+            }
+        }
+    }
+    for layer in [
+        "app",
+        "ui/dock.rs",
+        "ui/variable_tree_panel.rs",
+        "ui/host.rs",
+        "ui/host",
+    ] {
+        check_production(&root.join(layer), &names);
+    }
+    check_production(
+        &root.join("app/service.rs"),
+        &["egui::", "crate::ui", "crate::probe", "PluginHost"],
+    );
+}

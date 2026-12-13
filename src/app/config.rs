@@ -7,7 +7,8 @@ use crate::model::{
     VariableSpec, WireProtocol,
 };
 use crate::tr;
-use crate::ui::plugin::{MemRWPlugin, SavedPluginConfig};
+use crate::ui::host::PluginHost;
+use crate::ui::plugin::SavedPluginConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -73,7 +74,7 @@ fn build_config_v2(
     probe: &ProbeSettings,
     mcp: McpSettings,
     pool: &VariablePool,
-    plugins: &[Box<dyn MemRWPlugin>],
+    plugins: &PluginHost,
     lang: Lang,
 ) -> SaveConfigV2 {
     SaveConfigV2 {
@@ -105,7 +106,7 @@ fn build_config_v2(
 
 fn stage_config_v2(
     config: &SaveConfigV2,
-    new_plugins: &mut [Box<dyn MemRWPlugin>],
+    new_plugins: &mut PluginHost,
 ) -> Result<(VariablePool, Vec<String>), String> {
     let mut new_pool = VariablePool::default();
     for sv in &config.variables {
@@ -235,7 +236,10 @@ impl MemRW3App {
             }
         };
 
-        let mut new_plugins = Self::default_plugins();
+        let mut new_plugins = self
+            .registry
+            .instantiate()
+            .expect("validated plugin registry");
         let (mut new_pool, skipped_plugins) = match stage_config_v2(&config, &mut new_plugins) {
             Ok(staged) => staged,
             Err(error) => {
@@ -271,7 +275,8 @@ impl MemRW3App {
         i18n::set_lang(config.lang);
         self.debug_snapshot = DebugSnapshot::default();
         self.plugins = new_plugins;
-        self.dock.on_plugins_replaced();
+        self.requests.clear();
+        self.plugins.take_dirty();
         self.reset_sampling_data();
         self.variable_tree
             .set_program(self.program.path(), new_dwarf_state);
@@ -296,18 +301,13 @@ impl MemRW3App {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui;
-
-    use crate::i18n::Lang;
-    use crate::model::{
-        McpSettings, ProbeSettings, SamplingRequest, ScalarType, VariablePool, VariableSpec,
-    };
-    use crate::ui::chart_plugin::ChartPluginState;
-    use crate::ui::debug_plugin::DebugPluginState;
-    use crate::ui::plugin::{MemRWPlugin, VariableCandidate};
-    use crate::ui::table_plugin::TablePluginState;
 
     use super::{CONFIG_SCHEMA_VERSION, build_config_v2, parse_config_v2, stage_config_v2};
+    use crate::i18n::Lang;
+    use crate::model::{McpSettings, ProbeSettings, ScalarType, VariablePool, VariableSpec};
+    use crate::ui::builtins::registry;
+    use crate::ui::host::Bindings;
+    use crate::ui::plugin::VariableCandidate;
 
     #[test]
     fn config_v2_roundtrips_chart_table_and_debug_after_pool_swap_remove() {
@@ -318,45 +318,26 @@ mod tests {
             scalar_type: ScalarType::U32,
             size: 4,
         });
-        let (speed_id, speed_binding) = pool.intern_and_bind(
-            &VariableSpec {
-                name: "motor.speed".into(),
-                address: 0x2000_0010,
-                scalar_type: ScalarType::Float,
-                size: 4,
-            },
-            true,
-            SamplingRequest::FULL_SPEED_STREAM,
-        );
-        pool.remove(removed_id);
-
-        let mut chart = ChartPluginState::default();
-        chart.add_legend(
-            speed_id,
-            Some(speed_binding),
-            &pool,
-            "Speed".into(),
-            egui::Color32::RED,
-        );
-        let mut table = TablePluginState::default();
-        table
-            .add_composite_candidate(
-                "Motor".into(),
-                VariableCandidate {
-                    label: "speed".into(),
-                    name: "motor.speed".into(),
-                    address: 0x2000_0010,
-                    ext_type: ScalarType::Float,
-                    size: 4,
-                    children: Vec::new(),
-                },
-                &mut pool,
-            )
+        let mut plugins = registry().instantiate().unwrap();
+        let speed = VariableCandidate {
+            label: "speed".into(),
+            name: "motor.speed".into(),
+            address: 0x2000_0010,
+            ext_type: ScalarType::Float,
+            size: 4,
+            children: vec![],
+        };
+        plugins
+            .by_id("chart")
+            .unwrap()
+            .quick_add_scalar(speed.clone(), &mut Bindings::new(&mut pool))
             .unwrap();
-        let debug = DebugPluginState::default();
-
-        let plugins: Vec<Box<dyn MemRWPlugin>> =
-            vec![Box::new(chart), Box::new(table), Box::new(debug)];
+        pool.remove(removed_id);
+        plugins
+            .by_id("table")
+            .unwrap()
+            .add_composite_candidate("Motor".into(), speed, &mut Bindings::new(&mut pool))
+            .unwrap();
         let saved = build_config_v2(
             String::new(),
             &ProbeSettings {
@@ -376,11 +357,7 @@ mod tests {
         let json = serde_json::to_string_pretty(&saved).unwrap();
 
         let parsed = parse_config_v2(&json).unwrap();
-        let mut restored_plugins: Vec<Box<dyn MemRWPlugin>> = vec![
-            Box::new(ChartPluginState::default()),
-            Box::new(TablePluginState::default()),
-            Box::new(DebugPluginState::default()),
-        ];
+        let mut restored_plugins = registry().instantiate().unwrap();
         let (restored_pool, skipped) = stage_config_v2(&parsed, &mut restored_plugins).unwrap();
         let mut panel = crate::ui::mcp::Panel::default();
         panel.apply_settings(parsed.mcp);
@@ -464,7 +441,7 @@ mod tests {
             ]
         }"#;
         let parsed = parse_config_v2(dup).unwrap();
-        let mut plugins: Vec<Box<dyn MemRWPlugin>> = vec![Box::new(ChartPluginState::default())];
+        let mut plugins = registry().instantiate().unwrap();
         assert!(stage_config_v2(&parsed, &mut plugins).is_err());
 
         let bad_index = r#"{
@@ -490,7 +467,7 @@ mod tests {
             ]
         }"#;
         let parsed_bad = parse_config_v2(bad_index).unwrap();
-        let mut plugins: Vec<Box<dyn MemRWPlugin>> = vec![Box::new(ChartPluginState::default())];
+        let mut plugins = registry().instantiate().unwrap();
         assert!(stage_config_v2(&parsed_bad, &mut plugins).is_err());
     }
 }

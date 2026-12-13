@@ -40,6 +40,11 @@ impl<T> RingBuffer<T> {
     /// producer may continue to push while this method is running.
     pub fn drain_into(&self, output: &mut Vec<T>) -> usize {
         output.clear();
+        self.append_into(output)
+    }
+
+    /// Preserve any prefix captured at a consumer's clear boundary.
+    pub fn append_into(&self, output: &mut Vec<T>) -> usize {
         let available = self.queue.len();
         output.reserve(available);
         for _ in 0..available {
