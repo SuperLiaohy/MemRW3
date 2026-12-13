@@ -5,6 +5,7 @@ pub fn registry() -> PluginRegistry {
     let mut plugins = PluginRegistry::default();
     plugins.register::<super::chart_plugin::ChartPluginState>(Grants {
         timer: true,
+        recording: true,
         ..Default::default()
     });
     plugins.register::<super::table_plugin::TablePluginState>(Grants {

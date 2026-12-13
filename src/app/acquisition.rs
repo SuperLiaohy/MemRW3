@@ -27,8 +27,11 @@ impl MemRW3App {
     pub(super) fn finish_acquisition(&mut self) {
         self.session.acquisition.stop();
         self.session.reset_sampling_rate();
-        let actions = self.plugins.stop();
-        self.handle_plugin_actions(actions);
+        if self.service.claim_cleanup() {
+            let actions = self.plugins.stop();
+            self.handle_plugin_actions(actions);
+        }
+        self.poll_cleanup();
     }
 
     pub(super) fn stop_acquisition(

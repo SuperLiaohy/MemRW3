@@ -92,7 +92,7 @@ impl MemRW3App {
 
 impl Dispatch<'_> {
     fn slot(&mut self, key: PluginKey) -> Option<&mut Slot> {
-        if self.app.mcp_blocks_gui() || self.app.service.phase().is_busy() {
+        if !self.app.service.gui_available(self.app.mcp_blocks_gui()) {
             return None;
         }
         self.app.plugins.resolve(key)
@@ -129,7 +129,7 @@ impl UiPort for Dispatch<'_> {
 }
 impl ProgramPort for Dispatch<'_> {
     fn load_program(&mut self, key: PluginKey, LoadProgram { path, trace }: LoadProgram) {
-        if self.app.service.phase().is_busy() || self.app.mcp_blocks_gui() {
+        if !self.app.service.gui_available(self.app.mcp_blocks_gui()) {
             return;
         }
         if key != PluginKey::TREE

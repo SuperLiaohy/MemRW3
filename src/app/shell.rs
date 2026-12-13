@@ -35,12 +35,13 @@ impl eframe::App for MemRW3App {
 
 impl MemRW3App {
     fn hardware_access(&self) -> HardwareAccess {
-        if self.mcp_blocks_gui() {
-            HardwareAccess::Agent
-        } else if self.service.phase().is_busy() {
-            HardwareAccess::Busy
-        } else {
+        let agent = self.mcp_blocks_gui();
+        if self.service.gui_available(agent) {
             HardwareAccess::Gui
+        } else if agent {
+            HardwareAccess::Agent
+        } else {
+            HardwareAccess::Busy
         }
     }
 
@@ -48,7 +49,7 @@ impl MemRW3App {
         self.system_theme_monitor.apply(ctx);
         self.poll_probe_events();
         self.finish_mcp_stop();
-        if self.service.phase().is_flashing() {
+        if self.service.phase().is_flashing() || self.service.cleanup_pending() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         let running = self.session.acquisition.is_running();
@@ -73,6 +74,9 @@ impl MemRW3App {
         }
         let connected = self.service.phase().is_connected();
         let acquisition_requested = self.session.acquisition.is_requested();
+        if acquisition_requested && !running {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         let hardware_busy = !self.hardware_access().interactive();
         let update_actions = self.plugins.update(ui::host::Frame {
             snapshot: &self.debug_snapshot,

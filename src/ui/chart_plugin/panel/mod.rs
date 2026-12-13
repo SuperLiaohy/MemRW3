@@ -7,15 +7,15 @@ use crate::model::{BindingId, SamplingDemand};
 use crate::tr;
 use crate::ui::plugin::{
     Config, Lifecycle, Panel, Plugin, PluginAction, PluginRenderContext, PluginUpdateContext,
-    RestoreBindings, Samples, ScalarTarget, StreamSink, ToastLevel, VariableBinder,
-    VariableCandidate, temp_text_value,
+    RestoreBindings, Samples, ScalarTarget, StreamSink, VariableBinder, VariableCandidate,
+    temp_text_value,
 };
 use crate::ui::theme;
 use crate::ui::widgets::{TOOLBAR_BUTTON_HEIGHT, status_pill};
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_plot::{Line, Plot, PlotBounds, PlotPoint, PlotPoints, Points};
 use serde::{Deserialize, Serialize};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 
 pub(super) const ZOOM_MODE_BUTTON_SIZE: [f32; 2] = [32.0, TOOLBAR_BUTTON_HEIGHT];
 pub(super) const FFT_TOGGLE_BUTTON_SIZE: [f32; 2] = [66.0, TOOLBAR_BUTTON_HEIGHT];
@@ -87,7 +87,6 @@ pub struct ChartPluginState {
     y_max_draft: String,
     fft_samples_draft: String,
     pub removed_binding_ids: Vec<BindingId>,
-    pending_toasts: Vec<(ToastLevel, String)>,
     pub edit_curve_name: String,
     pub edit_color: Color32,
     pub edit_line_width: Option<f32>,
@@ -97,7 +96,7 @@ pub struct ChartPluginState {
     pub legend_collapsed: bool,
     pub td_split_ratio: f32,
     pub log_file: Option<std::path::PathBuf>,
-    log_writer: Option<(std::path::PathBuf, BufWriter<std::fs::File>)>,
+    logs: log::Logbook,
     log_positions: Vec<usize>,
     pub cursor_txt: String,
     pub show_fft: bool,
@@ -131,7 +130,6 @@ impl Default for ChartPluginState {
             y_max_draft: "10.00".to_owned(),
             fft_samples_draft: "1024".to_owned(),
             removed_binding_ids: Vec::new(),
-            pending_toasts: Vec::new(),
             edit_curve_name: String::new(),
             edit_color: Color32::WHITE,
             edit_line_width: None,
@@ -141,7 +139,7 @@ impl Default for ChartPluginState {
             legend_collapsed: false,
             td_split_ratio: DEFAULT_TD_SPLIT_RATIO,
             log_file: None,
-            log_writer: None,
+            logs: Default::default(),
             log_positions: Vec::new(),
             cursor_txt: String::new(),
             show_fft: false,
@@ -239,37 +237,15 @@ impl ChartPluginState {
     }
 
     fn is_logging(&self) -> bool {
-        self.log_writer.is_some()
+        self.logs.active()
     }
 
     fn displayed_log_path(&self) -> Option<&std::path::PathBuf> {
-        self.log_writer
-            .as_ref()
-            .map(|(path, _)| path)
-            .or(self.log_file.as_ref())
+        self.logs.path().or(self.log_file.as_ref())
     }
-
-    fn stop_logging(&mut self) -> Option<(ToastLevel, String)> {
+    fn stop_logging(&mut self) {
         self.was_requested = false;
-        let (_, mut writer) = self.log_writer.take()?;
-        match writer.flush() {
-            Err(err) => Some((
-                ToastLevel::Error,
-                tr!("CSV 日志刷盘失败: {}", "Failed to flush CSV log: {}", err),
-            )),
-            _ => Some((
-                ToastLevel::Success,
-                tr!("Log 停止", "Log stopped.").to_owned(),
-            )),
-        }
-    }
-
-    fn drain_toasts(&mut self, actions: &mut Vec<PluginAction>) {
-        actions.extend(
-            self.pending_toasts
-                .drain(..)
-                .map(|(level, message)| PluginAction::toast(level, message)),
-        );
+        self.logs.seal();
     }
 
     fn open_legend_editor(&mut self, id: LegendId) {
@@ -431,7 +407,6 @@ impl Panel for ChartPluginState {
         for binding_id in self.removed_binding_ids.drain(..) {
             actions.push(PluginAction::remove(binding_id));
         }
-        self.drain_toasts(&mut actions);
 
         actions
     }
@@ -450,18 +425,18 @@ impl StreamSink for ChartPluginState {
             ctx.running,
             ctx.acquisition_requested,
         );
-        let mut actions = Vec::new();
-        self.drain_toasts(&mut actions);
-        actions
+        Vec::new()
     }
 }
 
 impl Lifecycle for ChartPluginState {
+    fn poll_cleanup(&mut self, report: &mut crate::ui::plugin::Cleanup) {
+        self.logs.poll(report)
+    }
+
     fn on_acquisition_stopped(&mut self) -> Vec<PluginAction> {
-        self.stop_logging()
-            .map(|(level, message)| PluginAction::toast(level, message))
-            .into_iter()
-            .collect()
+        self.stop_logging();
+        vec![]
     }
 
     fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
@@ -481,9 +456,7 @@ impl Lifecycle for ChartPluginState {
     }
 
     fn reset_data(&mut self) {
-        if let Some(toast) = self.stop_logging() {
-            self.pending_toasts.push(toast);
-        }
+        self.stop_logging();
         self.clear_history_only();
         self.needs_monotonic_check = false;
     }
@@ -684,6 +657,7 @@ impl Plugin for ChartPluginState {
 
 mod data;
 mod fft_view;
+mod log;
 mod render;
 mod td_view;
 #[cfg(test)]

@@ -74,7 +74,7 @@ impl MemRW3App {
     }
 
     pub(super) fn request_reset(&mut self) {
-        if *self.service.phase() != ConnectionState::Connected {
+        if !self.service.ready() || self.mcp_blocks_gui() {
             return;
         }
         if let Err(error) = self
@@ -85,10 +85,39 @@ impl MemRW3App {
         }
     }
 
+    fn commit_stop(&mut self) {
+        let Some(result) = self.service.finish_stop() else {
+            return;
+        };
+        for variable in self.session.pool.iter() {
+            variable.discard_stream();
+            variable.clear_latest();
+        }
+        self.updates.reset(&mut self.plugins);
+        self.clear_registers();
+        let handoff = self.handoff.take();
+        match result {
+            Ok(digest) => {
+                if let Some(transfer) = handoff {
+                    transfer.complete(self.debug_snapshot.clone(), digest);
+                }
+            }
+            Err(error) => self.show_toast(ToastLevel::Error, error),
+        }
+    }
+
+    pub(super) fn poll_cleanup(&mut self) {
+        let report = self.plugins.poll_cleanup();
+        self.service.cleanup(report.pending, report.failed);
+        self.handle_plugin_actions(report.actions);
+        self.commit_stop();
+    }
+
     pub(super) fn poll_probe_events(&mut self) {
         while let Some(event) = self.probe_worker.try_event() {
             self.handle_probe_event(event);
         }
+        self.poll_cleanup();
     }
 
     pub(super) fn handle_probe_event(&mut self, event: ProbeEvent) {
@@ -123,35 +152,14 @@ impl MemRW3App {
                 revision,
                 result,
             } => {
-                let result = result.and_then(|digest| {
-                    if self.debug_snapshot.revision != revision || self.debug_snapshot.is_active() {
-                        Err(tr!(
-                            "停止回执与调试状态不一致",
-                            "Stop acknowledgement does not match debugger state"
-                        )
-                        .into())
-                    } else {
-                        Ok(digest)
-                    }
-                });
-                if !self.service.stopped(id, result.is_ok()) {
-                    return;
-                }
-                for variable in self.session.pool.iter() {
-                    variable.discard_stream();
-                    variable.clear_latest();
-                }
-                self.clear_registers();
-
-                let handoff = self.handoff.take();
-                match result {
-                    Ok(digest) => {
-                        if let Some(transfer) = handoff {
-                            transfer.complete(self.debug_snapshot.clone(), digest);
-                        }
-                    }
-                    Err(error) => self.show_toast(ToastLevel::Error, error),
-                }
+                self.service.acknowledge_stop(
+                    id,
+                    revision,
+                    self.debug_snapshot.revision,
+                    self.debug_snapshot.is_active(),
+                    result,
+                );
+                self.commit_stop();
             }
             ProbeEvent::ImageChanged {
                 generation,

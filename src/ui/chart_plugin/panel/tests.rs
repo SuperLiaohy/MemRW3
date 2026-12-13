@@ -572,6 +572,39 @@ fn legend_id_survives_deleting_earlier_legends() {
     assert!(!state.show_line_dialog);
 }
 
+fn await_log(state: &mut ChartPluginState, opening: bool) -> crate::ui::plugin::Cleanup {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut result = crate::ui::plugin::Cleanup::default();
+        state.poll_cleanup(&mut result);
+        if result.failed || (!result.pending && (!opening || state.logs.path().is_some())) {
+            return result;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "CSV worker did not respond"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn failing_csv_creation_reports_once_and_clears_pending() {
+    let mut state = ChartPluginState::default();
+    let path = std::env::temp_dir()
+        .join(format!(
+            "missing-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ))
+        .join("data.csv");
+    state.logs.start(path, vec![]);
+    state.stop_logging();
+    let report = await_log(&mut state, false);
+    assert!(report.failed && !report.pending && !report.actions.is_empty());
+    assert!(await_log(&mut state, false).actions.is_empty());
+}
+
 #[test]
 fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
     let mut pool = VariablePool::default();
@@ -618,7 +651,9 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
             .request::<crate::ui::plugin::SetVariableEnabled>()
             .is_some_and(|a| a.binding_id == binding_id && a.enabled == false)
     }));
-    assert!(pause_actions.iter().any(|action| {
+    let report = await_log(&mut state, false);
+    assert!(!report.failed);
+    assert!(report.actions.iter().any(|action| {
         action
             .request::<crate::ui::plugin::Toast>()
             .is_some_and(|a| matches!(a.level, ToastLevel::Success))
@@ -639,9 +674,11 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
     let mut restarted_frame = HashMap::new();
     restarted_frame.insert(var_id, vec![(0.0, [1; 8]), (0.5, [2; 8])]);
     update_chart_data(&mut state, &pool, &restarted_frame, true, true);
+    assert!(!await_log(&mut state, true).failed);
     let second_path = state.displayed_log_path().unwrap().clone();
     assert_ne!(second_path, csv_path);
-    assert_eq!(state.on_acquisition_stopped().len(), 1);
+    assert!(state.on_acquisition_stopped().is_empty());
+    assert!(!await_log(&mut state, false).failed);
     assert!(state.on_acquisition_stopped().is_empty());
     assert!(!state.is_logging() && !state.was_requested);
     assert_eq!(std::fs::read_to_string(&csv_path).unwrap(), csv_contents);

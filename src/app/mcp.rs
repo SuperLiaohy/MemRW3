@@ -108,7 +108,7 @@ impl MemRW3App {
                     .as_ref()
                     .map_or(&self.session.probe.chip_name, |s| &s.controller.target.chip),
                 connected: self.service.phase().is_connected(),
-                busy: self.service.phase().is_busy() || self.mcp_blocks_gui(),
+                busy: !self.service.gui_available(self.mcp_blocks_gui()),
                 acquiring: self.session.acquisition.is_requested(),
                 closing: self.server.as_ref().is_some_and(Server::is_stopping),
             },

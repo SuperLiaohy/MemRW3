@@ -161,7 +161,18 @@ pub trait Panel {
     }
 }
 
+/// Polled even when a panel is paused or hidden. A closing resource can
+/// delay handoff, but can never change the worker's hardware result.
+#[derive(Default)]
+pub struct Cleanup {
+    pub pending: bool,
+    pub failed: bool,
+    pub actions: Vec<PluginAction>,
+}
+
 pub trait Lifecycle {
+    fn poll_cleanup(&mut self, _report: &mut Cleanup) {}
+
     fn on_enabled_changed(&mut self, _enabled: bool) -> Vec<PluginAction> {
         Vec::new()
     }

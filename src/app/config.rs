@@ -199,6 +199,18 @@ impl MemRW3App {
     }
 
     pub(super) fn load_config(&mut self) {
+        self.poll_cleanup();
+        if self.service.cleanup_pending() {
+            self.show_toast(
+                crate::ui::plugin::ToastLevel::Error,
+                tr!(
+                    "正在关闭上一轮录制，请稍后重试",
+                    "Waiting for recordings to close. Try again shortly."
+                )
+                .into(),
+            );
+            return;
+        }
         if self.server.is_some()
             || *self.service.phase() != ConnectionState::Disconnected
             || self.session.acquisition.is_requested()

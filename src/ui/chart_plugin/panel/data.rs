@@ -26,23 +26,6 @@ fn write_csv_header(writer: &mut impl Write, legends: &[ChartLegend]) -> std::io
     writer.flush()
 }
 
-// Each recording owns a new file, even when a plugin resumes in the same session.
-fn create_log(base: &std::path::Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
-    let mut path = base.to_owned();
-    for suffix in 1u64.. {
-        match std::fs::File::create_new(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let mut name = base.file_stem().ok_or(error)?.to_owned();
-                name.push(format!("-{suffix}.csv"));
-                path = base.with_file_name(name);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!()
-}
-
 pub(super) fn update_chart_data(
     state: &mut ChartPluginState,
     pool: &dyn Samples,
@@ -54,29 +37,9 @@ pub(super) fn update_chart_data(
         if !state.was_requested {
             state.was_requested = true;
             if let Some(log_file) = &state.log_file {
-                match create_log(log_file).and_then(|(path, file)| {
-                    let mut writer = BufWriter::new(file);
-                    write_csv_header(&mut writer, &state.legends)?;
-                    Ok((path, writer))
-                }) {
-                    Ok((path, writer)) => {
-                        state.pending_toasts.push((
-                            ToastLevel::Success,
-                            tr!(
-                                "开始录制 CSV，保存至 {}",
-                                "Recording CSV to {}",
-                                path.display()
-                            ),
-                        ));
-                        state.log_writer = Some((path, writer));
-                    }
-                    Err(err) => {
-                        state.pending_toasts.push((
-                            ToastLevel::Error,
-                            tr!("CSV 日志创建失败: {}", "Failed to create CSV log: {}", err),
-                        ));
-                    }
-                }
+                let mut header = Vec::new();
+                write_csv_header(&mut header, &state.legends).expect("in-memory header");
+                state.logs.start(log_file.clone(), header);
             }
         }
         if running {
@@ -120,34 +83,22 @@ pub(super) fn update_chart_data(
                 }
             }
         }
-    } else if let Some(toast) = state.stop_logging() {
-        state.pending_toasts.push(toast);
+    } else {
+        state.stop_logging();
     }
 
-    if running && let Some((_, writer)) = &mut state.log_writer {
-        let write_result = write_log_frame(
-            writer,
+    if running && state.logs.active() {
+        let mut bytes = Vec::new();
+        if write_log_frame(
+            &mut bytes,
             &mut state.log_positions,
             &state.legends,
             pool,
             frame_data,
         )
-        .and_then(|wrote_any| {
-            if wrote_any {
-                writer.flush()?;
-            }
-            Ok(())
-        });
-        if let Err(err) = write_result {
-            state.log_writer = None;
-            state.pending_toasts.push((
-                ToastLevel::Error,
-                tr!(
-                    "CSV 日志写入失败，已停止记录: {}",
-                    "CSV log write failed; logging stopped: {}",
-                    err
-                ),
-            ));
+        .expect("in-memory CSV frame")
+        {
+            state.logs.send(bytes);
         }
     }
 }

@@ -13,7 +13,7 @@ impl MemRW3App {
             all_chips: &session.all_chips,
             recovery: self.service.recovery(),
             connected: self.service.phase().is_connected(),
-            busy: self.service.phase().is_busy() || self.mcp_blocks_gui(),
+            busy: !self.service.gui_available(self.mcp_blocks_gui()),
             halted: self.debug_snapshot.target_state.is_halted(),
             running: session.acquisition.is_running(),
             acquisition_requested: session.acquisition.is_requested(),

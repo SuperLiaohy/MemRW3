@@ -13,6 +13,7 @@ pub use update::UpdateHandler;
 
 #[derive(Default, Clone, Copy)]
 pub struct Grants {
+    pub recording: bool,
     pub timer: bool,
     pub write: bool,
     pub registers: bool,
@@ -189,6 +190,18 @@ impl PluginHost {
             }
         }
     }
+    pub fn poll_cleanup(&mut self) -> Cleanup {
+        let mut report = Cleanup::default();
+        for slot in self.scheduled().filter(|s| s.grants.recording) {
+            let mut local = Cleanup::default();
+            slot.plugin.poll_cleanup(&mut local);
+            report.pending |= local.pending;
+            report.failed |= local.failed;
+            report.actions.extend(slot.stamp(local.actions));
+        }
+        report
+    }
+
     pub fn stop(&mut self) -> Vec<PluginAction> {
         self.scheduled()
             .flat_map(|s| {

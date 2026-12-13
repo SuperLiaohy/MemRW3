@@ -6,6 +6,10 @@ use crate::tr;
 pub(super) struct SessionService {
     phase: Phase,
     current: TransactionId,
+    local_stopped: bool,
+    pending_cleanup: bool,
+    cleanup_error: bool,
+    stop_receipt: Option<Result<Option<String>, String>>,
 }
 
 impl SessionService {
@@ -15,6 +19,14 @@ impl SessionService {
 
     pub fn ready(&self) -> bool {
         self.phase == Phase::Connected
+    }
+
+    pub fn gui_available(&self, controller_busy: bool) -> bool {
+        !controller_busy && !self.phase.is_busy()
+    }
+
+    pub fn claim_cleanup(&mut self) -> bool {
+        !std::mem::replace(&mut self.local_stopped, true)
     }
 
     pub fn recovery(&self) -> bool {
@@ -45,6 +57,14 @@ impl SessionService {
             sequence: self.current.sequence + 1,
         };
         let receipt = send(id)?;
+        self.stop_receipt = None;
+        self.cleanup_error = false;
+        if matches!(
+            next,
+            Phase::Connecting | Phase::Starting | Phase::StoppingAcquisition
+        ) {
+            self.local_stopped = false;
+        }
         self.current = id;
         self.phase = next;
         Ok(receipt)
@@ -74,7 +94,62 @@ impl SessionService {
         true
     }
 
-    pub fn stopped(&mut self, id: TransactionId, clean: bool) -> bool {
+    pub fn cleanup(&mut self, pending: bool, failed: bool) {
+        self.pending_cleanup = pending;
+        if self.phase == Phase::StoppingAcquisition {
+            self.cleanup_error |= failed;
+        }
+    }
+    pub fn cleanup_pending(&self) -> bool {
+        self.pending_cleanup
+    }
+
+    pub fn acknowledge_stop(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        applied: u64,
+        debug_active: bool,
+        result: Result<Option<String>, String>,
+    ) {
+        if !self.pending(id, Phase::StoppingAcquisition) || self.stop_receipt.is_some() {
+            return;
+        }
+        self.stop_receipt = Some(result.and_then(|digest| {
+            if revision != applied || debug_active {
+                Err(tr!(
+                    "停止回执与调试状态不一致",
+                    "Stop acknowledgement does not match debugger state"
+                )
+                .into())
+            } else {
+                Ok(digest)
+            }
+        }));
+    }
+
+    /// Only a matching hardware receipt commits the transition. A resource
+    /// failure cancels the transfer while leaving clean hardware usable.
+    pub fn finish_stop(&mut self) -> Option<Result<Option<String>, String>> {
+        if self.phase != Phase::StoppingAcquisition || self.pending_cleanup {
+            return None;
+        }
+        let result = self.stop_receipt.take()?;
+        self.stopped(self.current, result.is_ok());
+        Some(result.and_then(|digest| {
+            if self.cleanup_error {
+                Err(tr!(
+                    "资源收尾失败，未移交控制权。",
+                    "Resource cleanup failed. Control was not transferred."
+                )
+                .into())
+            } else {
+                Ok(digest)
+            }
+        }))
+    }
+
+    fn stopped(&mut self, id: TransactionId, clean: bool) -> bool {
         if !self.pending(id, Phase::StoppingAcquisition) {
             return false;
         }
@@ -114,12 +189,14 @@ impl SessionService {
     }
 
     pub fn worker_unavailable(&mut self) {
+        self.stop_receipt = None;
         self.phase = Phase::Disconnected;
     }
     pub fn lost(&mut self, epoch: u64) -> bool {
         if self.current.epoch != epoch || self.phase == Phase::Disconnected {
             return false;
         }
+        self.stop_receipt = None;
         self.phase = Phase::Disconnected;
         true
     }
@@ -158,6 +235,38 @@ mod tests {
         assert!(s.stopped(retry, true));
         assert!(!s.stopped(retry, true));
         assert!(s.ready());
+    }
+
+    #[test]
+    fn stop_needs_both_receipts_and_disk_failure_does_not_poison_the_probe() {
+        for failed in [true, false] {
+            let mut s = SessionService::default();
+            s.set_for_test(Phase::Connected);
+            let id = s.submit(Phase::StoppingAcquisition, Ok).unwrap();
+            s.cleanup(true, false);
+            s.acknowledge_stop(id, 7, 7, false, Ok(Some("image".into())));
+            assert!(s.finish_stop().is_none());
+            assert!(!s.ready());
+            s.acknowledge_stop(id, 8, 7, false, Err("duplicate".into()));
+            s.cleanup(false, failed);
+            let outcome = s.finish_stop().unwrap();
+            assert_eq!(outcome.is_err(), failed);
+            assert!(s.ready());
+            assert!(s.finish_stop().is_none());
+        }
+    }
+
+    #[test]
+    fn loss_while_waiting_for_cleanup_retires_the_hardware_receipt() {
+        let mut s = SessionService::default();
+        s.set_for_test(Phase::Connected);
+        let id = s.submit(Phase::StoppingAcquisition, Ok).unwrap();
+        s.cleanup(true, false);
+        s.acknowledge_stop(id, 7, 7, false, Ok(None));
+        assert!(s.lost(id.epoch));
+        s.cleanup(false, false);
+        assert!(s.finish_stop().is_none());
+        assert_eq!(s.phase(), &Phase::Disconnected);
     }
 
     #[test]
