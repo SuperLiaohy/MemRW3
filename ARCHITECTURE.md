@@ -5,12 +5,17 @@
 MemRW3 是 Rust 2024 + eframe/egui 桌面程序。应用层协调用户操作、程序映像和采集。一个物理探针由一个 `ProbeWorker` 持有，连接、读写和调试都在该线程串行执行。
 
 ```text
-ControlBar  ── ControlAction ──┐
-                               ├─> MemRW3App ── ProbeWorkerHandle ──> ProbeWorker
-Chart/Table/Debug ─ PluginAction┘       │      <──── ProbeEvent ──────┘
-                                       ├─ ProgramState ──> dwarf::extract
-                                       └─ AppSession ────> VariablePool
+ControlBar ── ControlAction ───┐
+PluginHost ── PluginAction ────┴─> app 适配器 ──> SessionService
+   ▲                                    │             │
+   └── 只读帧、回执、生命周期 ──────────────┘       受理或拒绝
+                                        │
+                               ProbeWorkerHandle
+                                        │
+                             ProbeWorker ──> Session
 ```
+
+[V2 架构图](docs/target_arch.drawio) 分为总览、生命周期与调度、插件接口三页。
 
 ### 模块依赖与接口
 
@@ -32,6 +37,7 @@ src/
 ├── app/                       # 应用编排
 │   ├── mod.rs                 # MemRW3App 结构与构造
 │   ├── control.rs             # 控制栏只读视图与动作分派
+│   ├── service.rs             # 事务许可、连接代次、停止回执与资源收尾
 │   ├── probe.rs               # 连接/复位、Worker 事件
 │   ├── program.rs             # ELF 加载、程序代次和批量变量追踪
 │   ├── acquisition.rs         # 采集启停、缓冲与采集计划提交
@@ -54,7 +60,7 @@ src/
 │   ├── source_path.rs         # 统一词法源码路径规范化与多前缀映射规则
 │   ├── debug.rs               # 可跨线程的调试命令、DebugSettings、HaltReason 与快照 DTO
 │   ├── register_io.rs         # SVD 寄存器请求、结果与完成请求追踪
-│   ├── ring_buffer.rs         # Chart 有界无锁流缓冲
+│   ├── ring_buffer.rs         # 多订阅者共享的有界流缓冲
 │   ├── state.rs               # AppSession、ConnectionState、Acquisition、ProbeSettings
 │   └── variable_pool.rs       # 变量池、BindingId 句柄、读取类别和 seqlock LatestValue
 ├── probe/                     # 零 unsafe：外层 Session + 内层作用域 Core<'_>
@@ -67,6 +73,7 @@ src/
 │       ├── debug.rs           # 调试命令、单步执行与确定性 request_id 回执
 │       ├── snapshot.rs        # 目标状态、Halt 快照与寄存器/局部变量刷新
 │       ├── unwind.rs          # 停机快照和源码步进共用的栈展开与诊断处理
+│       ├── scheduler.rs       # 事务边界、Debug 优先与 Pool 轮转
 │       ├── breakpoints.rs     # 引用计数 HwBreakpointTable 与临时断点管理
 │       ├── source_index.rs    # 统一 DWARF 可执行行索引与多段后缀路径归并
 │       ├── source_step.rs     # 源码步进、DecodedInstruction 与中断屏蔽（DHCSR / PRIMASK）
@@ -74,7 +81,12 @@ src/
 │       └── variables.rs       # 变量缓存展开、C++17/20 局部变量求值/写入与栈内存
 └── ui/
     ├── control_bar.rs         # ControlBarView、ControlAction、设置弹窗
-    ├── plugin.rs              # MemRWPlugin、PluginAction、VariableBinder 和上下文
+    ├── plugin.rs              # 面板、可选能力和只读视图
+    ├── plugin/actions.rs      # 分领域的类型化意图
+    ├── builtins.rs            # 内置插件工厂和授权
+    ├── host.rs                # 唯一实例、能力发现、回调与身份
+    ├── host/                  # 绑定、帧分发和集成验收
+    ├── statistics_plugin/     # 实时统计与共享订阅验收
     ├── dock.rs                # 停靠/独立窗口与插件暂停控制
     ├── native_dialog.rs       # RAII DialogParentGuard 原生对话框父窗口绑定
     ├── theme.rs               # 语义 Palette 与按需启停的 Linux 系统主题监听
@@ -101,7 +113,7 @@ ui.label(tr!("已采集 {} 个变量", "Collected {} variables", count));
 约定：
 
 - `tr!` 的静态分支返回 `&'static str`，可直接用于要求 `'static` 的签名（例如
-  `MemRWPlugin::title`），零分配；带参数时返回 `String`。
+  `Panel::title`），零分配；带参数时返回 `String`。
 - 静态分支禁止出现 `{`：需要插值必须显式传参，漏传会被编译期断言拦下。
 - 只翻译界面文案。egui `Id`、`from_id_salt`、JSON 键、`match` 模式、
   `contains` 判断、SVD/DWARF 名字、单位和协议名保持原样。
@@ -110,31 +122,32 @@ ui.label(tr!("已采集 {} 个变量", "Collected {} variables", count));
 
 ## 插件边界
 
-`src/app/shell.rs` 在每次 `App::logic` 中处理探针事件、采集队列和插件更新。主窗口最小化或被遮挡时，eframe 会跳过根窗口的 `App::ui`。此时应用继续注册 MCP、插件和变量树的原生窗口。每个窗口单独处理绘制和输入，恢复主窗口时沿用原窗口 ID。
+[内置注册表](src/ui/builtins.rs) 在启动和配置恢复时创建同一组插件。每个工厂生成一个 `Box<dyn Plugin>`。`PluginHost` 保存唯一实例，按稳定 ID 恢复配置，按带代次的 `PluginKey` 路由运行期请求。重复 ID、缺少或重复 Debug 席位、接口和授权不匹配会阻止安装。
 
-`MemRW3App` 持有：
+| 接口 | 谁调用 | 契约 |
+| --- | --- | --- |
+| `Panel`、`Lifecycle`、`Config` | Host | 统一处理窗口、启停、重置和各自的配置。启用状态由宿主维护 |
+| `ScalarTarget`、`CompositeTarget` | Host 转发变量树选择 | 仅支持的操作可见。`VariableBinder` 记录归属，添加失败时回滚本次绑定 |
+| `StreamSink`、`LatestSink` | Host | 按绑定借用本帧切片或读取最近样本。插件不能排空物理缓冲 |
+| `RegisterSink`、`DebugSink` | Host | 分实例投递寄存器结果，只有调试席位能接收调试快照 |
+| [类型化端口](src/ui/plugin/actions.rs) | app 适配器 | `PluginAction` 封装具体请求，宿主补齐来源。应用层校验权限、所属绑定与实时状态，在一批动作结束时至多重建一次计划 |
 
-```rust
-plugins: Vec<Box<dyn MemRWPlugin>>
-```
+宿主从实例发现其能力，另由注册处授予写入、寄存器、计时器、录制和映像加载等权限。普通插件不能取得 Debug 席位。`RegisterPort` 把本地请求号映射到全局请求号，回执只更新发起实例。换代后丢弃旧结果。调试请求被拒或取消时通过 `on_debug_rejected` 解除等待，只有 Worker 修改快照中的 `last_handled_request_id`。
 
-默认顺序是 Chart、Table、Debug。插件每帧接收只读上下文。添加变量时，`VariableBinder` 提供查看变量和建立绑定两个操作。启停、解绑、重建采集槽位及硬件请求通过 `PluginAction` 提交。恢复配置时，插件只获得临时变量池的可变引用。
+`App::logic` 在主窗口最小化时也处理事件和插件更新。停靠和弹出窗口共用同一实例。宿主先调用 Debug，再按注册顺序调用普通插件。暂停时跳过普通更新，仍分发清理通知和必要回执。`UpdateHandler` 每帧集中排空一次，清空面板只移动该实例的消费起点，其他消费者仍能看到同批数据。
 
-应用层按批次处理变量绑定、周期频率、读写、调试、计时器、缓存、界面和提示等动作。完整定义见 [PluginAction](src/ui/plugin.rs)。
+- Chart 暂停时停用自己的流绑定并封口 CSV。后台线程独占新建文件、写入和刷盘。队列满时停止接收并告警，已接收的数据继续写入。每次录制独立跟踪关闭结果。
+- Statistics 按变量在线计算有限样本的数量、最小值、最大值和均值，与 Chart 共享采集和帧。暂停保留统计值，清空和移除仅影响本面板。
+- Table 暂停时停用已勾选叶子的 Latest 绑定并暂停 SVD 轮询，恢复时沿用原勾选状态。
+- Debug 暂停时停止调试轮询并清理断点。MCU 自身的暂停和继续是独立操作。
 
-应用层调用 `ProbeWorkerHandle` 的具名方法。只有探针模块内部能构造 `ProbeCommand`。写变量和写寄存器由同一个句柄分配写入编号，寄存器读取和调试保留调用方的请求编号。方法返回成功表示请求已入队，执行结果经 `ProbeEvent` 异步返回。
+### 增加一个插件
 
-应用在分派前拒绝调试命令或入队失败时，通过 `on_debug_rejected` 解除对应的待处理请求。只有 Worker 可以更新快照的 `last_handled_request_id`。
-
-停靠和弹出的插件统一由 `DockLayoutState::toggle_plugin_paused` 切换。它同时调用 `MemRWPlugin::on_enabled_changed` 并分派返回的动作。仅配置事务替换整组插件时重置暂停记录。
-
-- **ChartPlugin**：暂停时停用所有曲线的 `Stream` `BindingId`（并丢弃未读流缓冲），安全刷盘并关闭活动 CSV 日志。每次录制采用独占新建，重名时为路径增加编号。恢复时重新启用 `Stream` 绑定，若期间发生时间戳重置则自动清空过期曲线历史。工具栏“清空”仅清空 Chart 内存曲线历史，不会截断 CSV 或清空 Table/SVD。
-- **TablePlugin**：暂停时停用已勾选叶子的 `Latest` `BindingId` 并停止 SVD 轮询（保留用户勾选状态）；恢复时按原勾选状态恢复。
-- **DebugPlugin**：暂停时停止 DebugEngine 状态轮询并卸载硬件断点，但不改变 MCU 当前运行/暂停状态。DebugPlugin 内的“暂停/继续”才对应 Core Halt/Run。
+按照 [Statistics](src/ui/statistics_plugin/mod.rs) 的做法实现公共接口及需要的可选能力，在 `builtins.rs` 引入模块并注册。已有能力的消费者无需改动 Dock、变量树、配置框架、Service 或 Worker。插件通过 `RestoreBindings` 访问临时配置，不能获得活动变量池。插件按编译期注册、运行时能力发现的方式加载。可运行 `cargo test --release statistics_plugin` 和 `cargo test --release --test module_boundaries` 验证接入。
 
 ## 程序映像生命周期
 
-`app::program::ProgramState` 持有已提交的 ELF 路径与代次。`VariableTreePanel` 只保存输入草稿和展示用的树。Debug 工具栏与变量树通过同一个 `PluginAction::LoadProgram` 进入应用层。
+`app::program::ProgramState` 持有已提交的 ELF 路径与代次。`VariableTreePanel` 只保存输入草稿和展示用的树。Debug 工具栏与变量树通过同一个 `PluginAction::load_program` 进入应用层。
 
 - `Symbols` 解析符号树，保留原监控变量地址。
 - `Trace` 先在新模型中解析全部监控变量。缺失、歧义或不可读时，整批保留旧地址和旧映像。
@@ -163,14 +176,12 @@ StackFrame + VariableCache
 Acquisition slots
 ```
 
-循环调度顺序：
+[调度器](src/probe/worker/scheduler.rs) 在每个安全点选择工作。等待唤醒仅接收命令，所有路径共用相同的选择逻辑。
 
-1. 每轮优先处理有限数量的控制命令，避免控制请求或采集任一方饥饿。
-2. `DebugMode::Off` 关闭调试轮询。手动启动的 `Acquisition` 和 Agent 烧录验证后的 `Agent` 模式约每 50 ms 查询一次 `Core::status()`。
-3. 全局采集开启后，Running/Sleeping 或尚未确定目标状态时，执行全速和到期的周期采集。
-4. Halted 时停止 Stream。采集意图仍有效时，约每秒执行一次 Table Latest 读取。
-5. 空闲时使用有超时的通道等待，不进行忙循环。
-6. 暂停/空槽或读取失败时继续做链路健康检查；连续失败后断开并发事件。
+1. 连接、断开、启停、复位、烧录、映像切换、计时器复位、Agent 独占作业和退出划分不可跨越的区间。停止、断开与退出会取消当前区间尚未执行的普通请求。写入只执行一次，已开始的硬件调用须先返回。
+2. 区间内就绪 Debug 严格优先，连续刷新合并并逐一结算被替代的请求。调试启用期间约每 50 ms 检查目标状态。持续的调试请求可能推迟普通工作。
+3. 普通请求按宿主分配的序号轮转，同一来源保持先后顺序。寄存器批读每段最多 16 项，段间重新选择，完成后按原请求号一次交付。每次普通操作后重新检查 Debug，再执行到期的共享采集。
+4. Running、Sleeping 或尚未确定状态时执行全速与到期的周期采集。Halted 时保留采集意图，每秒只更新一次 Latest。空闲时等待最近截止时间，继续检查链路健康。
 
 连接、断开、Reset、烧录、slot 更新、Table/SVD 请求和 Debug 请求都在这个线程
 执行。
@@ -192,7 +203,7 @@ enum TargetState {
 }
 ```
 
-`AppSession.connection` 区分断开、连接中、已连接、停采中、断开中和烧录中。烧录文件名和延迟重建槽位的标记只存在于烧录状态。断链后迟到的完成事件无法恢复连接。
+[SessionService](src/app/service.rs) 是应用会话阶段的唯一写入者。连接、开始、停止、复位、断开和烧录入队成功后进入过渡阶段。`TransactionId` 包含连接代次和操作序号。仅当前操作且阶段匹配的回执可以提交，当前连接的断链事件可终止任何在途操作。服务复用 Controller 的控制权状态，不持有插件或硬件。
 
 `AppSession.acquisition` 用一个原子状态表达采集意图与实际运行状态。
 
@@ -206,9 +217,9 @@ enum TargetState {
 
 ### 停止与控制权交接
 
-1. 手动停止、开启 MCP 和交还 Agent 都调用 `MemRW3App::stop_acquisition`。应用先结束采集请求、清零采集率并通知所有插件 `on_acquisition_stopped`。即使插件被暂停或本帧不可见，也会完成日志刷盘和本地请求清理。
-2. 应用发送 `StopAcquisition` 并进入 `StoppingAcquisition`。Worker 打断源码步进，依次处理先前的命令，退出本轮调试、卸载硬件断点并使停机数据失效。逻辑断点保留，停止动作本身不发送复位或继续运行命令。收到 `AcquisitionStopped` 后应用丢弃在途样本，再允许开始新一轮采集。断链时 Worker 和应用分别清理硬件与本地资源。
-3. MCP 交接先预留控制权，`Preparing` 阶段禁止提交硬件作业。只有 Worker 完成清理并提交新快照，匹配本轮的 `Handoff` 才能授予控制权。用户接管会取消该次交接。掉线、交接丢失或断点清理失败都不会授权。清除失败的硬件地址保留至重试或断开连接。
+1. 手动停止或向 Agent 交接时，先发送停止命令和旁路打断。Service 进入 `StoppingAcquisition`，撤销本轮采集意图，宿主按调试优先顺序通知所有实例。CSV 立即封口，GUI 不等待磁盘。
+2. Worker 在安全点退出调试、卸载断点、撤下采集计划并发布最终快照。服务核对停止回执的代次、操作号、最终 revision 和调试状态。硬件清理失败进入 `CleanupFailed`，只允许重试停止或断开。旧回执不能解锁新会话。
+3. 资源关闭和硬件回执都到齐后，应用丢弃旧 Stream、清除 Latest 和在途寄存器读取。交接期间 Controller 保持 `Preparing`，仅匹配且有效的 `Handoff` 可以完成授权。写盘失败取消交接，硬件清理成功时 GUI 仍可操作。断链、取消和过期票据均不能授权。
 4. `DebugSnapshot.mode` 标记调试归属。Agent 释放、用户接管、关闭服务或作业故障撤销控制权时，若仍有 `Agent` 调试，控制器保持 `Returning`，禁止新作业和 GUI 硬件操作。Worker 在安全边界调用与全局停止相同的清理流程，卸载断点、停止调试轮询、清除停机快照并保留 MCU 运行状态。`memrw_release` 等待清理确认。暂停的插件也通过 `on_debug_snapshot` 接收最终状态。
 5. `src/automation/control.rs` 封装控制权切换和令牌轮换。主动释放与 GUI 接管共用 `return_control`，关闭服务和析构共用 `Server::request_stop`。应用在消费最终快照后完成服务回收。Agent 只能检查其控制期间由 Agent 调试产生的停机现场。
 6. `src/probe/worker/debug.rs` 独占调试会话启停。通过 `activate_debug` 绑定调试归属、硬件容量和 Agent 读取范围，通过 `debug_stop` 卸载断点并调用 `finish_debug_stop` 清除会话。掉线或重连通过 `disconnect_debug` 清理离线状态。已烧录的映像和摘要可继续供 CSV 作业核验，不参与 GUI 权限判断。
@@ -218,7 +229,7 @@ enum TargetState {
 
 | 功能 | MCU Running/Sleeping | MCU Halted |
 |---|---|---|
-| Chart | 高频 Stream | 停止并保留最后画面 |
+| Chart 与 Statistics | 高频 Stream | 停止并保留最后画面 |
 | Table 左侧 | 周期到期时读取或复用同轮全速值 | 采集意图有效时约 1 Hz Latest |
 | Table 写入 | 插入采集轮次之间 | 立即排队执行 |
 | SVD | 原频率调度 | 原频率调度 |
@@ -232,16 +243,16 @@ enum TargetState {
 
 | 消费者 | 需求 | 交付方式 |
 | --- | --- | --- |
-| Chart | `FullSpeed` | `Stream`，同一变量的曲线共享一条有界队列 |
+| Chart 与 Statistics | `FullSpeed` | `Stream`，同一变量的所有消费者共享一条有界队列 |
 | Table 左侧 | `Periodic(hz)`，默认 10 Hz，可设 1–60 Hz | `Latest`，每个绑定独立保存最近样本、版本和单调时钟采样时间 |
 
 `VariablePool` 按名称、地址、类型和大小复用变量。启用中的需求取最高档，全速优先，其次取最高周期频率。暂停、禁用、移除或改变频率后重新计算。无有效需求的变量不进入采集计划。每个绑定保留原请求，降档无需插件互相查询。仅在存在启用的 Stream 绑定时分配历史队列，最后一个 Stream 绑定停用时解除队列关联，防止旧计划的在途样本进入新曲线。
 
-`PluginAction::SetPeriodicRate` 传递用户的频率变更。应用层按批次提交新的 `AcqPlan`。计划的常规执行不需要 UI 发送读命令，也无需锁住变量池。SVD 寄存器保留独立的请求批次与访问规则。
+`PluginAction::set_rate` 传递用户的频率变更。应用层按批次提交新的 `AcqPlan`。计划的常规执行不需要 UI 发送读命令，也无需锁住变量池。SVD 寄存器保留独立的请求批次与访问规则。
 
 1. Worker 每轮选择全部全速映射和已到期的周期组。只有周期变量时，线程通过可中断的 `recv_timeout` 等待最近的采样、调试状态检查或链路检查截止时间。
 2. 周期按单调时钟的绝对截止时间推进，错过多个周期时只采一次。同一 Table 绑定在独立周期读取和复用 Chart 之间切换时，计划会传递下一次到期时间，避免切档触发额外交付。与全速流并行时，大批同频变量分组错峰。仅周期采集时，同频变量合并唤醒。
-3. 每轮按 32 位对齐地址复用物理读取。所有所需槽位读完后才组装和发布数据，失败的轮次不发布部分结果。跨槽位读取不能保证 MCU 在各次读取间没有更新内存。
+3. 每轮按 32 位对齐地址复用物理读取。所有所需槽位读完后才组装和发布数据，读取失败或提交前已撤销的轮次不发布部分结果。追踪切换地址时重新分配交付缓冲，隔离旧计划的在途数据。跨槽位读取不能保证 MCU 在各次读取间没有更新内存。
 4. 慢消费者在交付端按自己的周期取同轮样本，不再读板。Table 按版本更新显示，使用采样时间和版本增量估算实测供样率。控制栏 Hz 只统计成功的运行态采集轮次。
 5. Halt 只向启用的 Latest 绑定发布数据，不写 Chart、FFT 和 CSV 所用的流队列。全局停止后两档变量采集均停止。
 
@@ -361,6 +372,7 @@ Debug 工作区底部拆分为局部变量和 CPU 寄存器两个可调整面板
 
 配置文件采用 **Config Schema v2**（`schema_version: 2`），包含 Probe 设置、MCP 端口与令牌、ELF 路径、界面语言、作者态 `VariablePool` 变量表以及各插件 payload：
 
+- Statistics 用 `pool_indices` 记录订阅顺序，只持久化变量选择。
 - Chart 与 Table 的变量绑定通过 `pool_index` 指向顶层 `variables` 数组。Table 叶节点通过必填的 `sample_hz` 保存实际请求的采集频率。
 - Table 的 SVD 配置采用稀疏持久化（仅保存勾选或非默认频率的寄存器），并在加载时延迟至事务提交后才启动后台解析线程。
 - Debug payload 保存逻辑断点、多前缀源码路径映射规则、工作区布局、启动模式与 `DebugSettings`。
@@ -382,7 +394,7 @@ MCP 窗口在服务启动前编辑端口和 Bearer Token，服务运行时锁定
 2. `src/automation/` 管理作业和取消信号，同时只执行一个硬件作业。保留最近 512 项结果，同 ID 同参数返回已有受理记录。提交和结束时都轮换状态令牌，已淘汰的原始请求无法再次执行。`files.rs` 校验 Agent 提供的绝对路径和文件类型。后台预检核对固件摘要、映像和符号，再通过 `ProbeWorkerHandle` 提交作业。HTTP 查询等待条件变量，GUI 仍是 `ProbeEvent` 队列的唯一消费者。作业在移交或执行中被丢弃时发布失败终态。
 3. `src/probe/worker/automation.rs` 在已有 Session 中独占执行。从已连接目标取得 core 0 可访问的程序 Flash 和 RAM 分区，每次提交前再次检查目标、载荷和完整页及扇区。分区之间的空洞不可读写。载荷、静态符号、调试信息、源码行和反汇编来自同一份字节。通过 `ImageChanged` 更新 GUI 代次并重新追踪原绑定，未解析或类型不符时禁止采集和写入。写入结果未知时使旧映像失效。
 4. 复位停机后重装用户源码断点，禁用原绝对地址断点。临时检查点复用引用计数表。Cortex-M 仅报告断点而不区分类型时，额外检查硬件比较器、目标非 BKPT 指令和 PC。普通未知停因不能判通过。只在本次命中后直接读 RAM。清理失败会覆盖成功结论。
-5. 会话通过 `target_state` 表达 MCU 状态，通过同一次原子读取生成 GUI 采集的 `acquisition_requested` 和 `acquisition_running`。Worker 给 GUI 发布快照的同时更新控制器，MCP 只读查询无需 GUI 重绘。Agent 调试不启动 Chart、Table 或日志。接管取消后续动作，已提交烧录等到安全边界。交还时轮换状态令牌，连接和 Bearer Token 不变。断链或写入状态未知时禁止交还。Agent 释放、用户接管或关闭服务后，GUI 需先消费到 Worker 完成退出调试后发布的快照的 `revision`。由于 `ImageChanged` 在同一队列中先于快照到达，下一次采集会用已更新的地址。SVD 保留独立请求路径。
+5. 会话通过 `target_state` 表达 MCU 状态，通过同一次原子读取生成 GUI 采集的 `acquisition_requested` 和 `acquisition_running`。Worker 给 GUI 发布快照的同时更新控制器，MCP 只读查询无需 GUI 重绘。Agent 调试不启动 GUI 采集或 Chart 日志。接管取消后续动作，已提交烧录等到安全边界。交还时轮换状态令牌，连接和 Bearer Token 不变。断链或写入状态未知时禁止交还。Agent 释放、用户接管或关闭服务后，GUI 需先消费到 Worker 完成退出调试后发布的快照的 `revision`。由于 `ImageChanged` 在同一队列中先于快照到达，下一次采集会用已更新的地址。SVD 保留独立请求路径。
 6. `src/automation/capture.rs` 在继续运行之前独占新建目标 CSV，按绝对截止时间采集，通过有界队列在专用线程写盘并计算 SHA-256。查询按路径读入有大小限制的文件，只有与当前会话中最近一次同路径录制摘要匹配的数据会关联固件和录制质量。文件 I/O 和统计都在控制器锁外完成。
 7. `src/automation/log.rs` 维护最近 1024 条事件，排除凭据、完整文件路径和请求正文。窗口通过 `AgentStatus` 读取快照，日志滚动独立于采集和调试。密钥和控制状态不写入工程配置。
 

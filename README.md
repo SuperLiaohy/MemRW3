@@ -14,17 +14,18 @@
 - **SVD 寄存器读写**: Table 右侧后台加载 CMSIS-SVD；寄存器可独立勾选、按 1–30 Hz 批量读取，并按访问权限写入
 - **固件烧录**: Control Bar 直接烧录并校验 ELF/AXF、HEX、BIN 或 UF2，完成后自动复位目标
 - **CSV 日志**: Chart 每次录制新建文件，记录时间戳和各曲线的采样值
-- **插件化界面**: Chart、Table 与 Debug 均实现 `MemRWPlugin` trait，Dock、硬件请求、Toast 和配置保存/加载统一通过动态插件池分发
+- **插件化界面** 支持 Chart、Table、Statistics 和 Debug。宿主按能力分发变量、采样帧和调试快照。详见 [V2 架构图](docs/target_arch.drawio) 和 [插件接入说明](ARCHITECTURE.md#增加一个插件)
+- **实时统计** 查看每个变量的有效样本数、最小值、最大值和均值，支持独立清空、暂停和弹出
 - **IDE 风格调试**: DebugPlugin 支持目标暂停/继续、单指令与源码级步入/步过/步出、源码和地址硬件断点、CPU 寄存器、源码/汇编联动、调用栈、原始栈内存及局部变量懒加载
-- **单一 ProbeWorker**: 连接、采集、Table/SVD 读写、烧录和调试命令由唯一硬件线程串行调度；Chart 全速采集，Table 按变量设定周期采集，断点暂停时停止 Chart 数据流并以约 1 Hz 维持 Table 最新值
+- **单一 ProbeWorker** 在一个硬件线程上串行执行。每个安全点先处理可执行的 Debug 请求，再逐个轮转处理普通请求。Chart 和 Statistics 全速订阅，Table 按设定周期更新，目标停机时保留约 1 Hz 的 Latest 采集
 - **插件独立暂停**: 每个插件标题栏可单独暂停更新和交互，当前画面和已打开的变量树保持不变，不影响其他插件
 - **变量树独立窗口**: DWARF 变量树可从 Bottom Sheet 弹出为原生窗口，并可一键 Pop in 回对应插件；再次点击打开时保持当前 Pop out 状态
 - **统一主题**: 默认使用浅色；App 背景、Activity Bar、控制栏、Dock、BottomSheet、状态提示和 Dialog 使用统一 palette，并可切换深色、浅色或跟随系统（含 Ubuntu/GNOME 回退检测）
 - **采集状态提示**: 顶栏区分已停止、采集中和已暂挂，停机时仍可结束采集
-- **断开数据保留**: 断开 Probe 只停止采集并释放连接，Chart、Table 与 SVD 保留最后一次显示值
+- **断开数据保留** 断开 Probe 只停止采集并释放连接，Chart、Table、Statistics 与 SVD 保留最后一次显示值
 - **物理断链检测**: 采集、空槽及暂停状态都会检测 Probe/Core 链路；连续失败后自动断开并显示 Toast
 - **中英双语界面**: 控制栏支持运行时切换简体中文/英文界面，语言偏好随配置文件保存
-- **配置保存/加载**: JSON 格式保存 Probe 配置、变量池、插件 payload、ELF 路径与界面语言；Chart/Table 各自保存图例和表格条目
+- **配置保存与加载** JSON 文件记录 Probe 配置、变量池、各插件设置、ELF 路径和界面语言。Chart、Table 和 Statistics 分别保存图例、表格条目和统计变量选择
 - **多探针支持**: CMSIS-DAP / ST-Link / J-Link，SWD / JTAG 协议，可调速度 100-20000 kHz
 - **跨平台**: Linux / macOS / Windows
 
@@ -103,11 +104,11 @@ Release 模式下生成的二进制在 `target/release/MemRW3`。
 cargo run --release
 ```
 
-启动后窗口 1280×720，左侧是从窗口顶部贯穿到底部的 VS Code 风格 Activity Bar，Chart 与 Table 作为内置 `MemRWPlugin` 通过图标切换。控制栏和当前插件内容都位于右侧区域；插件可通过右上角 **Pop out** 弹出为原生操作系统窗口，再通过 **Pop in** 回到主界面。插件已 Pop out 时，点击主窗口 Activity Bar 图标会先显示确认对话框，避免误触返回。主窗口最小化时，已弹出的插件、变量树和 MCP 服务窗口仍可单独使用。
+启动后窗口 1280×720，左侧是从窗口顶部贯穿到底部的 VS Code 风格 Activity Bar，点击图标可切换 Chart、Table、Statistics 和 Debug。控制栏和当前插件内容都位于右侧区域；插件可通过右上角 **Pop out** 弹出为原生操作系统窗口，再通过 **Pop in** 回到主界面。插件已 Pop out 时，点击主窗口 Activity Bar 图标会先显示确认对话框，避免误触返回。主窗口最小化时，已弹出的插件、变量树和 MCP 服务窗口仍可单独使用。
 
 ### 2. 加载 ELF 文件
 
-点击 Chart 或 Table 面板中的 **📋 打开变量树** 按钮，底部面板会出现在按钮所在窗口；插件 Pop out 后不会回到主窗口显示：
+从 Chart、Table 或 Statistics 面板打开变量树，底部面板会出现在按钮所在窗口；插件 Pop out 后不会回到主窗口显示：
 - 在 **ELF 文件** 输入框中输入固件路径，或点击 **浏览** 选择文件
 - 点击 **加载** 解析 DWARF 调试信息
 - 展开左侧 DWARF 变量树，选择变量后在右侧查看/编辑属性
@@ -132,6 +133,7 @@ cargo run --release
 - 右侧显示 **Basic** 属性（只读 DWARF 原始信息）和 **Extend** 属性（可编辑）
 - 在 **Add** 区域配置曲线名/颜色 → 点击 **添加到 Chart**
 - 或配置显示名 → 点击 **添加到 Table**
+- 在统计面板选择 **+ 添加变量**，双击可读标量，或点击 **添加到统计**
 - Table 支持直接添加结构体或数组；结构体递归显示字段，数组会物化全部元素
 
 ### 5. 开始采集
@@ -141,9 +143,15 @@ cargo run --release
 - Chart 面板显示时域曲线，Table 面板显示最新读取值
 - Table 叶节点默认勾选；取消勾选后该绑定不再请求采集，父节点可批量切换全部后代
 - Table 左侧每个叶节点的 **采集率** 可设为 1–60 Hz，默认 10 Hz。悬停可查看共享方式、最近实测供样率和样本距今时间。配置文件使用 `sample_hz` 保存每个叶节点的采集率
-- Chart 以全速采集。Chart 和 Table 监控同一变量时，Table 按设定周期取用全速样本。暂停或删除最后一条相关曲线后，变量自动降到仍启用的 Table 条目中最高的采集率。全部停用时停止读取该变量
+- Chart 和 Statistics 按全速订阅，同一变量只采一份。Table 按设定周期取用共享样本。最后一个全速订阅停用后，变量回到仍启用的 Table 条目中最高的采集率。全部停用时停止读取该变量
 - 仅有 Table 变量时，采集线程在两次到期之间等待，修改设置可唤醒线程。**延迟** 滑块控制全速采集轮次之间的额外等待时间，0 表示不额外等待
 - 设置值是目标频率，实际频率受探针速度、变量数量和调试操作影响。控制栏的 Hz 统计每秒完成的采集轮次，单个条目的实际供样率以该条目的提示为准
+
+### 5.1 实时统计
+
+在左侧选择 **Σ 统计**。统计从收到第一批样本开始，跳过 NaN 和无穷值。样本数、最小值、最大值和均值按变量累计。暂停面板或 MCU 停机时保留已有结果，恢复后继续累计。
+
+**清空统计** 只重置统计面板。清空 Chart 也不会改变 Statistics 的计数和均值。配置文件只保存订阅列表，重新加载后从空统计开始。
 
 ### 6. FFT 频谱分析
 
@@ -184,14 +192,14 @@ cargo run --release
 ### 9. CSV 日志
 
 - 在 Chart 的 **CSV** 菜单中选择输出路径。每次开始采集时新建文件并写入表头，随后按帧追加采样值
-- 全局停止、暂停 Chart、断开连接或将正在采集的会话交给 Agent 时，Chart 会刷盘并关闭文件
+- 全局停止、暂停 Chart、断开连接或将正在采集的会话交给 Agent 时，Chart 立即停止接收新帧，后台写完队列后关闭文件。队列满或写盘失败时会提示文件可能不完整，交接期间发生错误会取消本次授权
 - 再次录制时若文件已存在，Chart 依次尝试 `data-1.csv`、`data-2.csv` 等同目录文件名。录制期间菜单显示实际路径。Agent 的 CSV 使用指定的绝对路径，重名时返回错误
 
 ### 10. Debug 调试
 
 - 先通过任一变量树入口加载与目标固件匹配、包含 DWARF 信息的 ELF；Debug 面板也提供同一个共享入口
 - 手动调试时先点击顶栏 **开始**，再在 Debug 面板选择 `Attach`（保持目标当前状态）或 `Reset`（复位并暂停），点击 **启动**。顶栏 **停止** 会退出本轮调试，保留逻辑断点，下次启动时重新安装
-- 每个 `MemRWPlugin` 都有统一的“暂停插件/启用插件”按钮。暂停 DebugPlugin 会停止调试状态轮询并卸载硬件断点，但不会擅自改变 MCU 当前运行/暂停状态；重新启用后需要手动再次启动
+- 每个插件 都有统一的“暂停插件/启用插件”按钮。暂停 DebugPlugin 会停止调试状态轮询并卸载硬件断点，但不会擅自改变 MCU 当前运行/暂停状态；重新启用后需要手动再次启动
 - Debug 面板会从 DWARF 自动生成工程源码目录树；若 ELF 记录的是构建机路径，可选择本机源码根目录进行映射
 - 工程树会自动合并连续的单子目录路径，例如 `/home/liaohy/User/...` 显示为一个目录节点
 - 调试工作区采用可拖动的左侧工程/断点、中间源码/汇编、右侧调用栈/栈内存和底部左右分栏布局；底部左侧为局部变量、右侧为寄存器，分隔比例可拖动并随配置保存
@@ -258,6 +266,7 @@ src/
 ├── automation/          # 调试会话、作业、映像预检、停机查询和 CSV
 ├── app/                 # 主 App 编排
 │   ├── mod.rs           # MemRW3App 结构与构造
+│   ├── service.rs       # 会话事务、权限与回执校验
 │   ├── probe.rs         # 连接/复位、Worker 事件
 │   ├── control.rs       # 控制栏视图和动作处理
 │   ├── program.rs       # ELF 加载和批量变量追踪
@@ -294,6 +303,7 @@ src/
 │   └── worker/          # 唯一 Session owner；运行/暂停双调度策略和调试引擎
 │       ├── mod.rs       # 命令/事件类型与主循环
 │       ├── handle.rs    # ProbeWorkerHandle 对外接口
+│       ├── scheduler.rs # 事务边界与 Debug 优先调度
 │       ├── debug.rs     # 调试命令、步进
 │       ├── snapshot.rs  # 目标状态与 Halt 快照
 │       ├── breakpoints.rs # 断点安装/解析
@@ -305,9 +315,12 @@ src/
     ├── mod.rs           # UI 模块入口
     ├── control_bar.rs   # 控制栏
     ├── dock.rs          # VS Code 风格左侧插件栏 + 原生 OS 窗口 pop-out/pop-in
-    ├── plugin.rs        # MemRWPlugin trait + 统一 PluginAction/FrameData/配置 payload
+    ├── builtins.rs     # 内置插件注册和服务授权
+    ├── plugin.rs       # 面板、可选能力、类型化请求与只读数据
+    ├── host.rs         # 实例、绑定、帧分发与回执
+    ├── statistics_plugin/ # 实时统计
     ├── debug_plugin/    # IDE 风格调试插件
-    │   ├── mod.rs       # 插件状态与 MemRWPlugin 实现
+    │   ├── mod.rs       # 插件状态与调试接口
     │   ├── toolbar.rs   # 工具栏、调试图标与通用选择控件
     │   ├── navigator.rs # 导航器、断点面板、调用栈、工程树
     │   ├── code.rs      # 源码/汇编视图、语法高亮与行布局
@@ -325,7 +338,7 @@ src/
     │   ├── fft.rs        # FFT 频谱计算 (自包含)
     │   ├── line_dialog.rs # 曲线属性 Dialog
     │   └── panel/
-    │       ├── mod.rs     # 插件状态、配置与 MemRWPlugin 实现
+    │       ├── mod.rs     # 插件状态、配置与 Plugin 实现
     │       ├── render.rs  # 工具栏、图表面板与配色
     │       ├── td_view.rs # 时域曲线与图例叠加
     │       ├── fft_view.rs # 频谱视图与缩放按钮
