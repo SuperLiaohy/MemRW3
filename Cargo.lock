@@ -3585,8 +3585,6 @@ dependencies = [
 [[package]]
 name = "probe-rs-debug"
 version = "0.31.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efe768d701ddc1dd68db27ecdc469c92fad7cc2af656f3934495c31c3b73134c"
 dependencies = [
  "addr2line",
  "bitfield",

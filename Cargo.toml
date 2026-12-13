@@ -18,7 +18,8 @@ object = { version = "0.38", features = ["read", "elf"] }
 eframe = "0.34"
 egui_ltreeview = "0.7.0"
 probe-rs = "=0.31.0"
-probe-rs-debug = "=0.31.0"
+# Small backport of DWARF 5 and unwinding fixes. See vendor/probe-rs-debug/README.md.
+probe-rs-debug = { version = "=0.31.0", path = "vendor/probe-rs-debug" }
 raw-window-handle = "0.6"
 capstone = { version = "0.14", default-features = false, features = ["std", "full", "arch_arm", "arch_arm64", "arch_riscv"] }
 typed-path = "0.12"

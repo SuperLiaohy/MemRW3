@@ -1,0 +1,59 @@
+[package]
+edition = "2024"
+name = "probe-rs-debug"
+version = "0.31.0"
+build = false
+exclude = ["tests/debug-unwind-tests"]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Debugging functionality built on top of the probe-rs crate"
+homepage = "https://github.com/probe-rs/probe-rs"
+documentation = "https://docs.rs/probe-rs/"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/probe-rs/probe-rs"
+resolver = "2"
+
+[lib]
+name = "probe_rs_debug"
+path = "src/lib.rs"
+
+[dependencies.addr2line]
+version = "0.25.0"
+
+[dependencies.bitfield]
+version = "0.19.0"
+
+[dependencies.gimli]
+version = "0.32.0"
+
+[dependencies.itertools]
+version = "0.14.0"
+
+[dependencies.object]
+version = "0.38"
+
+[dependencies.parse_int]
+version = "0.9.0"
+
+[dependencies.probe-rs]
+version = "0.31.0"
+
+[dependencies.probe-rs-target]
+version = "0.31.0"
+
+[dependencies.serde]
+version = "1.0.217"
+features = ["derive"]
+
+[dependencies.thiserror]
+version = "2.0.11"
+
+[dependencies.tracing]
+version = "0.1.41"
+
+[dependencies.typed-path]
+version = "0.12.0"
