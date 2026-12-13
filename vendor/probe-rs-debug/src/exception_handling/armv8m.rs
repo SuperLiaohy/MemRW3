@@ -480,7 +480,9 @@ impl ExceptionInterface for ArmV8MExceptionHandler {
         } else if exc_return.is_exception_flag() == 0xFE {
             // FNC_RETURN, returning from a secure -> non-secure function call
             // get SPSEL from CONTROL_S, unstack ReturnAddress (and retpsr?)
-            todo!()
+            return Err(DebugError::Other(
+                "ARMv8-M secure function return is unsupported".into(),
+            ));
         } else {
             stackframe_registers.get_register_value_by_role(&RegisterRole::StackPointer)?
         };

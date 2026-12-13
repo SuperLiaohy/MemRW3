@@ -135,12 +135,7 @@ impl ProbeWorker {
                 self.program_code.as_ref(),
                 self.debug.inspection_ram(),
                 runtime_isa,
-                64,
             )
-            .unwrap_or_else(|error| unwind::StackTrace {
-                frames: Vec::new(),
-                warning: Some(error),
-            })
         } else {
             Default::default()
         };

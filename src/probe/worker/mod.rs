@@ -36,7 +36,7 @@ use probe_rs::{
 };
 use probe_rs_debug::{
     BitOffset, DebugInfo, DebugRegisters, Modifier, ObjectRef, StackFrame, Variable, VariableCache,
-    VariableLocation, VariableType, exception_handler_for_core, stack_frame::StackFrameInfo,
+    VariableLocation, VariableType, stack_frame::StackFrameInfo,
 };
 
 use crate::model::{

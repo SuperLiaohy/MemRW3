@@ -1,6 +1,5 @@
 use super::{
     DebugError, DebugRegisters, StackFrame, VariableCache,
-    exception_handling::ExceptionInterface,
     function_die::{Die, FunctionDie},
     get_object_reference,
     unit_info::UnitInfo,
@@ -20,6 +19,9 @@ use std::{
     borrow, cmp::Ordering, num::NonZeroU64, ops::ControlFlow, path::Path, rc::Rc, str::from_utf8,
 };
 use typed_path::{TypedPath, TypedPathBuf};
+
+mod unwind;
+pub use unwind::{UnwindOptions, UnwindReport, UnwindStop};
 
 pub(crate) type GimliReader = gimli::EndianReader<RunTimeEndian, std::rc::Rc<[u8]>>;
 pub(crate) type GimliReaderOffset =
@@ -503,316 +505,6 @@ impl DebugInfo {
         Ok(frames)
     }
 
-    /// Performs the logical unwind of the stack and returns a `Vec<StackFrame>`
-    /// - The first 'StackFrame' represents the frame at the current PC (program counter), and ...
-    /// - Each subsequent `StackFrame` represents the **previous or calling** `StackFrame` in the call stack.
-    /// - The majority of the work happens in the `'unwind: while` loop, where each iteration
-    ///   will create a `StackFrame` where possible, and update the `unwind_registers` to prepare for
-    ///   the next iteration.
-    ///
-    /// The unwind loop will continue until we meet one of the following conditions:
-    /// - We can no longer unwind a valid PC value to be used for the next frame.
-    /// - We encounter a LR register value of 0x0 or 0xFFFFFFFF (Arm 'Reset' value for that register).
-    /// - We can not intelligently calculate a valid LR register value from the other registers,
-    ///   or the `gimli::RegisterRule` result is a value of 0x0.
-    ///   Note: [DWARF](https://dwarfstd.org) 6.4.4 - CIE defines the return register address
-    ///   used in the `gimli::RegisterRule` tables for unwind operations.
-    ///   Theoretically, if we encounter a function that has `Undefined` `gimli::RegisterRule` for
-    ///   the return register address, it means we have reached the bottom of the stack
-    ///   OR the function is a 'no return' type of function.
-    ///   I have found actual examples (e.g. local functions) where we get `Undefined` for register
-    ///   rule when we cannot apply this logic.
-    ///   Example 1: local functions in main.rs will have LR rule as `Undefined`.
-    ///   Example 2: main()-> ! that is called from a trampoline will have a valid LR rule.
-    /// - Similarly, certain error conditions encountered in `StackFrameIterator` will also break out of the unwind loop.
-    ///
-    /// Note: In addition to populating the `StackFrame`s, this function will also
-    /// populate the `DebugInfo::VariableCache` with `Variable`s for available Registers
-    /// as well as static and function variables.
-    /// TODO: Separate logic for stackframe creation and cache population
-    pub fn unwind(
-        &self,
-        core: &mut impl MemoryInterface,
-        initial_registers: DebugRegisters,
-        exception_handler: &dyn ExceptionInterface,
-        instruction_set: Option<InstructionSet>,
-        max_stack_frame_count: usize,
-    ) -> Result<Vec<StackFrame>, Error> {
-        self.unwind_impl(
-            initial_registers,
-            core,
-            exception_handler,
-            instruction_set,
-            max_stack_frame_count,
-        )
-    }
-
-    pub(crate) fn unwind_impl(
-        &self,
-        initial_registers: DebugRegisters,
-        memory: &mut impl MemoryInterface,
-        exception_handler: &dyn ExceptionInterface,
-        instruction_set: Option<InstructionSet>,
-        max_stack_frame_count: usize,
-    ) -> Result<Vec<StackFrame>, Error> {
-        let mut stack_frames = Vec::<StackFrame>::new();
-
-        let mut unwind_context = Box::new(gimli::UnwindContext::new());
-
-        let mut unwind_registers = initial_registers;
-
-        // Unwind [StackFrame]'s for as long as we can unwind a valid PC value.
-        'unwind: while let Some(frame_pc_register_value) =
-            unwind_registers.get_program_counter().and_then(|pc| {
-                if pc.is_zero() | pc.is_max_value() {
-                    None
-                } else {
-                    pc.value
-                }
-            })
-        {
-            if stack_frames.len() >= max_stack_frame_count {
-                tracing::warn!("Stopped unwinding the stack after {max_stack_frame_count} frames");
-                break;
-            }
-            let frame_pc = frame_pc_register_value.try_into().map_err(|error| {
-                let message = format!("Cannot convert register value for program counter to a 64-bit integer value: {error:?}");
-                Error::Register(message)
-            })?;
-
-            // PART 1: Construct the `StackFrame`s for the current program counter.
-            //
-            //         Multiple stack frames can be constructed if we are inside inlined functions.
-            tracing::trace!(
-                "UNWIND: Will generate `StackFrame` for function at address (PC) {frame_pc_register_value:#}"
-            );
-            let unwind_info = get_unwind_info(&mut unwind_context, &self.frame_section, frame_pc);
-
-            // Determining the frame base may need the CFA (Canonical Frame Address) to be calculated first.
-            let cfa = unwind_info
-                .as_ref()
-                .ok()
-                .and_then(|unwind_info| determine_cfa(&unwind_registers, unwind_info).ok())
-                .flatten();
-
-            // PART 1-a: Prepare the `StackFrame`s that holds the current frame information.
-            let cached_stack_frames =
-                match self.get_stackframe_info(memory, frame_pc, cfa, &unwind_registers) {
-                    Ok(cached_stack_frames) => cached_stack_frames,
-                    Err(e) => {
-                        tracing::error!("UNWIND: Unable to complete `StackFrame` information: {e}");
-                        // There is no point in continuing with the unwind, so let's get out of here.
-                        break;
-                    }
-                };
-
-            // Add the found stackframes to the list, in reverse order. `get_stackframe_info` returns the frames in
-            // the order of the most recently called function last, but the stack frames should be
-            // in the order of the most recently called function first.
-            if !cached_stack_frames.is_empty() {
-                for frame in cached_stack_frames.into_iter().rev() {
-                    if frame.is_inlined {
-                        tracing::trace!(
-                            "UNWIND: Found inlined function - name={}, pc={}",
-                            frame.function_name,
-                            frame.pc
-                        );
-                    }
-                    stack_frames.push(frame);
-                }
-            } else {
-                // We have no valid code for the current frame, so we
-                // construct a frame, using what information we have.
-                stack_frames.push(StackFrame {
-                    id: get_object_reference(),
-                    function_name: format!(
-                        "<unknown function @ {:#0width$x}>",
-                        frame_pc,
-                        width = (unwind_registers.get_address_size_bytes() * 2 + 2)
-                    ),
-                    source_location: self.get_source_location(frame_pc),
-                    registers: unwind_registers.clone(),
-                    pc: frame_pc_register_value,
-                    frame_base: None,
-                    is_inlined: false,
-                    local_variables: None,
-                    canonical_frame_address: None,
-                });
-            };
-
-            // PART 2: Setup the registers for the next iteration (a.k.a. unwind previous frame, a.k.a. "callee", in the call stack).
-            tracing::trace!("UNWIND - Preparing to unwind the registers for the previous frame.");
-
-            // Because we will be updating the `unwind_registers` with previous frame unwind info,
-            // we need to keep a copy of the current frame's registers that can be used to resolve [DWARF](https://dwarfstd.org) expressions.
-            let callee_frame_registers = unwind_registers.clone();
-
-            // PART 2-a: get the `gimli::FrameDescriptorEntry` for the program counter
-            // and then the unwind info associated with this row.
-            let unwind_info = match unwind_info {
-                Ok(unwind_info) => {
-                    tracing::trace!("UNWIND: Found unwind info for address {frame_pc:#010x}");
-                    unwind_info
-                }
-                Err(err) => {
-                    tracing::trace!(
-                        "UNWIND: Unable to find unwind info for address {frame_pc:#010x}: {err}"
-                    );
-                    if let ControlFlow::Break(error) = exception_handler.unwind_without_debuginfo(
-                        &mut unwind_registers,
-                        frame_pc,
-                        &stack_frames,
-                        instruction_set,
-                        memory,
-                    ) {
-                        if let Some(error) = error {
-                            // This is not fatal, but we cannot continue unwinding beyond the current frame.
-                            tracing::error!("{:?}", &error);
-                            if let Some(first_frame) = stack_frames.first_mut() {
-                                first_frame.function_name =
-                                    format!("{} : ERROR : {error}", first_frame.function_name);
-                            };
-                        }
-                        break 'unwind;
-                    }
-
-                    if callee_frame_registers == unwind_registers {
-                        tracing::debug!("No change, preventing infinite loop");
-                        break;
-                    }
-                    continue 'unwind;
-                }
-            };
-
-            // PART 2-b: Unwind registers for the "previous/calling" frame.
-            for debug_register in unwind_registers.0.iter_mut() {
-                // The program counter is handled later
-                if debug_register
-                    .core_register
-                    .register_has_role(RegisterRole::ProgramCounter)
-                {
-                    continue;
-                }
-
-                match unwind_register(
-                    debug_register,
-                    &callee_frame_registers,
-                    unwind_info,
-                    cfa,
-                    memory,
-                ) {
-                    Err(error) => {
-                        tracing::error!("{:?}", &error);
-                        if let Some(first_frame) = stack_frames.last_mut() {
-                            first_frame.function_name =
-                                format!("{} : ERROR: {error}", first_frame.function_name);
-                        };
-                        break 'unwind;
-                    }
-                    Ok(val) => {
-                        debug_register.value = val;
-                    }
-                };
-            }
-
-            // PART 3: Check if we entered the current frame from an exception handler.
-            // - If we are at an exception handler frame:
-            //   - Create a "handler" stackframe that can be inserted into the stack_frames list,
-            //     instead of "unknown function @ address";
-            //   - Overwrite the unwind registers with the exception context.
-            // - If for some reason we cannot determine the exception context, we silently continue with the rest of the unwind.
-            // At worst, the unwind will be able to unwind the stack to the frame of the most recent exception handler.
-            if unwind_registers
-                .get_return_address()
-                .is_some_and(|ra| ra.value.is_some())
-            {
-                match exception_handler.exception_details(memory, &unwind_registers, self) {
-                    Ok(Some(exception_info)) => {
-                        tracing::trace!(
-                            "UNWIND: Stack unwind reached an exception handler {}",
-                            exception_info.description
-                        );
-                        unwind_registers = exception_info.handler_frame.registers.clone();
-                        stack_frames.push(exception_info.handler_frame);
-                        // We have everything we need to unwind the next frame in the stack.
-                        continue 'unwind;
-                    }
-                    Ok(None) => {
-                        tracing::trace!(
-                            "UNWIND: No exception context found. Stack unwind will continue."
-                        );
-                    }
-                    Err(e) => {
-                        let message = format!(
-                            "UNWIND: Error while checking for exception context. The stack trace will not include the calling frames. : {e:?}"
-                        );
-                        tracing::warn!("{message}");
-                        stack_frames.push(StackFrame {
-                            id: get_object_reference(),
-                            function_name: message,
-                            source_location: None,
-                            registers: unwind_registers.clone(),
-                            pc: frame_pc_register_value,
-                            frame_base: None,
-                            is_inlined: false,
-                            local_variables: None,
-                            canonical_frame_address: None,
-                        });
-                        break 'unwind;
-                    }
-                };
-            }
-
-            let unwound_return_address = unwind_registers
-                .get_register_by_role(&RegisterRole::ReturnAddress)
-                .ok()
-                .and_then(|reg| reg.value);
-
-            let program_counter = unwind_registers.get_program_counter_mut().unwrap();
-
-            let Ok(current_pc) =
-                callee_frame_registers.get_register_value_by_role(&RegisterRole::ProgramCounter)
-            else {
-                let error = "UNWIND: Tried to unwind return address value where current program counter is unknown.";
-                tracing::error!("{error}");
-                if let Some(first_frame) = stack_frames.last_mut() {
-                    first_frame.function_name =
-                        format!("{} : ERROR: {error}", first_frame.function_name);
-                };
-                break 'unwind;
-            };
-            // NOTE: PC = Value of the unwound LR, i.e. the first instruction after the one that called this function.
-            // If both the LR and PC registers have undefined rules, this will prevent the unwind from continuing.
-            let mut register_rule_string = "PC=(unwound LR) (dwarf Undefined)".to_string();
-            program_counter.value = unwound_return_address.and_then(|return_address| {
-                unwind_program_counter_register(
-                    return_address,
-                    current_pc,
-                    instruction_set,
-                    &mut register_rule_string,
-                )
-            });
-
-            tracing::trace!(
-                "UNWIND - {:>10}: Caller: {}\tCallee: {}\tRule: {}",
-                program_counter.get_register_name(),
-                program_counter.value.unwrap_or_default(),
-                callee_frame_registers
-                    .get_register(program_counter.core_register.id)
-                    .and_then(|reg| reg.value)
-                    .unwrap_or_default(),
-                register_rule_string,
-            );
-
-            if callee_frame_registers == unwind_registers {
-                tracing::debug!("No change, preventing infinite loop");
-                break;
-            }
-        }
-
-        Ok(stack_frames)
-    }
-
     /// Find the program counter where a breakpoint should be set,
     /// given a source file, a line and optionally a column.
     // TODO: Move (and fix) this to the [`InstructionSequence::for_source_location`] method.
@@ -918,8 +610,17 @@ impl DebugInfo {
         })
     }
 
-    /// Search accross all compilation untis, and retrive the DIEs for the function containing the given address.
-    /// This is distinct from [`UnitInfo::get_function_dies`] in that it will search all compilation units.
+    /// Check a decoded branch destination when ELF function sizes are absent.
+    /// Inline scopes are part of their enclosing physical function.
+    pub fn same_physical_function(&self, pc: u64, target: u64) -> bool {
+        self.get_function_dies(pc).is_ok_and(|(_, functions)| {
+            functions
+                .first()
+                .is_some_and(|function| function.range_contains(target))
+        })
+    }
+
+    /// Search all compilation units for functions containing the given address.
     /// - The first entry in the vector will be the outermost function containing the address.
     /// - If the address is inlined, the innermost function will be the last entry in the vector.
     pub(crate) fn get_function_dies(
@@ -1010,31 +711,21 @@ pub fn get_unwind_info<'a>(
     unwind_context: &'a mut UnwindContext<GimliReaderOffset>,
     frame_section: &DebugFrame<DwarfReader>,
     frame_program_counter: u64,
-) -> Result<&'a gimli::UnwindTableRow<GimliReaderOffset>, DebugError> {
-    let transform_error = |error| {
-        DebugError::Other(format!(
-            "UNWIND: Error reading FrameDescriptorEntry at PC={frame_program_counter:x} : {error}"
-        ))
-    };
-
+) -> Result<&'a gimli::UnwindTableRow<GimliReaderOffset>, gimli::Error> {
     let unwind_bases = BaseAddresses::default();
 
-    let frame_descriptor_entry = frame_section
-        .fde_for_address(
-            &unwind_bases,
-            frame_program_counter,
-            DebugFrame::cie_from_offset,
-        )
-        .map_err(transform_error)?;
+    let frame_descriptor_entry = frame_section.fde_for_address(
+        &unwind_bases,
+        frame_program_counter,
+        DebugFrame::cie_from_offset,
+    )?;
 
-    frame_descriptor_entry
-        .unwind_info_for_address(
-            frame_section,
-            &unwind_bases,
-            unwind_context,
-            frame_program_counter,
-        )
-        .map_err(transform_error)
+    frame_descriptor_entry.unwind_info_for_address(
+        frame_section,
+        &unwind_bases,
+        unwind_context,
+        frame_program_counter,
+    )
 }
 
 /// Determines the CFA (canonical frame address) for the current [`gimli::UnwindTableRow`], using the current register values.
@@ -1043,7 +734,7 @@ pub fn determine_cfa<R: gimli::ReaderOffset>(
     unwind_info: &UnwindTableRow<R>,
 ) -> Result<Option<u64>, Error> {
     let gimli::CfaRule::RegisterAndOffset { register, offset } = unwind_info.cfa() else {
-        unimplemented!()
+        return Err(Error::Other("Unsupported CFA expression".into()));
     };
 
     let reg_val = unwind_registers
@@ -1073,7 +764,7 @@ pub fn determine_cfa<R: gimli::ReaderOffset>(
                 reg_val.try_into()?,
                 *offset,
                 unwind_registers.get_address_size_bytes(),
-            );
+            )?;
             tracing::trace!(
                 "UNWIND - CFA : {:#010x}\tRule: {:?}",
                 unwind_cfa,
@@ -1171,16 +862,9 @@ fn unwind_register_using_rule(
             // In many cases, the DWARF has `Undefined` rules for variables like frame pointer, program counter, etc.,
             // so we hard-code some rules here to make sure unwinding can continue. If there is a valid rule, it will bypass these hardcoded ones.
             match &debug_register {
-                fp if fp.register_has_role(RegisterRole::FramePointer) => {
-                    register_rule_string = "FP=CFA (dwarf Undefined)".to_string();
-                    unwind_cfa.map(|unwind_cfa| {
-                        if fp.data_type == RegisterDataType::UnsignedInteger(32) {
-                            RegisterValue::U32(unwind_cfa as u32 & !0b11)
-                        } else {
-                            RegisterValue::U64(unwind_cfa & !0b11)
-                        }
-                    })
-                }
+                // If the callee did not spill its frame pointer, preserve the
+                // caller's value according to the architecture's register rule.
+                // Synthesizing FP = CFA breaks an R7-based caller below a leaf.
                 sp if sp.register_has_role(RegisterRole::StackPointer) => {
                     // NOTE: [ARMv7-M Architecture Reference Manual](https://developer.arm.com/documentation/ddi0403/ee), Section B.1.4.1: Treat bits [1:0] as `Should be Zero or Preserved`
                     // - Applying this logic to RISC-V has no adverse effects, since all incoming addresses are already 32-bit aligned.
@@ -1194,39 +878,11 @@ fn unwind_register_using_rule(
                     })
                 }
                 lr if lr.register_has_role(RegisterRole::ReturnAddress) => {
-                    let Ok(current_pc) = callee_frame_registers
-                        .get_register_value_by_role(&RegisterRole::ProgramCounter)
-                    else {
-                        return Err(
-                            Error::Other(
-                                "UNWIND: Tried to unwind return address value where current program counter is unknown.".to_string()
-                            )
-                        );
-                    };
-                    let Some(current_lr) = callee_frame_registers
-                        .get_register_by_role(&RegisterRole::ReturnAddress)
-                        .ok()
+                    // Eligibility for a live link is decided once per physical
+                    // frame by the walker, which also validates the call site.
+                    callee_frame_registers
+                        .get_return_address()
                         .and_then(|lr| lr.value)
-                    else {
-                        return Err(
-                            Error::Other(
-                                "UNWIND: Tried to unwind return address value where current return address is unknown.".to_string()
-                            )
-                        );
-                    };
-
-                    let current_lr_value: u64 = current_lr.try_into()?;
-
-                    if current_pc == current_lr_value & !0b1 {
-                        // If the previous PC is the same as the half-word aligned current LR,
-                        // we have no way of inferring the previous frames LR until we have the PC.
-                        register_rule_string = "LR=Undefined (dwarf Undefined)".to_string();
-                        None
-                    } else {
-                        // We can attempt to continue unwinding with the current LR value, e.g. inlined code.
-                        register_rule_string = "LR=Current LR (dwarf Undefined)".to_string();
-                        Some(current_lr)
-                    }
                 }
                 pc if pc.register_has_role(RegisterRole::ProgramCounter) => {
                     unreachable!("The program counter is handled separately")
@@ -1261,6 +917,9 @@ fn unwind_register_using_rule(
             .get_register(debug_register.id)
             .and_then(|reg| reg.value),
 
+        RegisterRule::Register(source) => callee_frame_registers
+            .get_register_by_dwarf_id(source.0)
+            .and_then(|register| register.value),
         RegisterRule::Offset(address_offset) => {
             // "The previous value of this register is saved at the address CFA+N where CFA is the current CFA value and N is a signed offset"
             let Some(unwind_cfa) = unwind_cfa else {
@@ -1270,7 +929,7 @@ fn unwind_register_using_rule(
             };
             let address_size = callee_frame_registers.get_address_size_bytes();
             let previous_frame_register_address =
-                add_to_address(unwind_cfa, address_offset, address_size);
+                add_to_address(unwind_cfa, address_offset, address_size)?;
 
             register_rule_string = format!("CFA {register_rule:?}");
 
@@ -1308,14 +967,17 @@ fn unwind_register_using_rule(
                         "UNWIND: Failed to read value for register {} from address {} ({} bytes): {}",
                         debug_register,
                         RegisterValue::from(previous_frame_register_address),
-                        4,
+                        address_size,
                         error
                     )));
                 }
             }
         }
-        //TODO: Implement the remainder of these `RegisterRule`s
-        _ => unimplemented!(),
+        other => {
+            return Err(Error::Other(format!(
+                "Unsupported CFI register rule: {other:?}"
+            )));
+        }
     };
 
     tracing::trace!(
@@ -1355,21 +1017,21 @@ fn unwind_program_counter_register(
                     // when in Thumb state for certain instruction types will set the LSB to 1)
                     *register_rule_string =
                         "PC=(unwound (LR - 2) & !0b1) (dwarf Undefined)".to_string();
-                    Some(RegisterValue::U32((return_address - 2) & !0b1))
+                    Some(RegisterValue::U32((return_address.checked_sub(2)?) & !0b1))
                 }
                 Some(InstructionSet::RV32C) => {
                     *register_rule_string = "PC=(unwound x1 - 2) (dwarf Undefined)".to_string();
-                    Some(RegisterValue::U32(return_address - 2))
+                    Some(RegisterValue::U32(return_address.checked_sub(2)?))
                 }
                 Some(InstructionSet::RV32) => {
                     *register_rule_string = "PC=(unwound x1 - 4) (dwarf Undefined)".to_string();
-                    Some(RegisterValue::U32(return_address - 4))
+                    Some(RegisterValue::U32(return_address.checked_sub(4)?))
                 }
                 Some(InstructionSet::Xtensa) => {
                     let upper_bits = (current_pc as u32) & 0xC000_0000;
                     *register_rule_string = "PC=(unwound x0 - 3) (dwarf Undefined)".to_string();
                     Some(RegisterValue::U32(
-                        (return_address & 0x3FFF_FFFF | upper_bits) - 3,
+                        (return_address & 0x3FFF_FFFF | upper_bits).checked_sub(3)?,
                     ))
                 }
                 _ => Some(RegisterValue::U32(return_address)),
@@ -1383,36 +1045,14 @@ fn unwind_program_counter_register(
     }
 }
 
-/// Helper function to handle adding a signed offset to a [`RegisterValue`] address.
-/// The numerical overflow is handled based on the byte size (`address_size_in_bytes` parameter  )
-/// of the [`RegisterValue`], as opposed to just the datatype of the `address` parameter.
-/// In the case of unwinding stack frame register values, it makes no sense to wrap,
-/// because it will result in invalid register address reads.
-/// Instead, when we detect over/underflow, we return an address value of 0x0,
-/// which will trigger a graceful (and logged) end of a stack unwind.
-fn add_to_address(address: u64, offset: i64, address_size_in_bytes: usize) -> u64 {
-    match address_size_in_bytes {
-        4 => {
-            if offset >= 0 {
-                (address as u32)
-                    .checked_add(offset as u32)
-                    .map(u64::from)
-                    .unwrap_or(0x0)
-            } else {
-                (address as u32).saturating_sub(offset.unsigned_abs() as u32) as u64
-            }
-        }
-        8 => {
-            if offset >= 0 {
-                address.checked_add(offset as u64).unwrap_or(0x0)
-            } else {
-                address.saturating_sub(offset.unsigned_abs())
-            }
-        }
-        _ => {
-            panic!(
-                "UNWIND: Address size {address_size_in_bytes} not supported.  Please report this as a bug."
-            );
-        }
-    }
+/// Never truncate an offset or turn overflow into a read at address zero.
+fn add_to_address(address: u64, offset: i64, width: usize) -> Result<u64, Error> {
+    address
+        .checked_add_signed(offset)
+        .filter(|&result| width == 8 || (width == 4 && u32::try_from(result).is_ok()))
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "Invalid {width}-byte CFI address: {address:#x} + {offset}"
+            ))
+        })
 }

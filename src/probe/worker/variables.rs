@@ -569,6 +569,11 @@ pub(super) fn read_stack_memory(
         .collect::<Vec<_>>();
     let ram_range = ram_ranges.iter().find(|range| range.contains(&start));
     if !ram_ranges.is_empty() && ram_range.is_none() {
+        // An empty descending stack may point one word past the last
+        // readable word. This is a valid SP, not a readable address.
+        if ram_ranges.iter().any(|range| range.end == stack_pointer) {
+            return Ok(Vec::new());
+        }
         return Err(format!(
             "栈指针 0x{stack_pointer:08X} 不在目标描述的 RAM 区域内"
         ));

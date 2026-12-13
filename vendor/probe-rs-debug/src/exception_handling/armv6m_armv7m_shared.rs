@@ -142,14 +142,25 @@ pub(crate) fn exception_details(
         // This is an extended frame that includes FPU registers.
         0x68
     };
-    // // Now we can update the registers with the new stack pointer.
+    // Stacked xPSR bit 9 records the optional alignment word.
+    let aligned = handler_frame
+        .registers
+        .get_register_value_by_role(&RegisterRole::ProcessorStatus)?
+        & (1 << 9)
+        != 0;
     let sp = handler_frame
         .registers
         .get_register_mut_by_role(&RegisterRole::StackPointer)?;
     if let Some(sp_value) = sp.value.as_mut() {
-        sp_value.increment_address(frame_size)?;
+        sp_value.increment_address(frame_size + if aligned { 4 } else { 0 })?;
     }
-    //}
+    let restored = sp.value;
+    if frame_return_address.use_process_stack() {
+        handler_frame
+            .registers
+            .get_register_mut_by_role(&RegisterRole::ProcessStackPointer)?
+            .value = restored;
+    }
 
     Ok(Some(ExceptionInfo {
         raw_exception,

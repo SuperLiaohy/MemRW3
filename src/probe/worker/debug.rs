@@ -547,46 +547,6 @@ impl ProbeWorker {
         } else {
             let installed_breakpoints = self.suspend_user_breakpoints(core)?;
             let mut step_method = StepExecutionMethod::SingleStep;
-            let step_out_target = (kind == StepKind::Out)
-                .then(|| {
-                    if self
-                        .stack
-                        .frames
-                        .first()
-                        .is_some_and(|frame| frame.is_inlined)
-                    {
-                        return None;
-                    }
-                    // Skip hardware-accelerated Step Out across exception frames
-                    // where the stacked PC is an exact return address rather than
-                    // a `bl` call-site requiring `+2`.
-                    if self
-                        .stack
-                        .frames
-                        .iter()
-                        .skip(1)
-                        .take_while(|frame| frame.is_inlined || is_exception_frame(frame))
-                        .any(is_exception_frame)
-                    {
-                        return None;
-                    }
-                    let instruction_set = runtime_isa
-                        .or_else(|| self.program_code.as_ref().map(|c| c.instruction_set))?;
-                    self.stack
-                        .frames
-                        .iter()
-                        .skip(1)
-                        .find(|frame| !frame.is_inlined)
-                        .filter(|frame| !is_exception_frame(frame))
-                        .and_then(|frame| register_value_u64(frame.pc))
-                        .and_then(|pc| unwind_caller_resume_address(pc, instruction_set))
-                        .filter(|target| {
-                            self.program_code
-                                .as_ref()
-                                .is_some_and(|code| code.contains_address(*target, runtime_isa))
-                        })
-                })
-                .flatten();
             let step_result = (|| -> Result<(CoreStatus, u64), String> {
                 let debug_info = self
                     .debug_info
@@ -601,7 +561,6 @@ impl ProbeWorker {
                         origin_pc,
                         program_code: self.program_code.as_ref(),
                         ram: self.debug.inspection_ram(),
-                        step_out_target,
                         force_mask_primask: self.debug_settings.force_mask_primask,
                         step_breakpoint: &mut self.temporary_breakpoint,
                     },

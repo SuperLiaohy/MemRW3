@@ -1,11 +1,15 @@
 use super::*;
 
 use super::source_step::*;
+use object::ObjectSymbol;
 
 pub(super) struct ProgramCode {
     pub(super) instruction_set: InstructionSet,
     pub(super) little_endian: bool,
     pub(super) sections: Vec<CodeSection>,
+    pub(super) stack_top: Option<u64>,
+    // Symbol extents let us reject a stale live LR from a completed Thumb BL.
+    functions: BTreeMap<u64, u64>,
 }
 
 pub(super) struct CodeSection {
@@ -20,6 +24,7 @@ pub(super) struct DecodedInstruction {
     pub(super) address: u64,
     pub(super) raw_bytes: Vec<u8>,
     pub(super) is_call: bool,
+    pub(super) thumb_target: Option<u64>,
 }
 
 impl DecodedInstruction {
@@ -61,10 +66,55 @@ impl ProgramCode {
         if sections.is_empty() {
             return Err("ELF 中没有可反汇编的代码段".to_owned());
         }
+        let mut functions = BTreeMap::new();
+        let mut stack_top = None;
+        for symbol in object.symbols().filter(|symbol| !symbol.is_undefined()) {
+            if matches!(
+                symbol.name(),
+                Ok("_estack" | "__StackTop" | "__initial_sp" | "__stack")
+            ) && symbol.address() != 0
+            {
+                stack_top = Some(symbol.address());
+            }
+            if symbol.kind() == object::SymbolKind::Text && symbol.size() > 0 {
+                let entry = symbol.address() & !1;
+                functions.insert(entry, entry.saturating_add(symbol.size()));
+            }
+        }
         Ok(Self {
             instruction_set,
             little_endian: object.endianness() == object::Endianness::Little,
             sections,
+            stack_top,
+            functions,
+        })
+    }
+
+    /// probe-rs reports a Thumb call site at return_pc - 2, including for a
+    /// four-byte BL. A live LR must follow a call, not just point into Flash.
+    pub(super) fn valid_thumb_link(&self, debug: &DebugInfo, callee: u64, site: u64) -> bool {
+        let Some(resume) = site.checked_add(2) else {
+            return false;
+        };
+        [4, 2].into_iter().any(|width| {
+            let Some(call) = resume
+                .checked_sub(width)
+                .and_then(|pc| self.decode_instruction_at(pc, Some(InstructionSet::Thumb2)))
+            else {
+                return false;
+            };
+            if !call.is_call || call.raw_bytes.len() as u64 != width {
+                return false;
+            }
+            // A register-indirect call cannot corroborate a live LR. A saved
+            // LR from an explicit CFI rule does not require this heuristic.
+            let Some(entry) = call.thumb_target else {
+                return false;
+            };
+            self.functions.get(&entry).map_or_else(
+                || debug.same_physical_function(callee, entry),
+                |end| (entry..*end).contains(&callee),
+            )
         })
     }
 
@@ -344,20 +394,34 @@ pub(super) fn decode_single_instruction(
     };
     let mnemonic = instruction.mnemonic().unwrap_or("");
     let operands = instruction.op_str().unwrap_or("");
-    let is_call_group = capstone
-        .insn_detail(instruction)
-        .ok()
-        .is_some_and(|detail| {
-            detail
-                .groups()
-                .iter()
-                .any(|group| group.0 == capstone::InsnGroupType::CS_GRP_CALL as u8)
-        });
+    let detail = capstone.insn_detail(instruction).ok();
+    let is_call_group = detail.as_ref().is_some_and(|detail| {
+        detail
+            .groups()
+            .iter()
+            .any(|group| group.0 == capstone::InsnGroupType::CS_GRP_CALL as u8)
+    });
     let is_call = is_call_instruction(instruction_set, mnemonic, operands, is_call_group);
+    let thumb_target = if is_call && instruction_set == InstructionSet::Thumb2 {
+        use capstone::arch::{DetailsArchInsn, arm::ArmOperandType};
+        detail.as_ref().and_then(|detail| {
+            detail
+                .arch_detail()
+                .arm()?
+                .operands()
+                .find_map(|operand| match operand.op_type {
+                    ArmOperandType::Imm(target) => Some(u64::from(target as u32 & !1)),
+                    _ => None,
+                })
+        })
+    } else {
+        None
+    };
     Ok(Some(DecodedInstruction {
         address: instruction.address(),
         raw_bytes: instruction.bytes().to_vec(),
         is_call,
+        thumb_target,
     }))
 }
 
