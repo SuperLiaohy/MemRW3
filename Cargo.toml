@@ -32,6 +32,9 @@ serde_json = "1"
 svd-parser = { version = "0.14.10", features = ["expand"] }
 ttf-parser = "0.25"
 
+[dev-dependencies]
+object = { version = "0.38", features = ["write_std"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
