@@ -136,12 +136,10 @@ impl<'a> FunctionDie<'a> {
             tracing::debug!("DW_AT_name attribute not found, unable to retrieve function name");
             return None;
         };
-        let value = fn_name_attr.value();
-        let gimli::AttributeValue::DebugStrRef(fn_name_ref) = value else {
-            tracing::debug!("Unexpected attribute value for DW_AT_name: {:?}", value);
-            return None;
-        };
-        match debug_info.dwarf.string(fn_name_ref) {
+        match debug_info
+            .dwarf
+            .attr_string(&self.unit_info.unit, fn_name_attr.value())
+        {
             Ok(fn_name_raw) => {
                 let function_name = String::from_utf8_lossy(&fn_name_raw);
 

@@ -275,7 +275,7 @@ impl UnitInfo {
         // For variable attribute resolution, we need to resolve a few attributes in advance of looping through all the other ones.
         // Try to exact the name first, for easier debugging
         if let Some(entry) = attributes_entry.as_ref()
-            && let Ok(Some(name)) = extract_name(debug_info, entry)
+            && let Ok(Some(name)) = extract_name(debug_info, &self.unit, entry)
         {
             child_variable.name = VariableName::Named(name);
         }
@@ -526,12 +526,13 @@ impl UnitInfo {
         while let Some(child_node) = child_nodes.next()? {
             match child_node.entry().tag() {
                 gimli::DW_TAG_namespace => {
-                    let variable_name =
-                        if let Ok(Some(name)) = extract_name(debug_info, child_node.entry()) {
-                            VariableName::Namespace(name)
-                        } else {
-                            VariableName::AnonymousNamespace
-                        };
+                    let variable_name = if let Ok(Some(name)) =
+                        extract_name(debug_info, &self.unit, child_node.entry())
+                    {
+                        VariableName::Namespace(name)
+                    } else {
+                        VariableName::AnonymousNamespace
+                    };
 
                     // See if this namespace already exists in the cache.
                     let mut namespace_variable = if let Some(existing_var) = cache
@@ -733,67 +734,12 @@ impl UnitInfo {
                     };
                     let program_counter = program_counter.try_into()?;
 
-                    // Determine the low and high ranges for which this DIE and children are in scope. These can be
-                    // specified discreetly, or in ranges.
-                    let mut in_scope = false;
-                    if let Ok(Some(low_pc_attr)) = child_node.entry().attr(gimli::DW_AT_low_pc) {
-                        let low_pc = match low_pc_attr.value() {
-                            gimli::AttributeValue::Addr(value) => value,
-                            _other => u64::MAX,
-                        };
-                        let high_pc = if let Ok(Some(high_pc_attr)) =
-                            child_node.entry().attr(gimli::DW_AT_high_pc)
-                        {
-                            match high_pc_attr.value() {
-                                gimli::AttributeValue::Addr(addr) => addr,
-                                gimli::AttributeValue::Udata(unsigned_offset) => {
-                                    low_pc + unsigned_offset
-                                }
-                                _other => 0_u64,
-                            }
-                        } else {
-                            0_u64
-                        };
-                        if low_pc == u64::MAX || high_pc == 0_u64 {
-                            // These have not been specified correctly ... something went wrong.
-                            parent_variable.set_value(VariableValue::Error("Error: Processing of variables failed because of invalid/unsupported scope information. Please log a bug at 'https://github.com/probe-rs/probe-rs/issues'".to_string()));
-                        }
-                        let block_range = gimli::Range {
-                            begin: low_pc,
-                            end: high_pc,
-                        };
-                        if block_range.contains(program_counter) {
-                            // We have established positive scope, so no need to continue.
-                            in_scope = true;
-                        }
-                        // No scope info yet, so keep looking.
-                    };
-                    // Searching for ranges has a bit more overhead, so ONLY do this if do not have scope confirmed yet.
-                    if !in_scope
-                        && let Ok(Some(ranges)) = child_node.entry().attr(gimli::DW_AT_ranges)
-                    {
-                        match ranges.value() {
-                            gimli::AttributeValue::RangeListsRef(raw_range_lists_offset) => {
-                                let range_lists_offset = debug_info
-                                    .dwarf
-                                    .ranges_offset_from_raw(&self.unit, raw_range_lists_offset);
-
-                                if let Ok(mut range_iter) =
-                                    debug_info.dwarf.ranges(&self.unit, range_lists_offset)
-                                {
-                                    in_scope = range_iter.contains(program_counter);
-                                }
-                            }
-                            other_range_attribute => {
-                                let error = format!(
-                                    "Found unexpected scope attribute: {:?} for variable {:?}",
-                                    other_range_attribute, parent_variable.name
-                                );
-                                parent_variable.set_value(VariableValue::Error(error));
-                            }
-                        }
-                    }
-                    if in_scope {
+                    // gimli resolves both direct PCs and DWARF 5 address/range indexes
+                    // relative to the compilation unit that owns this scope.
+                    let mut ranges = debug_info
+                        .dwarf
+                        .die_ranges(&self.unit, child_node.entry())?;
+                    if ranges.contains(program_counter) {
                         // This is IN scope.
                         // Recursively process each child, but pass the parent_variable, so that we don't create
                         // intermediate nodes for scope identifiers.
@@ -805,9 +751,6 @@ impl UnitInfo {
                             cache,
                             frame_info,
                         )?;
-                    } else {
-                        // This lexical block is NOT in scope, but other children of this parent may well be in scope,
-                        // so do NOT invalidate the parent_variable.
                     }
                 }
                 gimli::DW_TAG_template_type_parameter => {
@@ -1190,7 +1133,7 @@ impl UnitInfo {
                                 self.unit.header.entry(&self.unit.abbreviations, unit_ref)?;
 
                             child_variable.type_name =
-                                match extract_name(debug_info, &subroutine_type_node) {
+                                match extract_name(debug_info, &self.unit, &subroutine_type_node) {
                                     Ok(Some(name_attr)) => VariableType::Other(name_attr),
                                     Ok(None) => VariableType::Unknown,
                                     Err(error) => VariableType::Other(format!(
@@ -1498,7 +1441,7 @@ impl UnitInfo {
                 gimli::DW_TAG_enumerator => {
                     let attributes_entry = child_node.entry();
 
-                    let name_result = extract_name(debug_info, attributes_entry);
+                    let name_result = extract_name(debug_info, &self.unit, attributes_entry);
 
                     let Some(attr_value) = attributes_entry.attr_value(gimli::DW_AT_const_value)?
                     else {
@@ -1763,7 +1706,7 @@ impl UnitInfo {
                 | gimli::DW_AT_frame_base
                 | gimli::DW_AT_data_member_location => match attr.value() {
                     gimli::AttributeValue::Exprloc(expression) => self
-                        .evaluate_expression(memory, expression, frame_info)
+                        .evaluate_expression(debug_info, memory, expression, frame_info)
                         .convert_incomplete()?,
 
                     gimli::AttributeValue::Udata(offset_from_location) => {
@@ -1782,21 +1725,17 @@ impl UnitInfo {
                         ExpressionResult::Location(location)
                     }
 
-                    gimli::AttributeValue::LocationListsRef(location_list_offset) => self
-                        .evaluate_location_list_ref(
-                            debug_info,
-                            location_list_offset,
-                            frame_info,
-                            memory,
-                        )
-                        .convert_incomplete()?,
-
-                    other_attribute_value => {
-                        ExpressionResult::Location(VariableLocation::Unsupported(format!(
-                            "Unimplemented: extract_location() Could not extract location from: {:.100}",
-                            format!("{other_attribute_value:?}")
-                        )))
-                    }
+                    value => match debug_info.dwarf.attr_locations(&self.unit, value.clone()) {
+                        Ok(Some(locations)) => self
+                            .evaluate_location_list(debug_info, locations, frame_info, memory)
+                            .convert_incomplete()?,
+                        Ok(None) => ExpressionResult::Location(VariableLocation::Unsupported(
+                            format!("Unsupported DWARF location: {value:?}"),
+                        )),
+                        Err(error) => ExpressionResult::Location(VariableLocation::Error(format!(
+                            "Cannot resolve DWARF location list: {error}"
+                        ))),
+                    },
                 },
 
                 gimli::DW_AT_address_class => {
@@ -1832,27 +1771,13 @@ impl UnitInfo {
         Ok(ExpressionResult::Location(VariableLocation::Unknown))
     }
 
-    fn evaluate_location_list_ref(
+    fn evaluate_location_list(
         &self,
         debug_info: &DebugInfo,
-        location_list_offset: gimli::LocationListsOffset,
+        mut locations: gimli::LocListIter<GimliReader>,
         frame_info: StackFrameInfo<'_>,
         memory: &mut dyn MemoryInterface,
     ) -> Result<ExpressionResult, DebugError> {
-        let mut locations = match debug_info.locations_section.locations(
-            location_list_offset,
-            self.unit.header.encoding(),
-            self.unit.low_pc,
-            &debug_info.address_section,
-            self.unit.addr_base,
-        ) {
-            Ok(locations) => locations,
-            Err(error) => {
-                return Ok(ExpressionResult::Location(VariableLocation::Error(
-                    format!("Error: Resolving variable Location: {error:?}"),
-                )));
-            }
-        };
         let Some(program_counter) = frame_info
             .registers
             .get_program_counter()
@@ -1887,7 +1812,7 @@ impl UnitInfo {
             return Ok(ExpressionResult::Location(VariableLocation::Unavailable));
         };
 
-        self.evaluate_expression(memory, valid_expression, frame_info)
+        self.evaluate_expression(debug_info, memory, valid_expression, frame_info)
     }
 
     /// Evaluate a [`gimli::Expression`] as a valid memory location.
@@ -1897,6 +1822,7 @@ impl UnitInfo {
     /// - `Result<ExpressionResult::Location(),_>`: One of the variants of VariableLocation, and needs to be interpreted for handling the 'expected' errors we encounter during evaluation.
     pub(crate) fn evaluate_expression(
         &self,
+        debug_info: &DebugInfo,
         memory: &mut dyn MemoryInterface,
         expression: gimli::Expression<GimliReader>,
         frame_info: StackFrameInfo<'_>,
@@ -1913,7 +1839,7 @@ impl UnitInfo {
             ExpressionResult::Location(location)
         }
 
-        let pieces = self.expression_to_piece(memory, expression, frame_info)?;
+        let pieces = self.expression_to_piece(debug_info, memory, expression, frame_info)?;
 
         if pieces.is_empty() {
             return Ok(ExpressionResult::Location(VariableLocation::Error(
@@ -1978,11 +1904,13 @@ impl UnitInfo {
     /// Tries to get the result of a DWARF expression in the form of a Piece.
     pub(crate) fn expression_to_piece(
         &self,
+        debug_info: &DebugInfo,
         memory: &mut dyn MemoryInterface,
         expression: gimli::Expression<GimliReader>,
         frame_info: StackFrameInfo<'_>,
     ) -> Result<Vec<gimli::Piece<GimliReader, usize>>, DebugError> {
         let mut evaluation = expression.evaluation(self.unit.encoding());
+        evaluation.set_max_iterations(4096);
         let mut result = evaluation.evaluate()?;
 
         loop {
@@ -1998,9 +1926,14 @@ impl UnitInfo {
                     register,
                     base_type,
                 } => provide_register(frame_info.registers, register, base_type, &mut evaluation)?,
-                EvaluationResult::RequiresRelocatedAddress(address_index) => {
-                    // The address_index as an offset from 0, so just pass it into the next step.
-                    evaluation.resume_with_relocated_address(address_index)?
+                // ELF input is already linked. DW_OP_addrx and DW_OP_constx
+                // use this unit's .debug_addr base, not a raw target address.
+                EvaluationResult::RequiresIndexedAddress { index, .. } => {
+                    let address = debug_info.dwarf.address(&self.unit, index)?;
+                    evaluation.resume_with_indexed_address(address)?
+                }
+                EvaluationResult::RequiresRelocatedAddress(address) => {
+                    evaluation.resume_with_relocated_address(address)?
                 }
                 EvaluationResult::RequiresCallFrameCfa => {
                     provide_cfa(frame_info.canonical_frame_address, &mut evaluation)?
@@ -2138,24 +2071,8 @@ impl UnitInfo {
         debug_info: &DebugInfo,
         entry: &gimli::DebuggingInformationEntry<GimliReader>,
     ) -> Result<Option<String>, gimli::Error> {
-        match entry.attr(gimli::DW_AT_name) {
-            Ok(Some(attr)) => {
-                let name = match attr.value() {
-                    gimli::AttributeValue::DebugStrRef(name_ref) => {
-                        if let Ok(name_raw) = debug_info.dwarf.string(name_ref) {
-                            String::from_utf8_lossy(&name_raw).to_string()
-                        } else {
-                            "Invalid DW_AT_name value".to_string()
-                        }
-                    }
-                    gimli::AttributeValue::String(name) => {
-                        String::from_utf8_lossy(&name).to_string()
-                    }
-                    other => format!("Unimplemented: Evaluate name from {other:?}"),
-                };
-
-                Ok(Some(name))
-            }
+        match extract_name(debug_info, &self.unit, entry) {
+            Ok(Some(name)) => Ok(Some(name)),
             Ok(None) => {
                 let Ok(Some(attr)) = entry.attr(gimli::DW_AT_type) else {
                     // No type attribute.
@@ -2326,25 +2243,14 @@ impl UnitInfo {
 
 fn extract_name(
     debug_info: &DebugInfo,
+    unit: &gimli::Unit<GimliReader>,
     entry: &gimli::DebuggingInformationEntry<GimliReader>,
 ) -> Result<Option<String>, gimli::Error> {
     let Some(attr) = entry.attr_value(gimli::DW_AT_name)? else {
         return Ok(None);
     };
-
-    let name = match attr {
-        gimli::AttributeValue::DebugStrRef(name_ref) => {
-            if let Ok(name_raw) = debug_info.dwarf.string(name_ref) {
-                String::from_utf8_lossy(&name_raw).to_string()
-            } else {
-                "Invalid DW_AT_name value".to_string()
-            }
-        }
-        gimli::AttributeValue::String(name) => String::from_utf8_lossy(&name).to_string(),
-        other => format!("Unimplemented: Evaluate name from {other:?}"),
-    };
-
-    Ok(Some(name))
+    let name = debug_info.dwarf.attr_string(unit, attr)?;
+    Ok(Some(String::from_utf8_lossy(&name).into_owned()))
 }
 
 /// Gets necessary register information for the DWARF resolver.
@@ -2462,7 +2368,7 @@ pub(crate) trait RangeExt {
     fn contains(self, addr: u64) -> bool;
 }
 
-impl RangeExt for &mut gimli::RngListIter<GimliReader> {
+impl RangeExt for &mut gimli::RangeIter<GimliReader> {
     fn contains(self, addr: u64) -> bool {
         while let Ok(Some(range)) = self.next() {
             if range.contains(addr) {
