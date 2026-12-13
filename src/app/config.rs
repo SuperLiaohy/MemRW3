@@ -288,7 +288,7 @@ impl MemRW3App {
         self.debug_snapshot = DebugSnapshot::default();
         self.plugins = new_plugins;
         self.requests.clear();
-        self.plugins.take_dirty();
+        self.plugins.flush_bindings(&mut self.session.pool);
         self.reset_sampling_data();
         self.variable_tree
             .set_program(self.program.path(), new_dwarf_state);

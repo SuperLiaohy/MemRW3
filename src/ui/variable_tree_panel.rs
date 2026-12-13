@@ -393,7 +393,7 @@ impl VariableTreePanel {
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             left_ui.set_clip_rect(left_rect);
-            activated_node = crate::ui::vari_tree_ui(&mut left_ui, &mut self.tree);
+            activated_node = super::vari_tree::vari_tree_ui(&mut left_ui, &mut self.tree);
 
             ui.separator();
 
@@ -535,7 +535,7 @@ impl VariableTreePanel {
         config.sync_from_model(model, node_id, selected_array_indices, false);
 
         let mut open_composite_dialog: Option<(String, String, u64)> = None;
-        crate::ui::vari_properties_ui(
+        super::vari_properties::vari_properties_ui(
             ui,
             model,
             node_id,

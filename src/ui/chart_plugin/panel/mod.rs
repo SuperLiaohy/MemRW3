@@ -6,9 +6,8 @@ use crate::model::ScalarType;
 use crate::model::{BindingId, SamplingDemand};
 use crate::tr;
 use crate::ui::plugin::{
-    Config, Lifecycle, Panel, Plugin, PluginAction, PluginRenderContext, PluginUpdateContext,
-    RestoreBindings, Samples, ScalarTarget, StreamSink, VariableBinder, VariableCandidate,
-    temp_text_value,
+    Config, Lifecycle, Panel, Plugin, PluginAction, PluginRenderContext, RestoreBindings, Samples,
+    ScalarTarget, StreamSink, StreamUpdate, VariableBinder, VariableCandidate, temp_text_value,
 };
 use crate::ui::theme;
 use crate::ui::widgets::{TOOLBAR_BUTTON_HEIGHT, status_pill};
@@ -36,14 +35,14 @@ type FftSeries<'a> = (
 );
 
 #[derive(Clone, PartialEq)]
-pub enum YAxisMode {
+enum YAxisMode {
     Auto,
     Fixed { min: f64, max: f64 },
     None,
 }
 
 #[derive(Clone, PartialEq)]
-pub enum XAxisMode {
+enum XAxisMode {
     Auto,
     Fixed(f64),
 }
@@ -58,7 +57,7 @@ impl XAxisMode {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum FftScrollMode {
+enum FftScrollMode {
     Both,
     X,
     Y,
@@ -75,43 +74,42 @@ impl FftScrollMode {
 }
 
 pub struct ChartPluginState {
-    pub legends: Vec<ChartLegend>,
+    legends: Vec<ChartLegend>,
     next_legend_id: u64,
-    pub editing_legend: Option<LegendId>,
-    pub show_line_dialog: bool,
-    pub auto_scroll: bool,
-    pub x_mode: XAxisMode,
-    pub y_mode: YAxisMode,
+    editing_legend: Option<LegendId>,
+    show_line_dialog: bool,
+    auto_scroll: bool,
+    x_mode: XAxisMode,
+    y_mode: YAxisMode,
     x_width_draft: String,
     y_min_draft: String,
     y_max_draft: String,
     fft_samples_draft: String,
-    pub removed_binding_ids: Vec<BindingId>,
-    pub edit_curve_name: String,
-    pub edit_color: Color32,
-    pub edit_line_width: Option<f32>,
-    pub edit_buffer_size: usize,
-    pub edit_visible: bool,
-    pub line_width: f32,
-    pub legend_collapsed: bool,
-    pub td_split_ratio: f32,
-    pub log_file: Option<std::path::PathBuf>,
+    removed_binding_ids: Vec<BindingId>,
+    edit_curve_name: String,
+    edit_color: Color32,
+    edit_line_width: Option<f32>,
+    edit_buffer_size: usize,
+    edit_visible: bool,
+    line_width: f32,
+    legend_collapsed: bool,
+    td_split_ratio: f32,
+    log_file: Option<std::path::PathBuf>,
     logs: log::Logbook,
     log_positions: Vec<usize>,
-    pub cursor_txt: String,
-    pub show_fft: bool,
-    pub show_sparse_points: bool,
-    pub sparse_point_threshold: usize,
-    pub fft_sample_count: usize,
-    pub fft_window_type: FftWindowType,
-    pub fft_scroll_mode: FftScrollMode,
+    cursor_txt: String,
+    show_fft: bool,
+    show_sparse_points: bool,
+    sparse_point_threshold: usize,
+    fft_sample_count: usize,
+    fft_window_type: FftWindowType,
+    fft_scroll_mode: FftScrollMode,
     fft_plot_bounds: Option<(f64, f64, f64, f64)>,
     fft_manual_bounds: bool,
     fft_reset_auto_bounds: bool,
-    pub td_scroll_mode: FftScrollMode,
+    td_scroll_mode: FftScrollMode,
     td_plot_bounds: Option<(f64, f64, f64, f64)>,
     was_requested: bool,
-    paused: bool,
     needs_monotonic_check: bool,
 }
 
@@ -154,7 +152,6 @@ impl Default for ChartPluginState {
             td_scroll_mode: FftScrollMode::Both,
             td_plot_bounds: None,
             was_requested: false,
-            paused: false,
             needs_monotonic_check: false,
         }
     }
@@ -167,48 +164,34 @@ impl ChartPluginState {
         id
     }
 
-    pub fn legend_by_id(&self, id: LegendId) -> Option<&ChartLegend> {
+    fn legend_by_id(&self, id: LegendId) -> Option<&ChartLegend> {
         self.legends.iter().find(|legend| legend.id == id)
     }
 
-    pub fn legend_by_id_mut(&mut self, id: LegendId) -> Option<&mut ChartLegend> {
+    fn legend_by_id_mut(&mut self, id: LegendId) -> Option<&mut ChartLegend> {
         self.legends.iter_mut().find(|legend| legend.id == id)
     }
 
-    pub fn add_legend(
+    fn add_legend(
         &mut self,
         variable_id: usize,
-        binding_id: Option<BindingId>,
-        pool: &dyn Samples,
+        binding_id: BindingId,
         curve_name: String,
         color: Color32,
-    ) -> Option<LegendId> {
-        let var = pool.get(variable_id)?;
+    ) -> LegendId {
         let id = self.alloc_legend_id();
-        let mut legend = match binding_id {
-            Some(binding_id) => {
-                ChartLegend::with_binding(id, variable_id, binding_id, var.name.clone())
-            }
-            None => ChartLegend::new(id, variable_id, var.name.clone()),
-        };
-        legend.curve_name = if curve_name.is_empty() {
-            var.name.clone()
-        } else {
-            curve_name
-        };
+        let mut legend = ChartLegend::new(id, variable_id, binding_id, curve_name);
         legend.color = color;
         self.legends.push(legend);
-        Some(id)
+        id
     }
 
-    pub fn remove_legend_by_id(&mut self, id: LegendId) -> bool {
+    fn remove_legend_by_id(&mut self, id: LegendId) -> bool {
         let Some(index) = self.legends.iter().position(|legend| legend.id == id) else {
             return false;
         };
-        if let Some(binding_id) = self.legends[index].binding_id {
-            self.removed_binding_ids.push(binding_id);
-        }
-        self.legends.remove(index);
+        self.removed_binding_ids
+            .push(self.legends.remove(index).binding_id);
         if self.editing_legend == Some(id) {
             self.editing_legend = None;
             self.show_line_dialog = false;
@@ -417,7 +400,7 @@ impl Panel for ChartPluginState {
 }
 
 impl StreamSink for ChartPluginState {
-    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
+    fn update(&mut self, ctx: StreamUpdate<'_>) -> Vec<PluginAction> {
         update_chart_data(
             self,
             ctx.pool,
@@ -440,19 +423,11 @@ impl Lifecycle for ChartPluginState {
     }
 
     fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
-        self.paused = !enabled;
-        let mut actions = if enabled {
-            Vec::new()
-        } else {
+        if !enabled {
             self.needs_monotonic_check = true;
-            self.on_acquisition_stopped()
-        };
-        for legend in &self.legends {
-            if let Some(binding_id) = legend.binding_id {
-                actions.push(PluginAction::set_enabled(binding_id, enabled));
-            }
+            self.stop_logging();
         }
-        actions
+        Vec::new()
     }
 
     fn reset_data(&mut self) {
@@ -501,14 +476,13 @@ impl ScalarTarget for ChartPluginState {
         if added && !self.is_logging() {
             let candidate = candidate()?;
             let (variable_id, binding_id) =
-                pool.bind_candidate(&candidate, !self.paused, SamplingDemand::FullSpeed);
-            self.add_legend(
-                variable_id,
-                Some(binding_id),
-                pool.variables(),
-                curve_name,
-                chart_color,
-            );
+                pool.bind_candidate(&candidate, SamplingDemand::FullSpeed);
+            let name = if curve_name.is_empty() {
+                candidate.name
+            } else {
+                curve_name
+            };
+            self.add_legend(variable_id, binding_id, name, chart_color);
             Ok(true)
         } else {
             Ok(false)
@@ -528,16 +502,8 @@ impl ScalarTarget for ChartPluginState {
             .to_owned());
         }
         let color = preset_colors()[self.legends.len() % preset_colors().len()];
-        let curve_name = candidate.name.clone();
-        let (variable_id, binding_id) =
-            pool.bind_candidate(&candidate, !self.paused, SamplingDemand::FullSpeed);
-        self.add_legend(
-            variable_id,
-            Some(binding_id),
-            pool.variables(),
-            curve_name,
-            color,
-        );
+        let (variable_id, binding_id) = pool.bind_candidate(&candidate, SamplingDemand::FullSpeed);
+        self.add_legend(variable_id, binding_id, candidate.name, color);
         Ok(true)
     }
 }
@@ -627,7 +593,7 @@ impl Config for ChartPluginState {
                     )
                 })?;
             let id = self.alloc_legend_id();
-            let mut legend = ChartLegend::with_binding(id, var_id, binding_id, saved.curve_name);
+            let mut legend = ChartLegend::new(id, var_id, binding_id, saved.curve_name);
             legend.color = Color32::from_rgba_premultiplied(
                 saved.color[0],
                 saved.color[1],

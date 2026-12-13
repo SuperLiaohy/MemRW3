@@ -95,7 +95,6 @@ impl TableNode {
         let leaf = candidate.is_readable().then(|| {
             let (variable_id, binding_id) = pool.bind_candidate(
                 candidate,
-                true,
                 SamplingDemand::Periodic(sample_rate(default_sample_hz())),
             );
             TableLeaf {
@@ -148,7 +147,7 @@ impl TableNode {
                     )
                 })?;
                 if let Some(variable) = pool.get(variable_id) {
-                    source_name = variable.name.clone();
+                    source_name = variable.name.to_owned();
                     source_address = variable.address;
                 }
                 let binding_id = pool
@@ -248,11 +247,11 @@ impl TableNode {
     }
 
     pub fn set_enabled_recursive(&mut self, enabled: bool, changes: &mut Vec<(BindingId, bool)>) {
-        if let Some(leaf) = &mut self.leaf {
-            if leaf.enabled != enabled {
-                leaf.enabled = enabled;
-                changes.push((leaf.binding_id, enabled));
-            }
+        if let Some(leaf) = &mut self.leaf
+            && leaf.enabled != enabled
+        {
+            leaf.enabled = enabled;
+            changes.push((leaf.binding_id, enabled));
         }
         for child in &mut self.children {
             child.set_enabled_recursive(enabled, changes);
@@ -268,22 +267,11 @@ impl TableNode {
         }
     }
 
-    pub fn collect_enabled_bindings(&self, bindings: &mut Vec<BindingId>) {
-        if let Some(leaf) = &self.leaf
-            && leaf.enabled
-        {
-            bindings.push(leaf.binding_id);
-        }
-        for child in &self.children {
-            child.collect_enabled_bindings(bindings);
-        }
-    }
-
     pub fn live_name<'a>(&'a self, pool: &'a dyn Samples) -> &'a str {
         if let Some(leaf) = &self.leaf
             && let Some(variable) = pool.get(leaf.variable_id)
         {
-            return variable.name.as_str();
+            return variable.name;
         }
         self.source_name.as_str()
     }
@@ -297,11 +285,7 @@ impl TableNode {
         self.source_address
     }
 
-    pub fn update_values(
-        &mut self,
-        pool: &dyn Samples,
-        formatter: fn(&[u8], &crate::model::ScalarType, &mut String),
-    ) {
+    pub fn update_values(&mut self, pool: &dyn Samples) {
         if let Some(leaf) = &mut self.leaf {
             if !leaf.enabled {
                 leaf.reset_rate();
@@ -310,11 +294,13 @@ impl TableNode {
                 && sample.version > leaf.last_seen_version
             {
                 leaf.observe(sample);
-                formatter(&sample.bytes, &variable.ext_type, &mut leaf.current_value);
+                variable
+                    .ext_type
+                    .format_le_into(&sample.bytes, &mut leaf.current_value);
             }
         }
         for child in &mut self.children {
-            child.update_values(pool, formatter);
+            child.update_values(pool);
         }
     }
 
@@ -416,6 +402,36 @@ mod tests {
     }
 
     #[test]
+    fn retraced_leaf_accepts_the_first_new_sample() {
+        let mut pool = VariablePool::default();
+        let mut root =
+            TableNode::from_candidate(&leaf("v", 0x20000000), "v".into(), &mut pool, &mut 0)
+                .unwrap();
+        let row = root.leaf.as_ref().unwrap();
+        let (id, b) = (row.variable_id, row.binding_id);
+        let now = Instant::now();
+        let publish = |pool: &VariablePool, byte| {
+            pool.get(id)
+                .unwrap()
+                .latest(b)
+                .unwrap()
+                .store([byte; 8], now)
+        };
+        publish(&pool, 1);
+        publish(&pool, 2);
+        root.update_values(&pool);
+        let before = root.leaf.as_ref().unwrap().last_seen_version;
+        assert_eq!(before, 2);
+        pool.get_mut(id).unwrap().retire_deliveries();
+        assert!(pool.get(id).unwrap().latest(b).unwrap().load().is_none());
+        publish(&pool, 3);
+        root.update_values(&pool);
+        let current = root.leaf.as_ref().unwrap();
+        assert_eq!(current.last_seen_version, before + 1);
+        assert_eq!(current.current_value, "0x03030303 (50529027)");
+    }
+
+    #[test]
     fn leaf_only_consumes_its_own_mailbox_when_enabled() {
         let mut pool = VariablePool::default();
         let mut root = TableNode::from_candidate(
@@ -435,17 +451,15 @@ mod tests {
         let variable = pool.get(row.variable_id).unwrap();
         let latest = variable.latest(row.binding_id).unwrap();
         variable.stream_buffer().unwrap().push((0.0, [99; 8]));
-        let formatter =
-            |raw: &[u8], _: &ScalarType, output: &mut String| *output = raw[0].to_string();
-        root.update_values(&pool, formatter);
+        root.update_values(&pool);
         assert_eq!(root.leaf.as_ref().unwrap().current_value, "--");
         root.leaf.as_mut().unwrap().enabled = false;
-        latest.store([3; 8], Instant::now());
-        root.update_values(&pool, formatter);
+        latest.store(3_u64.to_le_bytes(), Instant::now());
+        root.update_values(&pool);
         assert_eq!(root.leaf.as_ref().unwrap().current_value, "--");
         root.leaf.as_mut().unwrap().enabled = true;
-        root.update_values(&pool, formatter);
-        assert_eq!(root.leaf.as_ref().unwrap().current_value, "3");
+        root.update_values(&pool);
+        assert_eq!(root.leaf.as_ref().unwrap().current_value, "0x00000003 (3)");
     }
 
     #[test]
@@ -466,11 +480,11 @@ mod tests {
             .unwrap();
         let now = Instant::now();
         latest.store([1; 8], now);
-        root.update_values(&pool, |_, _, _| {});
+        root.update_values(&pool);
         for i in 1..=10 {
             latest.store([2; 8], now + Duration::from_millis(i * 100));
         }
-        root.update_values(&pool, |_, _, _| {});
+        root.update_values(&pool);
         assert_eq!(root.leaf.unwrap().measured_hz, Some(10.0));
     }
 
@@ -551,29 +565,26 @@ mod tests {
             TableNode::from_candidate(&candidate, "value".to_owned(), &mut pool, &mut next_id)
                 .unwrap();
         let variable_id = root.leaf.as_ref().unwrap().variable_id;
-        let formatter = |raw: &[u8], _: &ScalarType, output: &mut String| {
-            *output = raw[0].to_string();
-        };
 
         let latest = pool
             .get(variable_id)
             .unwrap()
             .latest(root.leaf.as_ref().unwrap().binding_id)
             .unwrap();
-        latest.store([42; 8], Instant::now());
-        root.update_values(&pool, formatter);
-        assert_eq!(root.leaf.as_ref().unwrap().current_value, "42");
+        latest.store(42_u64.to_le_bytes(), Instant::now());
+        root.update_values(&pool);
+        assert_eq!(root.leaf.as_ref().unwrap().current_value, "0x0000002A (42)");
 
         // Reset clears display without resetting `last_seen_version`; the old
         // snapshot must NOT reappear until a newer write arrives.
         root.reset_values();
         assert_eq!(root.leaf.as_ref().unwrap().current_value, "--");
-        root.update_values(&pool, formatter);
+        root.update_values(&pool);
         assert_eq!(root.leaf.as_ref().unwrap().current_value, "--");
 
-        latest.store([99; 8], Instant::now());
-        root.update_values(&pool, formatter);
-        assert_eq!(root.leaf.as_ref().unwrap().current_value, "99");
+        latest.store(99_u64.to_le_bytes(), Instant::now());
+        root.update_values(&pool);
+        assert_eq!(root.leaf.as_ref().unwrap().current_value, "0x00000063 (99)");
     }
 
     #[test]

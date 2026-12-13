@@ -7,6 +7,7 @@ use super::plugin::*;
 use crate::model::{BindingId, DebugSnapshot, RegisterData, VariablePool};
 pub use bindings::Bindings;
 use bindings::Subscriptions;
+type FrameData = std::collections::HashMap<usize, Vec<(f64, [u8; 8])>>;
 use eframe::egui::{self, Ui};
 use std::sync::atomic::{AtomicU64, Ordering};
 pub use update::UpdateHandler;
@@ -223,10 +224,11 @@ impl PluginHost {
             sink.on_debug_rejected(request_id);
         }
     }
-    pub fn take_dirty(&mut self) -> bool {
+    /// Commit the requested selection and the panel pause mask together.
+    pub fn flush_bindings(&mut self, pool: &mut VariablePool) -> bool {
         let mut dirty = false;
-        for s in &mut self.slots {
-            dirty |= std::mem::take(&mut s.subscriptions.dirty);
+        for slot in &mut self.slots {
+            dirty |= slot.subscriptions.flush(pool, slot.paused);
         }
         dirty
     }
@@ -235,21 +237,16 @@ impl PluginHost {
         for s in self.scheduled() {
             let start = actions.len();
             let view = s.subscriptions.reader(input.pool);
-            let frames = s.subscriptions.frames(input.data);
-            let ctx = || PluginUpdateContext {
-                pool: &view,
-                frame_data: &frames,
-                running: input.running,
-                acquisition_requested: input.requested,
-                connected: input.connected,
-                hardware_busy: input.busy,
-            };
             if s.interfaces.debug
                 && let Some(debug) = s.plugin.debugger()
             {
                 debug.on_debug_snapshot(input.snapshot);
                 if !s.paused {
-                    actions.extend(debug.update(ctx()));
+                    actions.extend(debug.update(DebugUpdate {
+                        acquisition_requested: input.requested,
+                        connected: input.connected,
+                        hardware_busy: input.busy,
+                    }));
                 }
             }
             if s.paused {
@@ -258,7 +255,12 @@ impl PluginHost {
             if s.interfaces.stream
                 && let Some(stream) = s.plugin.streams()
             {
-                actions.extend(stream.update(ctx()));
+                actions.extend(stream.update(StreamUpdate {
+                    pool: &view,
+                    frame_data: &s.subscriptions.frames(input.data),
+                    running: input.running,
+                    acquisition_requested: input.requested,
+                }));
             }
             if s.interfaces.latest
                 && !input.busy
@@ -350,6 +352,13 @@ impl Slot {
     pub fn owns(&self, b: BindingId) -> bool {
         self.subscriptions.owns(b)
     }
+    #[cfg(test)]
+    pub fn binding_ids(&self) -> impl Iterator<Item = BindingId> + '_ {
+        self.subscriptions.binding_ids()
+    }
+    pub fn select_binding(&mut self, b: BindingId, selected: bool) {
+        self.subscriptions.select(b, selected);
+    }
     pub fn unbind(&mut self, b: BindingId) {
         self.subscriptions.remove(b)
     }
@@ -364,10 +373,11 @@ impl Slot {
             return vec![];
         }
         self.paused = !enabled;
+        self.subscriptions.pause_changed();
         let actions = self.plugin.on_enabled_changed(enabled);
         self.stamp(actions)
     }
-    pub(super) fn identify(&self, actions: &mut [PluginAction]) {
+    fn identify(&self, actions: &mut [PluginAction]) {
         for action in actions {
             action.identify(self.key);
         }

@@ -11,8 +11,8 @@ use crate::model::{
 };
 use crate::tr;
 use crate::ui::plugin::{
-    Config, DebugSink, HardwareAccess, Lifecycle, Panel, Plugin, PluginAction, PluginRenderContext,
-    PluginUpdateContext, RestoreBindings, Samples,
+    Config, DebugSink, DebugUpdate, HardwareAccess, Lifecycle, Panel, Plugin, PluginAction,
+    PluginRenderContext, RestoreBindings, Samples,
 };
 
 mod workspace;
@@ -421,19 +421,17 @@ impl DebugSink for DebugPluginState {
             self.variable_edits.clear();
         }
 
-        if old_stop_id != self.snapshot.stop_id
-            || old_selected_frame != self.snapshot.selected_frame
-        {
-            if let Some(source) = self
+        if (old_stop_id != self.snapshot.stop_id
+            || old_selected_frame != self.snapshot.selected_frame)
+            && let Some(source) = self
                 .snapshot
                 .frames
                 .get(self.snapshot.selected_frame)
                 .and_then(|frame| frame.source.clone())
-            {
-                let current_view = self.code_view;
-                self.navigate_to_source(source.path.clone(), source.line, false);
-                self.code_view = current_view;
-            }
+        {
+            let current_view = self.code_view;
+            self.navigate_to_source(source.path.clone(), source.line, false);
+            self.code_view = current_view;
         }
     }
 
@@ -443,7 +441,7 @@ impl DebugSink for DebugPluginState {
         }
     }
 
-    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
+    fn update(&mut self, ctx: DebugUpdate) -> Vec<PluginAction> {
         if self.connected && !ctx.connected {
             self.pending_request_id = None;
             self.pending.clear();

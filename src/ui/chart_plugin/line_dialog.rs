@@ -194,8 +194,8 @@ pub(super) fn color_pick(ui: &mut Ui, id_salt: impl std::hash::Hash, current: &m
 mod tests {
     use eframe::egui;
 
+    use super::super::legend::preset_colors;
     use super::color_pick;
-    use crate::ui::chart_plugin::legend::preset_colors;
 
     #[test]
     fn color_pick_keeps_identical_layout_rect_across_different_selections() {

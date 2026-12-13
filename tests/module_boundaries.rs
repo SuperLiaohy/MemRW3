@@ -186,8 +186,13 @@ fn plugins_are_independent_and_cannot_reach_shared_buffers() {
             }
         }
     }
+    // Concrete modules belong to the composition point. Exposing them in
+    // ui/mod.rs would let callers bypass instance ownership and permissions.
     for layer in [
         "app",
+        "ui/mod.rs",
+        "ui/plugin.rs",
+        "ui/plugin",
         "ui/dock.rs",
         "ui/variable_tree_panel.rs",
         "ui/host.rs",

@@ -7,7 +7,10 @@ use crate::ui::theme;
 use crate::ui::widgets::{TOOLBAR_BUTTON_HEIGHT, left_truncated_label};
 use eframe::egui::{self, RichText, Ui};
 
-pub(crate) fn render_svd_panel(ui: &mut Ui, state: &mut SvdPanelState) -> Vec<PluginAction> {
+pub(in super::super) fn render_svd_panel(
+    ui: &mut Ui,
+    state: &mut SvdPanelState,
+) -> Vec<PluginAction> {
     let mut actions = Vec::new();
     if state.task.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -395,7 +398,7 @@ fn render_register_write(
         if !submit {
             return;
         }
-        let width = match register_width(register.size_bits) {
+        let width = match RegisterWidth::from_bits(register.size_bits) {
             Ok(width) => width,
             Err(error) => {
                 actions.push(PluginAction::toast(ToastLevel::Error, error));

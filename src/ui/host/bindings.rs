@@ -1,5 +1,6 @@
 //! The only UI adapter allowed to see the live variable pool.
 use super::super::plugin::*;
+use super::FrameData;
 use crate::model::{BindingId, LatestSample, SamplingDemand, SamplingRequest, VariablePool};
 use std::collections::{HashMap, HashSet};
 
@@ -10,15 +11,44 @@ impl<'a> Bindings<'a> {
     }
 }
 
+struct Subscription {
+    variable: usize,
+    selected: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Subscriptions {
-    bindings: HashMap<BindingId, usize>,
+    bindings: HashMap<BindingId, Subscription>,
     variables: HashSet<usize>,
-    pub dirty: bool,
+    dirty: bool,
     pub skip: HashMap<usize, usize>,
 }
 
 impl Subscriptions {
+    #[cfg(test)]
+    pub fn binding_ids(&self) -> impl Iterator<Item = BindingId> + '_ {
+        self.bindings.keys().copied()
+    }
+    pub fn pause_changed(&mut self) {
+        self.dirty |= !self.bindings.is_empty();
+    }
+    pub fn select(&mut self, b: BindingId, selected: bool) {
+        if let Some(entry) = self.bindings.get_mut(&b)
+            && entry.selected != selected
+        {
+            entry.selected = selected;
+            self.dirty = true;
+        }
+    }
+    pub fn flush(&mut self, pool: &mut VariablePool, paused: bool) -> bool {
+        if !std::mem::take(&mut self.dirty) {
+            return false;
+        }
+        for (&id, entry) in &self.bindings {
+            pool.set_binding_enabled(id, entry.selected && !paused);
+        }
+        true
+    }
     pub fn ids(&self) -> impl Iterator<Item = usize> + '_ {
         self.variables.iter().copied()
     }
@@ -26,15 +56,22 @@ impl Subscriptions {
         self.bindings.contains_key(&b)
     }
     pub fn remove(&mut self, b: BindingId) {
-        if let Some(v) = self.bindings.remove(&b) {
-            if !self.bindings.values().any(|&id| id == v) {
+        if let Some(Subscription { variable: v, .. }) = self.bindings.remove(&b) {
+            if !self.bindings.values().any(|entry| entry.variable == v) {
                 self.variables.remove(&v);
+                self.skip.remove(&v);
             }
             self.dirty = true;
         }
     }
-    fn insert(&mut self, b: BindingId, id: usize) {
-        self.bindings.insert(b, id);
+    fn insert(&mut self, b: BindingId, id: usize, selected: bool) {
+        self.bindings.insert(
+            b,
+            Subscription {
+                variable: id,
+                selected,
+            },
+        );
         self.variables.insert(id);
         self.dirty = true;
     }
@@ -145,19 +182,15 @@ impl Samples for Writer<'_> {
     }
 }
 impl VariableBinder for Writer<'_> {
-    fn variables(&self) -> &dyn Samples {
-        self
-    }
     fn bind_candidate(
         &mut self,
         candidate: &VariableCandidate,
-        enabled: bool,
         demand: SamplingDemand,
     ) -> (usize, BindingId) {
         let (id, b) = self
             .pool
-            .intern_and_bind(&candidate.to_spec(), enabled, request(demand));
-        self.subs.insert(b, id);
+            .intern_and_bind(&candidate.to_spec(), true, request(demand));
+        self.subs.insert(b, id, true);
         self.added.push(b);
         (id, b)
     }
@@ -171,7 +204,7 @@ impl RestoreBindings for Writer<'_> {
     }
     fn bind(&mut self, id: usize, enabled: bool, demand: SamplingDemand) -> Option<BindingId> {
         let b = self.pool.bind(id, enabled, request(demand))?;
-        self.subs.insert(b, id);
+        self.subs.insert(b, id, enabled);
         Some(b)
     }
 }
@@ -196,16 +229,12 @@ mod tests {
         }
     }
     impl VariableBinder for VariablePool {
-        fn variables(&self) -> &dyn Samples {
-            self
-        }
         fn bind_candidate(
             &mut self,
             candidate: &VariableCandidate,
-            enabled: bool,
             demand: SamplingDemand,
         ) -> (usize, BindingId) {
-            self.intern_and_bind(&candidate.to_spec(), enabled, request(demand))
+            self.intern_and_bind(&candidate.to_spec(), true, request(demand))
         }
     }
     impl RestoreBindings for VariablePool {

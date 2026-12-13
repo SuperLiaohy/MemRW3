@@ -54,14 +54,14 @@ impl NodeEditConfig {
         force_refresh_address: bool,
     ) {
         self.name = model.compute_name(node_id, array_indices);
-        if force_refresh_address || !self.address_overridden {
-            if let Some(addr) = model.compute_address(node_id, array_indices) {
-                self.address = addr;
-                self.address_draft = format!("0x{addr:X}");
-                self.address_valid = true;
-                if force_refresh_address {
-                    self.address_overridden = false;
-                }
+        if (force_refresh_address || !self.address_overridden)
+            && let Some(addr) = model.compute_address(node_id, array_indices)
+        {
+            self.address = addr;
+            self.address_draft = format!("0x{addr:X}");
+            self.address_valid = true;
+            if force_refresh_address {
+                self.address_overridden = false;
             }
         }
     }

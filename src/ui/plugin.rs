@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use eframe::egui::{self, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,8 +6,6 @@ use crate::model::{
     BindingId, DebugCommand, DebugSnapshot, LatestSample, RegisterData, RegisterReadRequest,
     RegisterWriteRequest, SamplingDemand, ScalarType, VariableSpec,
 };
-
-pub type FrameData = HashMap<usize, Vec<(f64, [u8; 8])>>;
 
 #[derive(Debug, Clone)]
 pub struct VariableCandidate {
@@ -38,7 +34,7 @@ impl VariableCandidate {
 
 /// Read capabilities expose metadata and samples, never the shared producer handles.
 pub struct VariableInfo<'a> {
-    pub name: &'a String,
+    pub name: &'a str,
     pub address: u64,
     pub ext_type: ScalarType,
     pub size: u32,
@@ -61,12 +57,10 @@ pub trait RestoreBindings {
     fn bind(&mut self, id: usize, enabled: bool, request: SamplingDemand) -> Option<BindingId>;
 }
 
-pub trait VariableBinder {
-    fn variables(&self) -> &dyn Samples;
+pub trait VariableBinder: Samples {
     fn bind_candidate(
         &mut self,
         candidate: &VariableCandidate,
-        enabled: bool,
         request: SamplingDemand,
     ) -> (usize, BindingId);
 }
@@ -109,10 +103,14 @@ pub struct PluginRenderContext<'a> {
     pub viewport_id: egui::ViewportId,
 }
 
-pub struct PluginUpdateContext<'a> {
+pub struct StreamUpdate<'a> {
     pub pool: &'a dyn Samples,
     pub frame_data: &'a dyn Frames,
     pub running: bool,
+    pub acquisition_requested: bool,
+}
+
+pub struct DebugUpdate {
     pub acquisition_requested: bool,
     pub connected: bool,
     pub hardware_busy: bool,
@@ -189,11 +187,11 @@ pub trait Lifecycle {
 pub trait DebugSink {
     fn on_debug_snapshot(&mut self, snapshot: &DebugSnapshot);
     fn on_debug_rejected(&mut self, request_id: u64);
-    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction>;
+    fn update(&mut self, ctx: DebugUpdate) -> Vec<PluginAction>;
 }
 
 pub trait StreamSink {
-    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction>;
+    fn update(&mut self, ctx: StreamUpdate<'_>) -> Vec<PluginAction>;
 }
 
 pub trait LatestSink {

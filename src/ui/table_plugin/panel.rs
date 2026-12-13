@@ -214,14 +214,7 @@ impl Lifecycle for TablePluginState {
         if !enabled {
             self.svd.clear_in_flight();
         }
-        let mut bindings = Vec::new();
-        for root in &self.roots {
-            root.collect_enabled_bindings(&mut bindings);
-        }
-        bindings
-            .into_iter()
-            .map(|binding_id| PluginAction::set_enabled(binding_id, enabled))
-            .collect()
+        Vec::new()
     }
 
     fn reset_data(&mut self) {
@@ -342,7 +335,7 @@ impl Plugin for TablePluginState {
 impl LatestSink for TablePluginState {
     fn on_latest(&mut self, samples: &dyn Samples) {
         for root in &mut self.roots {
-            root.update_values(samples, format_value_into);
+            root.update_values(samples);
         }
     }
 }
@@ -368,7 +361,7 @@ impl TablePluginState {
         if self
             .roots
             .iter()
-            .any(|root| root.matches_root(&candidate, pool.variables()))
+            .any(|root| root.matches_root(&candidate, pool))
         {
             return Err(tr!(
                 "{} 已添加到 Table",
@@ -951,21 +944,12 @@ fn validate_write(input: &str, ext_type: &ScalarType) -> Result<u64, String> {
     }
 }
 
-fn format_value_into(data: &[u8], ext_type: &ScalarType, output: &mut String) {
-    if data.is_empty() {
-        output.clear();
-        output.push_str("--");
-        return;
-    }
-    ext_type.format_le_into(data, output);
-}
-
 #[cfg(test)]
 mod tests {
     use super::{TableColumns, TablePluginState, validate_write};
     use crate::model::ScalarType;
     use crate::model::{VariablePool, VariableSpec};
-    use crate::ui::plugin::{CompositeTarget, Config, Lifecycle, VariableCandidate};
+    use crate::ui::plugin::{CompositeTarget, Config, VariableCandidate};
 
     #[test]
     fn table_columns_always_preserve_minimum_name_and_fixed_right_columns() {
@@ -993,58 +977,6 @@ mod tests {
         assert_eq!(
             validate_write("0x1234ABCD", &ScalarType::U32),
             Ok(0x1234_ABCD)
-        );
-    }
-
-    #[test]
-    fn pause_disables_only_checked_leaf_bindings_and_resume_restores_them() {
-        let mut pool = VariablePool::default();
-        let mut state = TablePluginState::default();
-        let candidate = VariableCandidate {
-            label: "root".into(),
-            name: "root".into(),
-            address: 0x2000_0000,
-            ext_type: ScalarType::Other,
-            size: 8,
-            children: vec![
-                VariableCandidate {
-                    label: "a".into(),
-                    name: "root.a".into(),
-                    address: 0x2000_0000,
-                    ext_type: ScalarType::U32,
-                    size: 4,
-                    children: Vec::new(),
-                },
-                VariableCandidate {
-                    label: "b".into(),
-                    name: "root.b".into(),
-                    address: 0x2000_0004,
-                    ext_type: ScalarType::U32,
-                    size: 4,
-                    children: Vec::new(),
-                },
-            ],
-        };
-        state
-            .add_composite_candidate("root".into(), candidate, &mut pool)
-            .unwrap();
-        let binding_a = state.roots[0].children[0].leaf.as_ref().unwrap().binding_id;
-        state.roots[0].children[1].leaf.as_mut().unwrap().enabled = false;
-
-        let pause_actions = state.on_enabled_changed(false);
-        assert_eq!(pause_actions.len(), 1);
-        assert!(
-            pause_actions[0]
-                .request::<crate::ui::plugin::SetVariableEnabled>()
-                .is_some_and(|a| a.binding_id == binding_a && !a.enabled)
-        );
-
-        let resume_actions = state.on_enabled_changed(true);
-        assert_eq!(resume_actions.len(), 1);
-        assert!(
-            resume_actions[0]
-                .request::<crate::ui::plugin::SetVariableEnabled>()
-                .is_some_and(|a| a.binding_id == binding_a && a.enabled)
         );
     }
 

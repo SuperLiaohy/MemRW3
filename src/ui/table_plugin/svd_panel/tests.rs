@@ -2,13 +2,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use super::super::svd::{SvdAccess, SvdPeripheral, SvdRegister, SvdTree};
 use crate::model::{RegisterData, RegisterWidth};
-use crate::ui::table_plugin::svd::{SvdAccess, SvdPeripheral, SvdRegister, SvdTree};
 
 use super::{
     DEFAULT_REGISTER_HZ, SvdPanelState, extract_field_value, parse_register_value,
     peripheral_matches, register_is_readable, register_is_writable, register_matches,
-    register_runtimes, register_width,
+    register_runtimes,
 };
 
 fn register(name: &str, address: u64, access: Option<SvdAccess>) -> SvdRegister {
@@ -83,11 +83,11 @@ fn register_access_controls_read_and_write_capabilities() {
 
 #[test]
 fn register_sizes_and_write_values_are_range_checked() {
-    assert_eq!(register_width(Some(1)), Ok(RegisterWidth::B1));
-    assert_eq!(register_width(Some(16)), Ok(RegisterWidth::B2));
-    assert_eq!(register_width(Some(24)), Ok(RegisterWidth::B4));
-    assert_eq!(register_width(Some(64)), Ok(RegisterWidth::B8));
-    assert!(register_width(Some(65)).is_err());
+    assert_eq!(RegisterWidth::from_bits(Some(1)), Ok(RegisterWidth::B1));
+    assert_eq!(RegisterWidth::from_bits(Some(16)), Ok(RegisterWidth::B2));
+    assert_eq!(RegisterWidth::from_bits(Some(24)), Ok(RegisterWidth::B4));
+    assert_eq!(RegisterWidth::from_bits(Some(64)), Ok(RegisterWidth::B8));
+    assert!(RegisterWidth::from_bits(Some(65)).is_err());
 
     assert_eq!(parse_register_value("0xFE", RegisterWidth::B1), Ok(0xFE));
     assert_eq!(parse_register_value("254", RegisterWidth::B1), Ok(254));

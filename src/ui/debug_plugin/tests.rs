@@ -18,9 +18,7 @@ use crate::model::{
     HaltReason, InlineDisassemblyResponse, InstructionView, SourceLocationView,
     SourcePathMappingRule, TargetIsa,
 };
-use crate::ui::plugin::{
-    Config, DebugSink, FrameData, Lifecycle, Panel, PluginRenderContext, PluginUpdateContext,
-};
+use crate::ui::plugin::{Config, DebugSink, DebugUpdate, Lifecycle, Panel, PluginRenderContext};
 
 #[test]
 fn formats_source_and_instruction_breakpoints() {
@@ -135,8 +133,6 @@ fn local_rejection_unlocks_only_the_matching_pending_command() {
 #[test]
 fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() {
     let mut plugin = super::DebugPluginState::default();
-    let pool = VariablePool::default();
-    let frame_data = FrameData::default();
 
     let req_id = plugin.enqueue_command(DebugCommand::Step(crate::model::StepKind::Over));
     assert!(plugin.is_command_pending());
@@ -149,11 +145,7 @@ fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() 
         ..Default::default()
     };
     plugin.on_debug_snapshot(&poll_snapshot);
-    plugin.update(PluginUpdateContext {
-        pool: &pool,
-        frame_data: &frame_data,
-
-        running: false,
+    plugin.update(DebugUpdate {
         acquisition_requested: true,
         connected: true,
         hardware_busy: false,
@@ -168,11 +160,7 @@ fn command_pending_ignores_background_polls_and_clears_on_matching_request_id() 
         ..Default::default()
     };
     plugin.on_debug_snapshot(&done_snapshot);
-    plugin.update(PluginUpdateContext {
-        pool: &pool,
-        frame_data: &frame_data,
-
-        running: false,
+    plugin.update(DebugUpdate {
         acquisition_requested: true,
         connected: true,
         hardware_busy: false,
@@ -324,8 +312,6 @@ fn a_new_stop_centers_the_program_counter_in_assembly() {
         code_view: CodeView::Assembly,
         ..Default::default()
     };
-    let pool = VariablePool::default();
-    let frame_data = FrameData::default();
 
     let snapshot = crate::model::DebugSnapshot {
         revision: 1,
@@ -345,11 +331,7 @@ fn a_new_stop_centers_the_program_counter_in_assembly() {
         ..Default::default()
     };
     plugin.on_debug_snapshot(&snapshot);
-    plugin.update(PluginUpdateContext {
-        pool: &pool,
-        frame_data: &frame_data,
-
-        running: false,
+    plugin.update(DebugUpdate {
         acquisition_requested: true,
         connected: true,
         hardware_busy: false,
@@ -508,8 +490,6 @@ fn disabling_debug_plugin_requests_debug_stop_without_auto_restart() {
 #[test]
 fn a_stale_active_snapshot_never_queues_a_deferred_stop() {
     let mut plugin = super::DebugPluginState::default();
-    let pool = VariablePool::default();
-    let frame_data = FrameData::default();
 
     let snapshot = crate::model::DebugSnapshot {
         revision: 1,
@@ -520,11 +500,7 @@ fn a_stale_active_snapshot_never_queues_a_deferred_stop() {
     assert!(plugin.on_acquisition_stopped().is_empty());
     assert!(!plugin.is_command_pending());
     plugin.on_debug_snapshot(&snapshot);
-    let actions = plugin.update(PluginUpdateContext {
-        pool: &pool,
-        frame_data: &frame_data,
-
-        running: false,
+    let actions = plugin.update(DebugUpdate {
         acquisition_requested: false,
         connected: true,
         hardware_busy: true,
@@ -532,11 +508,7 @@ fn a_stale_active_snapshot_never_queues_a_deferred_stop() {
     assert!(actions.is_empty());
 
     plugin.on_debug_snapshot(&snapshot);
-    let repeated = plugin.update(PluginUpdateContext {
-        pool: &pool,
-        frame_data: &frame_data,
-
-        running: false,
+    let repeated = plugin.update(DebugUpdate {
         acquisition_requested: false,
         connected: true,
         hardware_busy: false,

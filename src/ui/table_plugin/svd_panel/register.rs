@@ -91,16 +91,8 @@ pub(super) fn register_is_writable(register: &SvdRegister) -> bool {
 
 use crate::model::RegisterWidth;
 
-pub(super) fn register_width(size_bits: Option<u32>) -> Result<RegisterWidth, String> {
-    RegisterWidth::from_bits(size_bits)
-}
-
 pub(super) fn register_interval(read_hz: u32) -> Duration {
     Duration::from_secs_f64(1.0 / f64::from(read_hz.clamp(MIN_REGISTER_HZ, MAX_REGISTER_HZ)))
-}
-
-pub(super) fn min_duration(current: Option<Duration>, candidate: Duration) -> Option<Duration> {
-    Some(current.map_or(candidate, |current| current.min(candidate)))
 }
 
 pub(super) fn register_value_text(runtime: &RegisterRuntime) -> String {

@@ -135,6 +135,17 @@ impl LatestValue {
         }
     }
 
+    /// Replacing a producer must not reset the consumer's version clock.
+    /// An odd sequence still denotes the previous completed publication.
+    fn replacement(&self) -> Self {
+        let published = self.sequence.load(Ordering::Acquire) >> 1;
+        Self {
+            sequence: AtomicU64::new(published << 1),
+            cleared_before: AtomicU64::new(published),
+            ..Default::default()
+        }
+    }
+
     /// Hide all previously published values without racing against the single
     /// producer's seqlock counter. Any sample published after this call remains
     /// visible.
@@ -201,7 +212,7 @@ impl PooledVariable {
         self.sync_stream_buffer();
         for b in &mut self.bindings {
             if let DeliveryMode::Latest(value) = &mut b.request.delivery {
-                *value = Arc::default();
+                *value = Arc::new(value.replacement());
             }
         }
     }

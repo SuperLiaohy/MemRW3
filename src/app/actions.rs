@@ -43,7 +43,10 @@ impl MemRW3App {
         for action in actions {
             action.dispatch(&mut batch);
         }
-        batch.dirty |= batch.app.plugins.take_dirty();
+        batch.dirty |= batch
+            .app
+            .plugins
+            .flush_bindings(&mut batch.app.session.pool);
         if batch.dirty && !batch.app.service.defer_plan() {
             batch.app.rebuild_slots();
         }
@@ -188,12 +191,8 @@ impl BindingPort for Dispatch<'_> {
         }
     }
     fn set_enabled(&mut self, key: PluginKey, r: SetVariableEnabled) {
-        if self.owns(key, r.binding_id) {
-            self.dirty |= self
-                .app
-                .session
-                .pool
-                .set_binding_enabled(r.binding_id, r.enabled);
+        if let Some(slot) = self.slot(key) {
+            slot.select_binding(r.binding_id, r.enabled);
         }
     }
     fn set_rate(&mut self, key: PluginKey, r: SetPeriodicRate) {
@@ -335,10 +334,13 @@ mod tests {
         assert_eq!(app.session.pool.iter().count(), 1);
         assert_eq!(demand(&app), Some(SamplingDemand::FullSpeed));
         let actions = app.plugins.by_id("table").unwrap().set_enabled(false);
-        let binding_id = actions[0]
-            .request::<SetVariableEnabled>()
+        let binding_id = app
+            .plugins
+            .by_id("table")
             .unwrap()
-            .binding_id;
+            .binding_ids()
+            .next()
+            .unwrap();
         app.handle_plugin_actions(actions);
         let actions = app
             .plugins
@@ -354,10 +356,13 @@ mod tests {
         assert_eq!(demand(&app), Some(SamplingDemand::FullSpeed));
 
         let actions = app.plugins.by_id("chart").unwrap().set_enabled(false);
-        let chart_id = actions[0]
-            .request::<SetVariableEnabled>()
+        let chart_id = app
+            .plugins
+            .by_id("chart")
             .unwrap()
-            .binding_id;
+            .binding_ids()
+            .next()
+            .unwrap();
         app.handle_plugin_actions(actions);
         assert_eq!(demand(&app), rate(25));
         let actions = app
@@ -448,8 +453,7 @@ mod tests {
                 &mut Bindings::new(&mut app.session.pool),
             )
             .unwrap();
-        let pause = table.set_enabled(false);
-        let id = pause[0].request::<SetVariableEnabled>().unwrap().binding_id;
+        let id = table.binding_ids().next().unwrap();
         let foreign = app.plugins.by_id("chart").unwrap().stamp(vec![
             PluginAction::remove(id),
             PluginAction::write_variable(id, 3),

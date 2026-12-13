@@ -52,7 +52,7 @@ impl<const N: usize> ScalarTarget for Monitor<N> {
         v: VariableCandidate,
         p: &mut dyn VariableBinder,
     ) -> Result<bool, String> {
-        let (id, _) = p.bind_candidate(&v, true, SamplingDemand::FullSpeed);
+        let (id, _) = p.bind_candidate(&v, SamplingDemand::FullSpeed);
         if v.name == "bad" {
             return Err("rollback".into());
         }
@@ -61,7 +61,7 @@ impl<const N: usize> ScalarTarget for Monitor<N> {
     }
 }
 impl<const N: usize> StreamSink for Monitor<N> {
-    fn update(&mut self, c: PluginUpdateContext<'_>) -> Vec<PluginAction> {
+    fn update(&mut self, c: StreamUpdate<'_>) -> Vec<PluginAction> {
         if let Some(id) = self.variable
             && c.running
         {
@@ -151,7 +151,12 @@ fn duplicate_ids_debug_seats_and_missing_interfaces_are_rejected() {
     });
     assert!(r.instantiate().is_err());
     let mut r = registry();
-    r.debug::<crate::ui::debug_plugin::DebugPluginState>();
+    let existing = r.factories.iter().find(|f| f.debug).unwrap();
+    r.factories.push(Factory {
+        create: existing.create,
+        grants: existing.grants,
+        debug: true,
+    });
     assert!(r.instantiate().is_err());
     assert!(PluginRegistry::default().instantiate().is_err());
 }
@@ -188,12 +193,46 @@ fn registered_scalar_streams_share_one_variable_across_config_restore() {
         let slot = restored.by_id(id).unwrap();
         slot.load_config(payload, &mut new_pool).unwrap();
         assert_eq!(&slot.save_config(&new_pool), payload);
-        assert!(!slot.set_enabled(false).is_empty());
+    }
+    for (id, _) in &payloads {
+        let slot = restored.by_id(id).unwrap();
+        slot.set_enabled(false);
         assert!(slot.paused());
-        assert!(!slot.set_enabled(true).is_empty());
+        restored.flush_bindings(&mut new_pool);
+        assert_eq!(
+            new_pool.get(0).unwrap().stream_readers(),
+            payloads.len() - 1
+        );
+        restored.by_id(id).unwrap().set_enabled(true);
+        restored.flush_bindings(&mut new_pool);
     }
     assert_eq!(
         new_pool.iter().next().unwrap().stream_readers(),
         payloads.len()
     );
+}
+
+#[test]
+fn pause_restores_only_selected_bindings_without_changing_user_selection() {
+    let mut host = registry().instantiate().unwrap();
+    let mut pool = VariablePool::default();
+    let table = host.by_id("table").unwrap();
+    for name in ["a", "b"] {
+        table
+            .quick_add_scalar(candidate(name), &mut Bindings::new(&mut pool))
+            .unwrap();
+    }
+    let first = table
+        .binding_ids()
+        .find(|id| pool.binding_var_id(*id) == Some(0))
+        .unwrap();
+    table.select_binding(first, false);
+    table.set_enabled(false);
+    assert!(host.flush_bindings(&mut pool));
+    assert!(pool.iter().all(|v| v.effective_demand().is_none()));
+    host.by_id("table").unwrap().set_enabled(true);
+    assert!(host.flush_bindings(&mut pool));
+    assert!(pool.get(0).unwrap().effective_demand().is_none());
+    assert!(pool.get(1).unwrap().effective_demand().is_some());
+    assert!(!host.flush_bindings(&mut pool));
 }

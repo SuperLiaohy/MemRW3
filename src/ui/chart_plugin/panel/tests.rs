@@ -5,6 +5,7 @@ use eframe::egui;
 use crate::model::{SamplingRequest, ScalarType, VariablePool, VariableSpec};
 use crate::ui::plugin::{Config, Lifecycle, ToastLevel};
 
+use super::super::legend::{ChartLegend, DEFAULT_FFT_LINE_WIDTH, DEFAULT_TD_LINE_WIDTH, LegendId};
 use super::data::{
     csv_escape, sparse_visible_points, update_chart_data, visible_history_bounds, write_log_frame,
     y_axis_decimals, y_axis_fmt,
@@ -18,9 +19,11 @@ use super::td_view::{
     legend_overlay_layout, render_chart,
 };
 use super::{ChartPluginState, FFT_TOGGLE_BUTTON_SIZE, FftScrollMode, ZOOM_MODE_BUTTON_SIZE};
-use crate::ui::chart_plugin::legend::{
-    ChartLegend, DEFAULT_FFT_LINE_WIDTH, DEFAULT_TD_LINE_WIDTH, LegendId,
-};
+
+fn stream_binding(pool: &mut VariablePool, id: usize) -> crate::model::BindingId {
+    pool.bind(id, true, SamplingRequest::FULL_SPEED_STREAM)
+        .unwrap()
+}
 
 fn add_u8(pool: &mut VariablePool, name: &str, address: u64) -> usize {
     pool.add(&VariableSpec {
@@ -37,8 +40,8 @@ fn log_writer_merges_fifo_batches_without_timestamp_scratch() {
     let first_id = add_u8(&mut pool, "first", 0x1000);
     let second_id = add_u8(&mut pool, "second", 0x1001);
     let legends = vec![
-        ChartLegend::new(LegendId(1), first_id, "first".to_owned()),
-        ChartLegend::new(LegendId(2), second_id, "second".to_owned()),
+        ChartLegend::fixture(LegendId(1), first_id, "first".to_owned()),
+        ChartLegend::fixture(LegendId(2), second_id, "second".to_owned()),
     ];
     let mut frame_data = HashMap::new();
     frame_data.insert(first_id, vec![(1.0, [1; 8]), (2.0, [2; 8])]);
@@ -60,11 +63,11 @@ fn log_writer_merges_fifo_batches_without_timestamp_scratch() {
 
 #[test]
 fn hidden_curves_do_not_affect_view_bounds() {
-    let mut visible = ChartLegend::new(LegendId(1), 0, "visible".to_owned());
+    let mut visible = ChartLegend::fixture(LegendId(1), 0, "visible".to_owned());
     visible.push_prepared(1.0, -2.0);
     visible.push_prepared(3.0, 4.0);
 
-    let mut hidden = ChartLegend::new(LegendId(2), 1, "hidden".to_owned());
+    let mut hidden = ChartLegend::fixture(LegendId(2), 1, "hidden".to_owned());
     hidden.push_prepared(-100.0, -1000.0);
     hidden.push_prepared(100.0, 1000.0);
     hidden.visible = false;
@@ -77,7 +80,7 @@ fn hidden_curves_do_not_affect_view_bounds() {
 
 #[test]
 fn point_markers_use_only_points_inside_the_current_plot_view() {
-    let mut legend = ChartLegend::new(LegendId(1), 0, "visible".to_owned());
+    let mut legend = ChartLegend::fixture(LegendId(1), 0, "visible".to_owned());
     for value in 0..10 {
         legend.push_prepared(value as f64, value as f64);
     }
@@ -111,7 +114,12 @@ fn chart_config_v2_roundtrips_pool_indices_and_rejects_legacy_array() {
         sparse_point_threshold: 17,
         ..Default::default()
     };
-    state.add_legend(kept_id, None, &pool, "Kept".into(), egui::Color32::GREEN);
+    state.add_legend(
+        kept_id,
+        stream_binding(&mut pool, kept_id),
+        "Kept".into(),
+        egui::Color32::GREEN,
+    );
     let payload = state.save_config(&pool);
 
     let mut restored_pool = VariablePool::default();
@@ -155,8 +163,7 @@ fn ingests_samples_without_rendering_the_chart() {
     let mut state = ChartPluginState::default();
     state.add_legend(
         variable_id,
-        None,
-        &pool,
+        stream_binding(&mut pool, variable_id),
         "value".to_owned(),
         egui::Color32::WHITE,
     );
@@ -192,8 +199,7 @@ fn resetting_data_starts_with_an_empty_time_epoch() {
     let mut state = ChartPluginState::default();
     state.add_legend(
         variable_id,
-        None,
-        &pool,
+        stream_binding(&mut pool, variable_id),
         "value".to_owned(),
         egui::Color32::WHITE,
     );
@@ -365,7 +371,7 @@ fn legend_overlay_scrolls_without_zooming_plot_and_supports_row_clicks() {
     let ctx = egui::Context::default();
     let mut state = ChartPluginState::default();
     for i in 0..(LEGEND_MAX_VISIBLE_ROWS + 5) {
-        let mut legend = ChartLegend::new(
+        let mut legend = ChartLegend::fixture(
             LegendId((i + 1) as u64),
             i,
             format!("channel_{i}_very_long_signal_name"),
@@ -461,7 +467,7 @@ fn legend_overlay_scrolls_without_zooming_plot_and_supports_row_clicks() {
     let mut click_state = ChartPluginState::default();
     click_state
         .legends
-        .push(ChartLegend::new(LegendId(1), 0, "alpha".to_owned()));
+        .push(ChartLegend::fixture(LegendId(1), 0, "alpha".to_owned()));
     let plot_rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(400.0, 300.0));
     let expected_layout = legend_overlay_layout(plot_rect, 1).unwrap();
     let first_row_center = egui::pos2(
@@ -553,12 +559,18 @@ fn legend_id_survives_deleting_earlier_legends() {
     let a = add_u8(&mut pool, "a", 0x1000);
     let b = add_u8(&mut pool, "b", 0x1001);
     let mut state = ChartPluginState::default();
-    let id_a = state
-        .add_legend(a, None, &pool, "a".into(), egui::Color32::RED)
-        .unwrap();
-    let id_b = state
-        .add_legend(b, None, &pool, "b".into(), egui::Color32::BLUE)
-        .unwrap();
+    let id_a = state.add_legend(
+        a,
+        stream_binding(&mut pool, a),
+        "a".into(),
+        egui::Color32::RED,
+    );
+    let id_b = state.add_legend(
+        b,
+        stream_binding(&mut pool, b),
+        "b".into(),
+        egui::Color32::BLUE,
+    );
     state.editing_legend = Some(id_b);
     state.show_line_dialog = true;
 
@@ -606,7 +618,7 @@ fn failing_csv_creation_reports_once_and_clears_pending() {
 }
 
 #[test]
-fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
+fn pause_flushes_csv_and_resets_history_if_timer_restarts() {
     let mut pool = VariablePool::default();
     let (var_id, binding_id) = pool.intern_and_bind(
         &VariableSpec {
@@ -621,8 +633,7 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
     let mut state = ChartPluginState::default();
     state.add_legend(
         var_id,
-        Some(binding_id),
-        &pool,
+        binding_id,
         "sig, \"1\"".into(),
         egui::Color32::WHITE,
     );
@@ -643,14 +654,9 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
     assert!(state.is_logging());
     assert_eq!(state.legends[0].data_history.len(), 2);
 
-    // Pausing disables stream bindings and flushes/closes the CSV safely.
-    let pause_actions = state.on_enabled_changed(false);
+    // Pausing seals this recording even if no more frames are delivered.
+    assert!(state.on_enabled_changed(false).is_empty());
     assert!(!state.is_logging());
-    assert!(pause_actions.iter().any(|action| {
-        action
-            .request::<crate::ui::plugin::SetVariableEnabled>()
-            .is_some_and(|a| a.binding_id == binding_id && !a.enabled)
-    }));
     let report = await_log(&mut state, false);
     assert!(!report.failed);
     assert!(report.actions.iter().any(|action| {
@@ -663,13 +669,8 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
     assert!(csv_contents.starts_with("timestamp,\"sig, \"\"1\"\"\"\n"));
     assert!(csv_contents.contains("10.000000,5.000000\n"));
 
-    // Resuming re-enables stream bindings; if timestamps restarted at 0.0, stale points clear.
-    let resume_actions = state.on_enabled_changed(true);
-    assert!(resume_actions.iter().any(|action| {
-        action
-            .request::<crate::ui::plugin::SetVariableEnabled>()
-            .is_some_and(|a| a.binding_id == binding_id && a.enabled)
-    }));
+    // A restarted timer must not leave an old timeline in the plot.
+    assert!(state.on_enabled_changed(true).is_empty());
 
     let mut restarted_frame = HashMap::new();
     restarted_frame.insert(var_id, vec![(0.0, [1; 8]), (0.5, [2; 8])]);
@@ -696,7 +697,7 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
 
 #[test]
 fn visible_history_bounds_ignores_non_finite_points() {
-    let mut legend = ChartLegend::new(LegendId(1), 0, "sig".into());
+    let mut legend = ChartLegend::fixture(LegendId(1), 0, "sig".into());
     legend.push_prepared(0.0, f64::NAN);
     legend.push_prepared(1.0, 2.0);
     legend.push_prepared(3.0, f64::INFINITY);
@@ -746,12 +747,18 @@ fn line_width_defaults_per_curve_override_and_config_v2_roundtrip() {
 
     let mut state = ChartPluginState::default();
     assert!((state.line_width - DEFAULT_TD_LINE_WIDTH).abs() < 1e-5);
-    let id_a = state
-        .add_legend(var_a, None, &pool, "A".into(), egui::Color32::RED)
-        .unwrap();
-    let id_b = state
-        .add_legend(var_b, None, &pool, "B".into(), egui::Color32::BLUE)
-        .unwrap();
+    let id_a = state.add_legend(
+        var_a,
+        stream_binding(&mut pool, var_a),
+        "A".into(),
+        egui::Color32::RED,
+    );
+    let id_b = state.add_legend(
+        var_b,
+        stream_binding(&mut pool, var_b),
+        "B".into(),
+        egui::Color32::BLUE,
+    );
     assert!(
         (state
             .legend_by_id(id_a)
@@ -831,7 +838,7 @@ fn collapsed_legend_keeps_full_width_and_collapses_height_in_place() {
     };
     state
         .legends
-        .push(ChartLegend::new(LegendId(1), 0, "sig".to_owned()));
+        .push(ChartLegend::fixture(LegendId(1), 0, "sig".to_owned()));
     let plot_rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(400.0, 300.0));
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
 
@@ -879,9 +886,24 @@ fn clear_history_resets_fft_cache_and_deduplicates_variable_ids() {
     let var_a = add_u8(&mut pool, "a", 0x2000_0000);
     let var_b = add_u8(&mut pool, "b", 0x2000_0004);
     let mut state = ChartPluginState::default();
-    state.add_legend(var_b, None, &pool, "B".into(), egui::Color32::BLUE);
-    state.add_legend(var_a, None, &pool, "A1".into(), egui::Color32::RED);
-    state.add_legend(var_a, None, &pool, "A2".into(), egui::Color32::GREEN);
+    state.add_legend(
+        var_b,
+        stream_binding(&mut pool, var_b),
+        "B".into(),
+        egui::Color32::BLUE,
+    );
+    state.add_legend(
+        var_a,
+        stream_binding(&mut pool, var_a),
+        "A1".into(),
+        egui::Color32::RED,
+    );
+    state.add_legend(
+        var_a,
+        stream_binding(&mut pool, var_a),
+        "A2".into(),
+        egui::Color32::GREEN,
+    );
     for i in 0..16 {
         state.legends[0].push_prepared(i as f64 * 0.01, (i as f64).sin());
     }

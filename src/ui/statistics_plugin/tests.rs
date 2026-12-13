@@ -118,5 +118,4 @@ fn rejects_duplicate_variables_and_invalid_indices_without_new_subscriptions() {
     p.rows[0].stats.push(42.);
     p.reset_data();
     assert_eq!(p.rows[0].stats.count, 0);
-    assert_eq!(p.on_enabled_changed(false).len(), 1);
 }

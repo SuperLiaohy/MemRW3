@@ -643,11 +643,8 @@ pub(super) fn legend_overlay(
         scroll_area = scroll_area.vertical_scroll_offset(0.0);
     }
 
-    #[cfg_attr(not(test), allow(unused_assignments, unused_variables))]
-    let mut row_width = layout.inner_rect.width();
-    #[cfg_attr(not(test), allow(unused_variables))]
-    let scroll_output = scroll_area.show(&mut content_ui, |ui| {
-        row_width = ui.available_width().max(0.0);
+    let _scroll_output = scroll_area.show(&mut content_ui, |ui| {
+        let row_width = ui.available_width().max(0.0);
         for legend in &state.legends {
             let (_, row_rect) = ui.allocate_space(egui::vec2(row_width, LEGEND_ROW_HEIGHT));
             if !ui.is_rect_visible(row_rect) {
@@ -756,6 +753,7 @@ pub(super) fn legend_overlay(
                 );
             }
         }
+        row_width
     });
 
     if let Some(id) = toggle
@@ -772,10 +770,10 @@ pub(super) fn legend_overlay(
         #[cfg(test)]
         inner_rect: layout.inner_rect,
         #[cfg(test)]
-        row_width,
+        row_width: _scroll_output.inner,
         #[cfg(test)]
-        content_size: scroll_output.content_size,
+        content_size: _scroll_output.content_size,
         #[cfg(test)]
-        scroll_offset_y: scroll_output.state.offset.y,
+        scroll_offset_y: _scroll_output.state.offset.y,
     })
 }

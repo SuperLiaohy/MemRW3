@@ -63,8 +63,8 @@ impl ScalarTarget for StatisticsPlugin {
             return Err(tr!("请选择可读标量", "Select a readable scalar").into());
         }
         if self.rows.iter().any(|r| {
-            pool.variables().get(r.variable).is_some_and(|v| {
-                v.name == &candidate.name
+            pool.get(r.variable).is_some_and(|v| {
+                v.name == candidate.name
                     && v.address == candidate.address
                     && v.ext_type == candidate.ext_type
                     && v.size == candidate.size
@@ -72,7 +72,7 @@ impl ScalarTarget for StatisticsPlugin {
         }) {
             return Err(tr!("该变量已在统计列表中", "This variable is already listed").into());
         }
-        let (variable, binding) = pool.bind_candidate(&candidate, true, SamplingDemand::FullSpeed);
+        let (variable, binding) = pool.bind_candidate(&candidate, SamplingDemand::FullSpeed);
         self.rows.push(Row {
             variable,
             binding,
@@ -97,7 +97,7 @@ impl ScalarTarget for StatisticsPlugin {
     }
 }
 impl StreamSink for StatisticsPlugin {
-    fn update(&mut self, ctx: PluginUpdateContext<'_>) -> Vec<PluginAction> {
+    fn update(&mut self, ctx: StreamUpdate<'_>) -> Vec<PluginAction> {
         if ctx.running {
             for row in &mut self.rows {
                 if let Some(samples) = ctx.frame_data.get(&row.variable)
@@ -117,12 +117,6 @@ impl Lifecycle for StatisticsPlugin {
         for r in &mut self.rows {
             r.stats = Summary::default();
         }
-    }
-    fn on_enabled_changed(&mut self, enabled: bool) -> Vec<PluginAction> {
-        self.rows
-            .iter()
-            .map(|r| PluginAction::set_enabled(r.binding, enabled))
-            .collect()
     }
 }
 fn number(x: f64) -> String {

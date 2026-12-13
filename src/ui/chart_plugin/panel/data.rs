@@ -77,7 +77,7 @@ pub(super) fn update_chart_data(
                     };
                     let skip = legend.prepare_batch(data.len());
                     for (timestamp, raw) in data.iter().skip(skip) {
-                        let value = decode_value_f64(raw, &variable.ext_type);
+                        let value = variable.ext_type.decode_le_f64(raw);
                         legend.push_prepared(*timestamp, value);
                     }
                 }
@@ -141,7 +141,7 @@ pub(super) fn write_log_frame(
                 if same_timestamp {
                     positions[index] += 1;
                     if let Some(var) = pool.get(legend.variable_id) {
-                        let value = decode_value_f64(raw, &var.ext_type);
+                        let value = var.ext_type.decode_le_f64(raw);
                         write!(writer, ",{value:.6}")?;
                         continue;
                     }
@@ -309,10 +309,6 @@ pub(super) fn nearest_mag(points: &[egui_plot::PlotPoint], target: f64) -> f64 {
     } else {
         points[idx].y
     }
-}
-
-pub(super) fn decode_value_f64(data: &[u8], ext_type: &crate::model::ScalarType) -> f64 {
-    ext_type.decode_le_f64(data)
 }
 
 pub(super) fn find_point_at(

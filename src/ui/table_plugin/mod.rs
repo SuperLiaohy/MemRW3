@@ -3,4 +3,4 @@ mod svd;
 mod svd_panel;
 mod tree;
 
-pub use panel::*;
+pub(super) use panel::TablePluginState;

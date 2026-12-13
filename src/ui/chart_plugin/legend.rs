@@ -16,7 +16,7 @@ pub struct ChartLegend {
     pub id: LegendId,
     pub fft_cache: super::fft::FftCache,
     pub variable_id: usize,
-    pub binding_id: Option<BindingId>,
+    pub binding_id: BindingId,
     pub curve_name: String,
     pub color: Color32,
     pub line_width: Option<f32>,
@@ -28,12 +28,17 @@ pub struct ChartLegend {
 }
 
 impl ChartLegend {
-    pub fn new(id: LegendId, variable_id: usize, curve_name: String) -> Self {
+    pub fn new(
+        id: LegendId,
+        variable_id: usize,
+        binding_id: BindingId,
+        curve_name: String,
+    ) -> Self {
         Self {
             id,
             fft_cache: super::fft::FftCache::default(),
             variable_id,
-            binding_id: None,
+            binding_id,
             curve_name,
             color: default_color(variable_id),
             line_width: None,
@@ -57,17 +62,6 @@ impl ChartLegend {
     pub fn effective_fft_width(&self, global_width: f32) -> f32 {
         let scale = DEFAULT_FFT_LINE_WIDTH / DEFAULT_TD_LINE_WIDTH;
         (self.effective_td_width(global_width) * scale).clamp(MIN_LINE_WIDTH, MAX_LINE_WIDTH)
-    }
-
-    pub fn with_binding(
-        id: LegendId,
-        variable_id: usize,
-        binding_id: BindingId,
-        curve_name: String,
-    ) -> Self {
-        let mut legend = Self::new(id, variable_id, curve_name);
-        legend.binding_id = Some(binding_id);
-        legend
     }
 
     pub fn clear_history(&mut self) {
@@ -166,9 +160,26 @@ mod tests {
 
     use super::{ChartLegend, LegendId};
 
+    impl ChartLegend {
+        pub fn fixture(id: LegendId, variable_id: usize, curve_name: String) -> Self {
+            use crate::model::{SamplingRequest, ScalarType, VariablePool, VariableSpec};
+            let (_, binding) = VariablePool::default().intern_and_bind(
+                &VariableSpec {
+                    name: curve_name.clone(),
+                    address: 0,
+                    scalar_type: ScalarType::U8,
+                    size: 1,
+                },
+                false,
+                SamplingRequest::FULL_SPEED_STREAM,
+            );
+            Self::new(id, variable_id, binding, curve_name)
+        }
+    }
+
     #[test]
     fn prepares_space_for_a_batch_once() {
-        let mut legend = ChartLegend::new(LegendId(1), 0, "test".to_owned());
+        let mut legend = ChartLegend::fixture(LegendId(1), 0, "test".to_owned());
         legend.buffer_size = 4;
         legend.data_history.extend(
             [(1.0, 1.0), (2.0, 2.0), (3.0, 3.0)].map(|(x, y)| egui_plot::PlotPoint::new(x, y)),
@@ -190,7 +201,7 @@ mod tests {
 
     #[test]
     fn skips_samples_that_cannot_fit() {
-        let mut legend = ChartLegend::new(LegendId(1), 0, "test".to_owned());
+        let mut legend = ChartLegend::fixture(LegendId(1), 0, "test".to_owned());
         legend.buffer_size = 2;
         legend
             .data_history
@@ -212,7 +223,7 @@ mod tests {
 
     #[test]
     fn bridges_wrapped_plot_slices() {
-        let mut legend = ChartLegend::new(LegendId(1), 0, "test".to_owned());
+        let mut legend = ChartLegend::fixture(LegendId(1), 0, "test".to_owned());
         legend.buffer_size = 4;
         legend.data_history = VecDeque::with_capacity(4);
         for value in 0..4 {
@@ -233,7 +244,7 @@ mod tests {
 
     #[test]
     fn resize_buffer_preserves_existing_history_and_trims_only_when_shrinking() {
-        let mut legend = ChartLegend::new(LegendId(1), 0, "test".to_owned());
+        let mut legend = ChartLegend::fixture(LegendId(1), 0, "test".to_owned());
         legend.buffer_size = 5;
         for i in 0..5 {
             legend.push_prepared(i as f64, i as f64 * 2.0);

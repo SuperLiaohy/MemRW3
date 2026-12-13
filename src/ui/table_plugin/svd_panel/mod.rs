@@ -7,7 +7,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use super::svd::{SvdTree, load_svd};
-use crate::model::{RegisterData, RegisterReadRequest};
+use crate::model::{RegisterData, RegisterReadRequest, RegisterWidth};
 use crate::tr;
 use crate::ui::plugin::PluginAction;
 
@@ -19,7 +19,7 @@ mod tests;
 #[cfg(test)]
 use register::extract_field_value;
 use register::*;
-pub(crate) use render::render_svd_panel;
+pub(super) use render::render_svd_panel;
 #[cfg(test)]
 use render::{peripheral_matches, register_matches};
 
@@ -241,7 +241,7 @@ impl SvdPanelState {
 
         let now = Instant::now();
         let mut requests = Vec::new();
-        let mut next_repaint = None;
+        let mut next_repaint: Option<Duration> = None;
         let Some(tree) = &self.tree else {
             return actions;
         };
@@ -267,8 +267,10 @@ impl SvdPanelState {
             let remaining = runtime
                 .last_request
                 .and_then(|last| interval.checked_sub(now.saturating_duration_since(last)));
-            if remaining.is_none() {
-                let Ok(width) = register_width(register.size_bits) else {
+            let delay = if let Some(delay) = remaining {
+                delay
+            } else {
+                let Ok(width) = RegisterWidth::from_bits(register.size_bits) else {
                     runtime.value = Some(Err(tr!(
                         "仅支持 1–64 bit 寄存器",
                         "Only 1–64 bit registers are supported."
@@ -282,10 +284,9 @@ impl SvdPanelState {
                     width,
                 });
                 runtime.last_request = Some(now);
-                next_repaint = min_duration(next_repaint, interval);
-            } else if let Some(remaining) = remaining {
-                next_repaint = min_duration(next_repaint, remaining);
-            }
+                interval
+            };
+            next_repaint = Some(next_repaint.map_or(delay, |current| current.min(delay)));
         }
 
         if let Some(delay) = next_repaint {
