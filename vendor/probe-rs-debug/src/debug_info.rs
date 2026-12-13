@@ -20,7 +20,9 @@ use std::{
 };
 use typed_path::{TypedPath, TypedPathBuf};
 
+mod tail_call;
 mod unwind;
+pub use tail_call::TailCallSite;
 pub use unwind::{UnwindOptions, UnwindReport, UnwindStop};
 
 pub(crate) type GimliReader = gimli::EndianReader<RunTimeEndian, std::rc::Rc<[u8]>>;

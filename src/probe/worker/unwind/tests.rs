@@ -6,6 +6,7 @@ use object::{Architecture, BinaryFormat, Endianness, SectionKind, write};
 use probe_rs::CoreDump;
 
 mod locals;
+mod tail_calls;
 
 const TOP: u32 = 0x2002_0000;
 const MAIN: u32 = 0xf68;

@@ -111,11 +111,40 @@ impl ProgramCode {
             let Some(entry) = call.thumb_target else {
                 return false;
             };
-            self.functions.get(&entry).map_or_else(
+            let direct = self.functions.get(&entry).map_or_else(
                 || debug.same_physical_function(callee, entry),
                 |end| (entry..*end).contains(&callee),
-            )
+            );
+            // A tail branch keeps the caller's LR. Only accept a mismatch if
+            // the compiler and the instruction independently identify the edge.
+            direct
+                || debug
+                    .has_tail_call_to(entry, callee, |site, target| {
+                        self.confirm_thumb_tail_branch(site, target)
+                    })
+                    .unwrap_or(false)
         })
+    }
+
+    fn confirm_thumb_tail_branch(&self, site: probe_rs_debug::TailCallSite, target: u64) -> bool {
+        use probe_rs_debug::TailCallSite;
+        let matches = |address: u64, width: Option<u64>| {
+            address & 1 == 0
+                && self
+                    .decode_instruction_at(address, Some(InstructionSet::Thumb2))
+                    .is_some_and(|insn| {
+                        !insn.is_call
+                            && insn.thumb_target == Some(target)
+                            && width.is_none_or(|len| insn.raw_bytes.len() as u64 == len)
+                    })
+        };
+        match site {
+            TailCallSite::Branch(pc) => matches(pc, None),
+            TailCallSite::AfterBranch(end) => [4, 2].into_iter().any(|width| {
+                end.checked_sub(width)
+                    .is_some_and(|pc| matches(pc, Some(width)))
+            }),
+        }
     }
 
     pub(super) fn effective_isa(&self, runtime_isa: Option<InstructionSet>) -> InstructionSet {
@@ -402,7 +431,11 @@ pub(super) fn decode_single_instruction(
             .any(|group| group.0 == capstone::InsnGroupType::CS_GRP_CALL as u8)
     });
     let is_call = is_call_instruction(instruction_set, mnemonic, operands, is_call_group);
-    let thumb_target = if is_call && instruction_set == InstructionSet::Thumb2 {
+    // Only direct calls and unconditional immediate branches have a target
+    // here. Conditional branches, BX and BLX Rm cannot prove a tail call.
+    let thumb_target = if instruction_set == InstructionSet::Thumb2
+        && (is_call || matches!(mnemonic, "b" | "b.w" | "b.n"))
+    {
         use capstone::arch::{DetailsArchInsn, arm::ArmOperandType};
         detail.as_ref().and_then(|detail| {
             detail
