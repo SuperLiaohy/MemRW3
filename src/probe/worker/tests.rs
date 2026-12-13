@@ -1032,7 +1032,7 @@ fn hardware_acquires_live_stream_latest_and_registers() {
     let mut cycles = 0usize;
     while start.elapsed() < Duration::from_millis(40) || cycles < 20 {
         let acquired = probe_session
-            .acquire_from_slots(&mut core)
+            .acquire_from_slots(&mut core, true, || true)
             .expect("live acquire_from_slots");
         assert!(acquired);
         cycles += 1;

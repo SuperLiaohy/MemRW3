@@ -188,6 +188,12 @@ impl SessionService {
         self.lost(id.epoch)
     }
 
+    pub fn return_cleanup_failed(&mut self, epoch: u64) {
+        if self.current.epoch == epoch && self.ready() {
+            self.phase = Phase::CleanupFailed;
+        }
+    }
+
     pub fn worker_unavailable(&mut self) {
         self.stop_receipt = None;
         self.phase = Phase::Disconnected;
@@ -267,6 +273,21 @@ mod tests {
         s.cleanup(false, false);
         assert!(s.finish_stop().is_none());
         assert_eq!(s.phase(), &Phase::Disconnected);
+    }
+
+    #[test]
+    fn a_failed_return_blocks_new_work_on_its_connection_only() {
+        let mut s = SessionService::default();
+        let id = s.submit(Phase::Connecting, Ok).unwrap();
+        assert!(s.connected(id, true));
+        s.return_cleanup_failed(id.epoch - 1);
+        assert!(s.ready());
+        s.return_cleanup_failed(id.epoch);
+        assert!(s.recovery());
+        assert!(!s.gui_available(false));
+        assert!(!s.permits(&Phase::Starting));
+        assert!(s.permits(&Phase::StoppingAcquisition));
+        assert!(s.permits(&Phase::Disconnecting));
     }
 
     #[test]

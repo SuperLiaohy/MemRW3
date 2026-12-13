@@ -55,6 +55,16 @@ impl MemRW3App {
             transfer.disconnected();
         }
         self.target_memory = Default::default();
+        if self.requests.has_pending_writes() {
+            self.show_toast(
+                ToastLevel::Error,
+                tr!(
+                    "连接中断，未确认的写入结果未知，请核对后再操作。",
+                    "Connection lost. Pending writes have unknown results. Verify before retrying."
+                )
+                .into(),
+            );
+        }
         self.requests.clear();
         self.finish_acquisition();
         self.session.timer_was_started = false;
@@ -122,6 +132,7 @@ impl MemRW3App {
 
     pub(super) fn handle_probe_event(&mut self, event: ProbeEvent) {
         match event {
+            ProbeEvent::ReturnCleanupFailed(epoch) => self.service.return_cleanup_failed(epoch),
             ProbeEvent::WorkerUnavailable => {
                 self.service.worker_unavailable();
                 self.finish_connection();

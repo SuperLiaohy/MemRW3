@@ -288,8 +288,9 @@ impl ProbeWorker {
     pub(super) fn finish_returned_debug(&mut self, core: Option<&mut probe_rs::Core<'_>>) {
         if self.debug.mode() == DebugMode::Agent
             && self.observer.upgrade().is_none_or(|c| c.return_pending())
+            && self.end_sampling(core).is_err()
         {
-            let _ = self.end_sampling(core);
+            self.emit(ProbeEvent::ReturnCleanupFailed(self.transaction.epoch));
         }
     }
 

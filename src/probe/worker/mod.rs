@@ -182,6 +182,7 @@ enum ProbeCommand {
         path: Option<PathBuf>,
         generation: u64,
         reset_debug: bool,
+        retire_plan: bool,
     },
     Debug {
         request_id: u64,
@@ -198,6 +199,7 @@ pub enum WriteKind {
 
 pub enum ProbeEvent {
     WorkerUnavailable,
+    ReturnCleanupFailed(u64),
     DebugCancelled(u64),
     AcquisitionStarted(TransactionId, Result<(), String>),
     AcquisitionStopped {
@@ -569,7 +571,11 @@ impl ProbeWorker {
                 path,
                 generation,
                 reset_debug,
+                retire_plan,
             } => {
+                if retire_plan {
+                    self.probe.set_acq_plan(AcqPlan::default());
+                }
                 self.handle_set_program(path.as_deref(), generation, reset_debug, None);
             }
             ProbeCommand::Debug {
@@ -640,12 +646,18 @@ impl ProbeWorker {
                 && self.target_state.is_halted()
                 && self.probe.has_latest_slots();
             let acquisition_result = if acquisition_running {
-                Some(self.probe.acquire_from_slots(core))
+                Some(
+                    self.probe
+                        .acquire_from_slots(core, true, || self.acquisition.is_running()),
+                )
             } else if sampling_halted
                 && self.last_latest_acquisition.elapsed() >= Duration::from_secs(1)
             {
                 self.last_latest_acquisition = Instant::now();
-                Some(self.probe.acquire_latest_from_slots(core))
+                Some(
+                    self.probe
+                        .acquire_from_slots(core, false, || self.acquisition.is_requested()),
+                )
             } else {
                 None
             };
@@ -826,14 +838,16 @@ impl ProbeWorker {
             ProbeCommand::ReadRegisters {
                 owner,
                 request_id,
-                mut requests,
+                requests,
                 mut results,
             } => {
                 const BATCH: usize = 16;
-                let end = requests.len().min(BATCH);
-                results.extend(ProbeSession::read_registers(core, &requests[..end]));
+                // Each register produces exactly one result, including failures.
+                // Keep the original batch in place across scheduling turns.
+                let start = results.len();
+                let end = requests.len().min(start + BATCH);
+                results.extend(ProbeSession::read_registers(core, &requests[start..end]));
                 if end < requests.len() {
-                    requests.drain(..end);
                     self.command_receiver.resume_read(
                         owner,
                         ProbeCommand::ReadRegisters {
@@ -854,7 +868,11 @@ impl ProbeWorker {
                 path,
                 generation,
                 reset_debug,
+                retire_plan,
             } => {
+                if retire_plan {
+                    self.probe.set_acq_plan(AcqPlan::default());
+                }
                 self.handle_set_program(path.as_deref(), generation, reset_debug, Some(core));
             }
             ProbeCommand::Debug {

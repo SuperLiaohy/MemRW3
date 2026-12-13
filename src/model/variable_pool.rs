@@ -194,6 +194,18 @@ impl PooledVariable {
         self.incoming.as_ref()
     }
 
+    /// Existing plans retain their old delivery handles. A sample that was
+    /// already being read can never appear under the replacement address/type.
+    pub fn retire_deliveries(&mut self) {
+        self.incoming = None;
+        self.sync_stream_buffer();
+        for b in &mut self.bindings {
+            if let DeliveryMode::Latest(value) = &mut b.request.delivery {
+                *value = Arc::default();
+            }
+        }
+    }
+
     pub fn discard_stream(&self) {
         if let Some(buffer) = self.stream_buffer() {
             buffer.discard_all();

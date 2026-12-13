@@ -49,7 +49,9 @@ impl MemRW3App {
         self.system_theme_monitor.apply(ctx);
         self.poll_probe_events();
         self.finish_mcp_stop();
-        if self.service.phase().is_flashing() || self.service.cleanup_pending() {
+        if (self.service.phase().is_busy() && !self.service.recovery())
+            || self.service.cleanup_pending()
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         let running = self.session.acquisition.is_running();

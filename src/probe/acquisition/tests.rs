@@ -24,10 +24,16 @@ fn tick(plan: &mut AcqPlan, start: Instant, ms: u64, running: bool) -> Vec<u64> 
     let mut reads = Vec::new();
     let elapsed = Duration::from_millis(ms);
     let acquired = plan
-        .acquire_at(start + elapsed, elapsed.as_secs_f64(), running, |address| {
-            reads.push(address);
-            Ok(ms as u32)
-        })
+        .acquire_at(
+            start + elapsed,
+            elapsed.as_secs_f64(),
+            running,
+            || true,
+            |address| {
+                reads.push(address);
+                Ok(ms as u32)
+            },
+        )
         .unwrap();
     assert_eq!(acquired, !reads.is_empty());
     reads
@@ -237,17 +243,27 @@ fn failed_second_word_cannot_publish_a_torn_value() {
     let mut plan = AcqPlan::from_pool(&pool).unwrap();
     let now = Instant::now();
     assert!(
-        plan.acquire_at(now, 0.0, true, |address| if address == 0 {
-            Ok(u32::MAX)
-        } else {
-            Err("offline".into())
-        })
+        plan.acquire_at(
+            now,
+            0.0,
+            true,
+            || true,
+            |address| if address == 0 {
+                Ok(u32::MAX)
+            } else {
+                Err("offline".into())
+            }
+        )
         .is_err()
     );
     assert_eq!(deliveries(&pool, binding), 0);
-    plan.acquire_at(now + Duration::from_millis(100), 0.1, true, |address| {
-        Ok(if address == 0 { 0x11000000 } else { 0x443322 })
-    })
+    plan.acquire_at(
+        now + Duration::from_millis(100),
+        0.1,
+        true,
+        || true,
+        |address| Ok(if address == 0 { 0x11000000 } else { 0x443322 }),
+    )
     .unwrap();
     assert_eq!(
         pool.get(id)
@@ -277,4 +293,56 @@ fn large_table_spreads_independent_reads_across_chart_rounds() {
         .collect();
     assert_eq!(counts.iter().sum::<usize>(), 5000);
     assert!(counts.into_iter().max().unwrap() < 20);
+}
+
+#[test]
+fn stop_during_the_last_word_discards_both_delivery_modes() {
+    let mut pool = VariablePool::default();
+    let (id, b) = pool.intern_and_bind(&signal(3), true, periodic(10));
+    pool.intern_and_bind(&signal(3), true, SamplingRequest::FULL_SPEED_STREAM);
+    let mut plan = AcqPlan::from_pool(&pool).unwrap();
+    let active = std::cell::Cell::new(true);
+    let mut count = 0;
+    let published = plan
+        .acquire_at(
+            Instant::now(),
+            0.,
+            true,
+            || active.get(),
+            |_| {
+                count += 1;
+                if count == 2 {
+                    active.set(false);
+                }
+                Ok(u32::MAX)
+            },
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+    assert!(!published);
+    assert_eq!(deliveries(&pool, b), 0);
+    assert_eq!(
+        pool.get(id).unwrap().stream_buffer().unwrap().discard_all(),
+        0
+    );
+}
+
+#[test]
+fn retracing_detaches_old_plans_before_new_types_can_read_their_samples() {
+    let mut pool = VariablePool::default();
+    let (id, b) = pool.intern_and_bind(&signal(0), true, periodic(10));
+    pool.intern_and_bind(&signal(0), true, SamplingRequest::FULL_SPEED_STREAM);
+    let mut old = AcqPlan::from_pool(&pool).unwrap();
+    let var = pool.iter_mut().next().unwrap();
+    var.retire_deliveries();
+    var.address = 8;
+    let start = Instant::now();
+    assert_eq!(tick(&mut old, start, 0, true), vec![0]);
+    assert_eq!(deliveries(&pool, b), 0);
+    let queue = pool.get(id).unwrap().stream_buffer().unwrap();
+    assert_eq!(queue.discard_all(), 0);
+    let mut new = AcqPlan::from_pool(&pool).unwrap();
+    assert_eq!(tick(&mut new, start, 1, true), vec![8]);
+    assert_eq!(deliveries(&pool, b), 1);
+    assert_eq!(queue.discard_all(), 1);
 }

@@ -139,8 +139,8 @@ impl Controller {
             || applied_revision < s.last_agent_revision
     }
 
-    /// Reserve the GUI before stopping its acquisition. Only the probe worker
-    /// can complete this transfer, after preceding commands have drained.
+    /// Reserve the GUI before stopping its acquisition. The application can
+    /// commit this ticket only after worker and local cleanup receipts.
     pub fn prepare_control(self: &Arc<Self>) -> Result<Handoff> {
         let mut s = self.state.lock().unwrap();
         if s.control != Control::Manual || s.active.is_some() || s.return_pending() {

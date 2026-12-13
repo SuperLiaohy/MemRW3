@@ -76,12 +76,13 @@ impl ProbeSession {
         self.acq_plan.has_latest_slots()
     }
 
-    pub fn acquire_from_slots(&mut self, core: &mut Core<'_>) -> Result<bool, String> {
-        self.acq_plan.acquire(core, &self.timer, true)
-    }
-
-    pub fn acquire_latest_from_slots(&mut self, core: &mut Core<'_>) -> Result<bool, String> {
-        self.acq_plan.acquire(core, &self.timer, false)
+    pub fn acquire_from_slots(
+        &mut self,
+        core: &mut Core<'_>,
+        running: bool,
+        active: impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        self.acq_plan.acquire(core, &self.timer, running, active)
     }
 
     pub fn connect(settings: &ProbeSettings) -> Result<Session, String> {

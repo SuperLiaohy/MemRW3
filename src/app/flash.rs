@@ -8,7 +8,7 @@ impl MemRW3App {
         if self.service.phase().is_flashing() {
             return Err(tr!("已有烧录任务正在执行", "A flash task is already running").to_owned());
         }
-        if *self.service.phase() != ConnectionState::Connected {
+        if !self.service.ready() || self.mcp_blocks_gui() {
             return Err(tr!("请先连接目标设备", "Connect the target device first").to_owned());
         }
         if self.session.acquisition.is_requested() {

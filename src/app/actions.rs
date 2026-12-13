@@ -12,6 +12,9 @@ pub(super) struct Requests {
     writes: HashMap<u64, PluginKey>,
 }
 impl Requests {
+    pub fn has_pending_writes(&self) -> bool {
+        !self.writes.is_empty()
+    }
     pub fn clear(&mut self) {
         self.reads.clear();
         self.writes.clear();
@@ -152,7 +155,11 @@ impl ProgramPort for Dispatch<'_> {
                 self.app
                     .variable_tree
                     .set_program(self.app.program.path(), model);
-                self.dirty |= trace;
+                if trace {
+                    self.app.updates.reset(&mut self.app.plugins);
+                    self.app.clear_registers();
+                    self.dirty = true;
+                }
                 let message = if trace {
                     tr!(
                         "追踪完成，所有变量已更新",

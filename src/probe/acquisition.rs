@@ -293,12 +293,14 @@ impl AcqPlan {
         core: &mut Core<'_>,
         timer: &Instant,
         running: bool,
+        active: impl Fn() -> bool,
     ) -> Result<bool, String> {
         let now = Instant::now();
         self.acquire_at(
             now,
             now.saturating_duration_since(*timer).as_secs_f64(),
             running,
+            active,
             |address| {
                 core.read_word_32(address)
                     .map_err(|error| format!("读取 {address:#010x} 失败: {error}"))
@@ -313,6 +315,7 @@ impl AcqPlan {
         now: Instant,
         timestamp: f64,
         running: bool,
+        active: impl Fn() -> bool,
         mut read: impl FnMut(u64) -> Result<u32, String>,
     ) -> Result<bool, String> {
         self.select(now, running);
@@ -324,10 +327,17 @@ impl AcqPlan {
             for &slot_id in &self.mappings[id].slot_indices {
                 let slot = &mut self.slots[slot_id];
                 if slot.read_round != self.round {
+                    if !active() {
+                        return Ok(false);
+                    }
                     slot.bytes = read(slot.address)?.to_le_bytes();
                     slot.read_round = self.round;
                 }
             }
+        }
+        // This is the commit point. Never publish a prefix of a cancelled round.
+        if !active() {
+            return Ok(false);
         }
         for &id in &self.selected {
             let mapping = &mut self.mappings[id];

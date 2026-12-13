@@ -59,10 +59,16 @@ impl ProgramState {
             .map(|pool| resolve_pool(&model, pool))
             .transpose()?;
         let generation = self.generation.wrapping_add(1).max(1);
-        worker.set_program((!path.is_empty()).then(|| path.into()), generation, restore)?;
+        worker.set_program(
+            (!path.is_empty()).then(|| path.into()),
+            generation,
+            restore,
+            updates.is_some(),
+        )?;
 
         if let (Some(pool), Some(updates)) = (pool, updates) {
             for (variable, target) in pool.iter_mut().zip(updates) {
+                variable.retire_deliveries();
                 variable.unresolved = false;
                 variable.size = target.size;
                 variable.address = target.address;
