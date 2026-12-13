@@ -163,13 +163,25 @@ fn inspect_never_exposes_a_previous_stop_or_an_absolute_path() {
             column: None,
         }),
     });
+    snapshot.variables.push(crate::model::VariableView {
+        reference: 12,
+        parent_reference: 11,
+        name: "*[0]".into(),
+        type_name: "int".into(),
+        value: "-111".into(),
+        editable_value: None,
+        has_children: false,
+        writable: false,
+    });
     c.observe(snapshot.clone());
-    let a =
-        json!({"session_id":c.id,"stop_ref":c.describe()["stop_ref"],"sections":["pc","frames"]});
+    let a = json!({"session_id":c.id,"stop_ref":c.describe()["stop_ref"],"sections":["pc","frames","variables"]});
     let out = c.call("memrw_inspect", a.clone()).unwrap();
     assert_eq!(out["pc"], "0x4");
     assert_eq!(out["unwind_incomplete"], true);
     assert_eq!(out["frames"][0]["function"], "entry");
+    assert_eq!(out["variables"][0]["parent_reference"], 11);
+    assert_eq!(out["variables"][0]["reference"], 12);
+    assert_eq!(out["variables"][0]["value"], "-111");
     assert!(out["next_cursor"].is_null());
     assert!(!out.to_string().contains("private"));
     let mut pc_only = a.clone();
