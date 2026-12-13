@@ -20,66 +20,28 @@ impl ProgrammingLanguage for C {
         memory: &mut dyn MemoryInterface,
         variable_cache: &VariableCache,
     ) -> VariableValue {
-        match variable.type_name.inner() {
-            _ if variable.memory_location == VariableLocation::Unknown => VariableValue::Empty,
-
-            VariableType::Base(name) => match name.as_str() {
-                "_Bool" => UnsignedInt::get_value(variable, None, memory, variable_cache).into(),
-                "char" => CChar::get_value(variable, memory, variable_cache).into(),
-
-                "unsigned char"
-                | "unsigned int"
-                | "short unsigned int"
-                | "long unsigned int"
-                | "long long unsigned int" => {
-                    UnsignedInt::get_value(variable, None, memory, variable_cache).into()
+        let (base, field) = scalar_parts(variable);
+        match base {
+            Some("char") if field.is_none() => {
+                CChar::get_value(variable, memory, variable_cache).into()
+            }
+            Some("float") if variable.byte_size == Some(4) => variable
+                .memory_location
+                .read_raw(memory, 4, variable.endian)
+                .map(|raw| format_float(f32::from_bits(raw as u32) as f64))
+                .into(),
+            Some("double") if variable.byte_size == Some(8) => variable
+                .memory_location
+                .read_raw(memory, 8, variable.endian)
+                .map(|raw| format_float(f64::from_bits(raw as u64)))
+                .into(),
+            _ => match variable.integer_signedness() {
+                Some(true) => SignedInt::get_value(variable, field, memory, variable_cache).into(),
+                Some(false) => {
+                    UnsignedInt::get_value(variable, field, memory, variable_cache).into()
                 }
-                "signed char"
-                | "int"
-                | "short int"
-                | "long int"
-                | "long long int"
-                | "signed int"
-                | "short signed int"
-                | "long signed int"
-                | "long long signed int" => {
-                    SignedInt::get_value(variable, None, memory, variable_cache).into()
-                }
-
-                "float" => match variable.byte_size {
-                    Some(4) | None => f32::get_value(variable, memory, variable_cache)
-                        .map(|f| format_float(f as f64))
-                        .into(),
-                    Some(size) => {
-                        VariableValue::Error(format!("Invalid byte size for float: {size}"))
-                    }
-                },
-                "double" => match variable.byte_size {
-                    Some(8) | None => f64::get_value(variable, memory, variable_cache)
-                        .map(format_float)
-                        .into(),
-                    Some(size) => {
-                        VariableValue::Error(format!("Invalid byte size for double: {size}"))
-                    }
-                },
-                _undetermined_value => VariableValue::Empty,
+                None => VariableValue::Empty,
             },
-
-            VariableType::Bitfield(bitfield, name) => match name.inner() {
-                VariableType::Base(name) => {
-                    if name.as_str().contains("unsigned") {
-                        UnsignedInt::get_value(variable, Some(*bitfield), memory, variable_cache)
-                            .into()
-                    } else {
-                        SignedInt::get_value(variable, Some(*bitfield), memory, variable_cache)
-                            .into()
-                    }
-                }
-
-                _undetermined_value => VariableValue::Empty,
-            },
-
-            _other => VariableValue::Empty,
         }
     }
 
@@ -89,44 +51,36 @@ impl ProgrammingLanguage for C {
         memory: &mut dyn MemoryInterface,
         new_value: &str,
     ) -> Result<(), DebugError> {
-        match variable.type_name.inner() {
-            VariableType::Base(name) => match name.as_str() {
-                "_Bool" => UnsignedInt::update_value(variable, None, memory, new_value),
-                "char" => CChar::update_value(variable, memory, new_value),
-                "unsigned char" | "unsigned int" | "short unsigned int" | "long unsigned int" => {
-                    UnsignedInt::update_value(variable, None, memory, new_value)
-                }
-                "signed char" | "int" | "short int" | "long int" | "signed int"
-                | "short signed int" | "long signed int" => {
-                    SignedInt::update_value(variable, None, memory, new_value)
-                }
-                "float" => f32::update_value(variable, memory, new_value),
-                // TODO: doubles
-                other => Err(DebugError::WarnAndContinue {
-                    message: format!("Updating {other} variables is not yet supported."),
+        let (base, field) = scalar_parts(variable);
+        match base {
+            Some("char") if field.is_none() => CChar::update_value(variable, memory, new_value),
+            Some("float") if variable.byte_size == Some(4) => write_unsigned_bytes(
+                variable,
+                None,
+                memory,
+                new_value
+                    .parse::<f32>()
+                    .map_err(|e| DebugError::Other(e.to_string()))?
+                    .to_bits()
+                    .into(),
+            ),
+            Some("double") if variable.byte_size == Some(8) => write_unsigned_bytes(
+                variable,
+                None,
+                memory,
+                new_value
+                    .parse::<f64>()
+                    .map_err(|e| DebugError::Other(e.to_string()))?
+                    .to_bits()
+                    .into(),
+            ),
+            _ => match variable.integer_signedness() {
+                Some(true) => SignedInt::update_value(variable, field, memory, new_value),
+                Some(false) => UnsignedInt::update_value(variable, field, memory, new_value),
+                None => Err(DebugError::WarnAndContinue {
+                    message: format!("Cannot update {}", variable.type_name()),
                 }),
             },
-
-            VariableType::Bitfield(bitfield, name) => match name.inner() {
-                VariableType::Base(name) => {
-                    if name.as_str().contains("unsigned") {
-                        UnsignedInt::update_value(variable, Some(*bitfield), memory, new_value)
-                    } else {
-                        SignedInt::update_value(variable, Some(*bitfield), memory, new_value)
-                    }
-                }
-
-                other => Err(DebugError::WarnAndContinue {
-                    message: format!(
-                        "Updating {} bitfield variables is not yet supported.",
-                        other.kind()
-                    ),
-                }),
-            },
-
-            other => Err(DebugError::WarnAndContinue {
-                message: format!("Updating {} variables is not yet supported.", other.kind()),
-            }),
         }
     }
 
@@ -159,6 +113,21 @@ impl ProgrammingLanguage for C {
     }
 }
 
+fn scalar_parts(variable: &Variable) -> (Option<&str>, Option<Bitfield>) {
+    let (base, field) = match variable.type_name.inner() {
+        VariableType::Bitfield(field, ty) => (ty.inner(), Some(*field)),
+        ty => (ty, None),
+    };
+    (
+        if let VariableType::Base(name) = base {
+            Some(name.as_str())
+        } else {
+            None
+        },
+        field,
+    )
+}
+
 struct CChar(u8);
 
 impl Display for CChar {
@@ -181,7 +150,9 @@ impl Value for CChar {
     where
         Self: Sized,
     {
-        let buff = u8::get_value(variable, memory, _variable_cache)?;
+        let buff = variable
+            .memory_location
+            .read_raw(memory, 1, variable.endian)? as u8;
 
         Ok(Self(buff))
     }
@@ -233,23 +204,10 @@ impl UnsignedInt {
     where
         Self: Sized,
     {
-        // Read the bits. The actual count is encoded in the variable type.
-        let mut buff = [0u8; 16];
-        let bytes = variable.byte_size.unwrap_or(1).min(16) as usize;
-        if let VariableLocation::RegisterValue(value) = variable.memory_location {
-            // The value is in a register, we just need to extract the bytes.
-            let reg_bytes = TryInto::<u128>::try_into(value)?.to_le_bytes();
-
-            buff[..bytes].copy_from_slice(&reg_bytes[..bytes]);
-        } else {
-            // We only have an address, we need to read the value from memory.
-            memory.read(
-                variable.memory_location.memory_address()?,
-                &mut buff[..bytes],
-            )?;
-        }
-
-        let value = u128::from_le_bytes(buff);
+        let bytes = variable.byte_size.unwrap_or(0) as usize;
+        let value = variable
+            .memory_location
+            .read_raw(memory, bytes, variable.endian)?;
 
         // Extract bitfield bits
         let value = match bitfield {
@@ -267,7 +225,10 @@ impl UnsignedInt {
         new_value: &str,
     ) -> Result<(), DebugError> {
         match parse_int::parse::<u128>(new_value) {
-            Ok(value) => write_unsigned_bytes(variable, bitfield, memory, value),
+            Ok(value) if value <= (u128::MAX >> (128 - integer_width(variable, bitfield)?)) => {
+                write_unsigned_bytes(variable, bitfield, memory, value)
+            }
+            Ok(_) => Err(DebugError::Other("Unsigned integer out of range".into())),
             Err(e) => Err(DebugError::WarnAndContinue {
                 message: format!("Invalid data conversion from value: {new_value:?}. {e:?}"),
             }),
@@ -281,33 +242,37 @@ fn write_unsigned_bytes(
     memory: &mut dyn MemoryInterface,
     unsigned: u128,
 ) -> Result<(), DebugError> {
-    // TODO: check that value actually fits into `bytes` number of bytes
-    let bytes = variable.byte_size.unwrap_or(1) as usize;
-
-    // Figure out the bitfield offset & bit count
-    let Some(bitfield) = bitfield else {
-        let buff = unsigned.to_le_bytes();
-        memory.write_8(variable.memory_location.memory_address()?, &buff[..bytes])?;
-        return Ok(());
+    let size = integer_width(variable, None)? as usize / 8;
+    let value = if let Some(bitfield) = bitfield {
+        let current = variable
+            .memory_location
+            .read_raw(memory, size, variable.endian)?;
+        bitfield.insert(current, unsigned)
+    } else {
+        unsigned
     };
-
-    // We are writing a bitfield, we need to do a read-modify-write operation.
-
-    // Read the bits
-    let mut buff = [0u8; 16];
-    memory.read(
-        variable.memory_location.memory_address()?,
-        &mut buff[..bytes],
-    )?;
-    let read_value = u128::from_le_bytes(buff);
-
-    let new_value = bitfield.insert(read_value, unsigned);
-
-    // Write the new value
-    let buff = new_value.to_le_bytes();
-    memory.write_8(variable.memory_location.memory_address()?, &buff[..bytes])?;
-
+    let mut bytes = value.to_le_bytes();
+    if variable.endian == gimli::RunTimeEndian::Big {
+        bytes[..size].reverse();
+    }
+    memory.write_8(variable.memory_location.memory_address()?, &bytes[..size])?;
     Ok(())
+}
+
+fn integer_width(variable: &Variable, field: Option<Bitfield>) -> Result<u64, DebugError> {
+    let size = variable
+        .byte_size
+        .filter(|n| (1..=16).contains(n))
+        .ok_or_else(|| DebugError::Other("Invalid scalar width".into()))?;
+    let bits = size * 8;
+    match field {
+        None => Ok(bits),
+        Some(Bitfield {
+            offset: crate::BitOffset::FromLsb(offset),
+            length,
+        }) if length > 0 && offset.saturating_add(length) <= bits => Ok(length),
+        _ => Err(DebugError::Other("Invalid bitfield width".into())),
+    }
 }
 
 struct SignedInt(i128);
@@ -355,7 +320,13 @@ impl SignedInt {
         new_value: &str,
     ) -> Result<(), DebugError> {
         match parse_int::parse::<i128>(new_value) {
-            Ok(value) => write_unsigned_bytes(variable, bitfield, memory, value as u128),
+            Ok(value) => {
+                let shift = 128 - integer_width(variable, bitfield)?;
+                if (value << shift) >> shift != value {
+                    return Err(DebugError::Other("Signed integer out of range".into()));
+                }
+                write_unsigned_bytes(variable, bitfield, memory, value as u128)
+            }
             Err(e) => Err(DebugError::WarnAndContinue {
                 message: format!("Invalid data conversion from value: {new_value:?}. {e:?}"),
             }),

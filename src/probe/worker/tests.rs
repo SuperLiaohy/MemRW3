@@ -13,8 +13,8 @@ use super::source_step::{
     source_step_was_interrupted, target_state, unwind_caller_resume_address, valid_source_location,
 };
 use super::variables::{
-    cpp_type_name, encode_cpp_scalar_write, format_cpp_raw_value, is_cpp_language,
-    is_signed_cpp_integer, sign_extend_bits,
+    cpp_type_name, encode_cpp_scalar_write, format_cpp_raw_value, is_signed_cpp_integer,
+    sign_extend_bits,
 };
 use super::{DebugStartMode, ProbeSettings, ProbeWorker, StepInterruptKind, StepInterruptState};
 use crate::dwarf::extract::{DebugSourceIndex, SourceLineRecord};
@@ -432,11 +432,21 @@ fn disassembles_thumb_code_without_a_live_target() {
 
 #[test]
 fn recognizes_cpp_languages_signed_integers_and_direct_scalar_writes() {
-    assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus));
-    assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus_14));
-    assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus_17));
-    assert!(is_cpp_language(gimli::DW_LANG_C_plus_plus_20));
-    assert!(!is_cpp_language(gimli::DW_LANG_C11));
+    assert!(probe_rs_debug::Variable::is_cpp_language(
+        gimli::DW_LANG_C_plus_plus
+    ));
+    assert!(probe_rs_debug::Variable::is_cpp_language(
+        gimli::DW_LANG_C_plus_plus_14
+    ));
+    assert!(probe_rs_debug::Variable::is_cpp_language(
+        gimli::DW_LANG_C_plus_plus_17
+    ));
+    assert!(probe_rs_debug::Variable::is_cpp_language(
+        gimli::DW_LANG_C_plus_plus_20
+    ));
+    assert!(!probe_rs_debug::Variable::is_cpp_language(
+        gimli::DW_LANG_C11
+    ));
 
     for signed_name in [
         "signed",

@@ -360,8 +360,9 @@ impl UnitInfo {
                         // purposes of decoding data values.
                     }
                     gimli::DW_AT_artificial => {
-                        // These are references for entries like discriminant values of `VariantParts`.
-                        child_variable.name = VariableName::Artifical;
+                        if matches!(attr.value(), AttributeValue::Flag(true)) {
+                            child_variable.name = VariableName::Artifical;
+                        }
                     }
                     gimli::DW_AT_discr => match attr.value() {
                         // This calculates the active discriminant value for the `VariantPart`.
@@ -522,6 +523,9 @@ impl UnitInfo {
 
         tracing::trace!("process_tree for parent {:?}", parent_variable.variable_key);
 
+        let object_pointer = parent_node
+            .entry()
+            .attr_value(gimli::DW_AT_object_pointer)?;
         let mut child_nodes = parent_node.children();
         while let Some(child_node) = child_nodes.next()? {
             match child_node.entry().tag() {
@@ -569,7 +573,10 @@ impl UnitInfo {
                     }
                 }
 
-                gimli::DW_TAG_formal_parameter | gimli::DW_TAG_variable | gimli::DW_TAG_member => {
+                gimli::DW_TAG_formal_parameter
+                | gimli::DW_TAG_variable
+                | gimli::DW_TAG_member
+                | gimli::DW_TAG_inheritance => {
                     // This branch handles:
                     //  - Parameters to functions.
                     //  - Typical top-level variables.
@@ -587,8 +594,22 @@ impl UnitInfo {
                         frame_info,
                     )?;
 
-                    // In the case of C code, we can have entries for both the declaration and the definition of a variable.
-                    // We don't do anything with the declaration right now, so we remove it from the cache.
+                    // Some C++ producers omit the name of the object parameter.
+                    // Keep the other compiler-generated parameters hidden.
+                    let entry = child_node.entry();
+                    if entry.tag() == gimli::DW_TAG_formal_parameter
+                        && child_variable.is_cpp()
+                        && (matches!(object_pointer, Some(AttributeValue::UnitRef(id)) if id == entry.offset())
+                            || (child_variable.name == VariableName::Artifical
+                                && extract_name(debug_info, &self.unit, entry)?.as_deref()
+                                    == Some("this")))
+                    {
+                        child_variable.name = VariableName::Named("this".into());
+                        cache.update_variable(&child_variable)?;
+                    } else if entry.tag() == gimli::DW_TAG_inheritance {
+                        child_variable.name = VariableName::Named(child_variable.type_name());
+                        cache.update_variable(&child_variable)?;
+                    }
                     let is_declaration = if let Ok(Some(AttributeValue::Flag(value))) =
                         child_node.entry().attr_value(gimli::DW_AT_declaration)
                     {
@@ -973,6 +994,11 @@ impl UnitInfo {
 
         match node.tag() {
             gimli::DW_TAG_base_type => {
+                if let Some(AttributeValue::Encoding(encoding)) =
+                    node.attr_value(gimli::DW_AT_encoding)?
+                {
+                    child_variable.encoding = Some(encoding);
+                }
                 child_variable.type_name = VariableType::Base(
                     type_name.unwrap_or_else(|| "<unnamed base type>".to_string()),
                 );
@@ -985,83 +1011,21 @@ impl UnitInfo {
                     frame_info,
                 )?;
             }
-            gimli::DW_TAG_pointer_type => {
-                child_variable.type_name = VariableType::Pointer(type_name);
-                self.process_memory_location(
+            gimli::DW_TAG_pointer_type
+            | gimli::DW_TAG_reference_type
+            | gimli::DW_TAG_rvalue_reference_type => {
+                self.extract_indirect(
                     debug_info,
                     node,
                     parent_variable,
                     child_variable,
                     memory,
+                    cache,
                     frame_info,
+                    type_name,
                 )?;
-
-                // This needs to resolve the pointer before the regular recursion can continue.
-                match node.attr_value(gimli::DW_AT_type) {
-                    Ok(Some(gimli::AttributeValue::UnitRef(unit_ref))) => {
-                        // NOTE: surprisingly, as opposed to `void*`, this can be a `const void*`.
-                        if !cache.has_children(child_variable) {
-                            let mut referenced_variable =
-                                cache.create_variable(child_variable.variable_key, Some(self))?;
-
-                            // TODO: This is langauge specific, and should be moved to the language implementations.
-                            referenced_variable.name = match &child_variable.name {
-                                VariableName::Named(name) if name.starts_with("Some ") => {
-                                    VariableName::Named(name.replacen('&', "*", 1))
-                                }
-                                VariableName::Named(name) => {
-                                    VariableName::Named(format!("*{name}"))
-                                }
-                                other => VariableName::Named(format!(
-                                    "Error: Unable to generate name, parent variable does not have a name but is special variable {other:?}"
-                                )),
-                            };
-
-                            let referenced_node = self.unit.entry(unit_ref)?;
-
-                            self.extract_type(
-                                debug_info,
-                                &referenced_node,
-                                child_variable,
-                                &mut referenced_variable,
-                                memory,
-                                cache,
-                                frame_info,
-                            )?;
-
-                            if matches!(referenced_variable.type_name.inner(), VariableType::Base(name) if name == "()")
-                            {
-                                // Only use this, if it is NOT a unit datatype.
-                                cache.remove_cache_entry(referenced_variable.variable_key)?;
-                            }
-                        }
-                    }
-                    Ok(Some(other_attribute_value)) => {
-                        child_variable.set_value(VariableValue::Error(format!(
-                            "Unimplemented: Attribute Value for DW_AT_type {:.100}",
-                            format!("{other_attribute_value:?}")
-                        )));
-                    }
-                    Ok(None) => {
-                        // NOTE: this can be a `void*` pointer. Some C compilers model `void` as
-                        // a type without `DW_AT_type`.
-                        // FIXME: this differs from `const void*` which may be surprising. Should we
-                        // add a dummy child variable?
-                        child_variable.set_value(
-                            self.language.process_tag_with_no_type(
-                                child_variable,
-                                gimli::DW_TAG_pointer_type,
-                            ),
-                        );
-                    }
-                    Err(error) => {
-                        child_variable.set_value(VariableValue::Error(format!(
-                            "Error: Failed to decode pointer reference: {error:?}"
-                        )));
-                    }
-                }
             }
-            gimli::DW_TAG_structure_type => {
+            gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type => {
                 self.extract_struct(
                     type_name,
                     debug_info,
@@ -1124,44 +1088,12 @@ impl UnitInfo {
                 }
             }
             gimli::DW_TAG_subroutine_type => {
-                // The type_name will be found in the DW_AT_TYPE child of this entry.
-                // NOTE: There might be value in going beyond just getting the name, but also the parameters (children) and return type (extract_type()).
-                match node.attr(gimli::DW_AT_type) {
-                    Ok(Some(data_type_attribute)) => match data_type_attribute.value() {
-                        gimli::AttributeValue::UnitRef(unit_ref) => {
-                            let subroutine_type_node =
-                                self.unit.header.entry(&self.unit.abbreviations, unit_ref)?;
-
-                            child_variable.type_name =
-                                match extract_name(debug_info, &self.unit, &subroutine_type_node) {
-                                    Ok(Some(name_attr)) => VariableType::Other(name_attr),
-                                    Ok(None) => VariableType::Unknown,
-                                    Err(error) => VariableType::Other(format!(
-                                        "Error: evaluating subroutine type name: {error:?} "
-                                    )),
-                                };
-                        }
-                        other_attribute_value => {
-                            child_variable.set_value(VariableValue::Error(format!(
-                                "Unimplemented: Attribute Value for DW_AT_type {:.100}",
-                                format!("{other_attribute_value:?}")
-                            )));
-                        }
-                    },
-
-                    Ok(None) => {
-                        // TODO: Better indication for no return value
-                        child_variable
-                            .set_value(VariableValue::Valid("<No Return Value>".to_string()));
-                        child_variable.type_name = VariableType::Unknown;
-                    }
-
-                    Err(error) => {
-                        child_variable.set_value(VariableValue::Error(format!(
-                            "Error: Failed to decode subroutine type reference: {error:?}"
-                        )));
-                    }
-                }
+                child_variable.type_name = VariableType::Other("function".into());
+                child_variable.read_only = true;
+                child_variable.variable_node_type = VariableNodeType::DoNotRecurse;
+                child_variable.set_value(VariableValue::Valid(
+                    child_variable.memory_location.to_string(),
+                ));
             }
             other @ (gimli::DW_TAG_typedef
             | gimli::DW_TAG_const_type
@@ -1191,7 +1123,10 @@ impl UnitInfo {
                                 type_name.unwrap_or_else(|| "<unnamed typedef>".to_string()),
                             )
                         }
-                        gimli::DW_TAG_const_type => Modifier::Const,
+                        gimli::DW_TAG_const_type => {
+                            child_variable.read_only = true;
+                            Modifier::Const
+                        }
                         gimli::DW_TAG_volatile_type => Modifier::Volatile,
                         gimli::DW_TAG_restrict_type => Modifier::Restrict,
                         gimli::DW_TAG_atomic_type => Modifier::Atomic,
@@ -1230,6 +1165,98 @@ impl UnitInfo {
         child_variable.extract_value(memory, cache);
         cache.update_variable(child_variable)?;
 
+        Ok(())
+    }
+
+    /// Only a pointer stored in memory requires a load from its slot.
+    #[allow(clippy::too_many_arguments)]
+    fn extract_indirect(
+        &self,
+        debug: &DebugInfo,
+        node: &DebuggingInformationEntry<GimliReader>,
+        parent: &Variable,
+        var: &mut Variable,
+        memory: &mut dyn MemoryInterface,
+        cache: &mut VariableCache,
+        frame: StackFrameInfo<'_>,
+        name: Option<String>,
+    ) -> Result<(), DebugError> {
+        let width = extract_byte_size(node).unwrap_or(u64::from(self.unit.encoding().address_size));
+        var.byte_size = Some(width);
+        var.type_name = VariableType::Pointer(name);
+        self.process_memory_location(debug, node, parent, var, memory, frame)?;
+        let target = match node.attr(gimli::DW_AT_type)? {
+            Some(attr) => Some(debug.resolve_die_reference_with_unit(&attr, self)?),
+            None => None,
+        };
+        let function = target
+            .as_ref()
+            .is_some_and(|(_, die)| die.tag() == gimli::DW_TAG_subroutine_type);
+        if function {
+            var.type_name = VariableType::Other("function pointer".into());
+        }
+        let address = if matches!(width, 1 | 2 | 4 | 8) {
+            var.memory_location
+                .read_raw(memory, width as usize, debug.endianness())
+        } else {
+            Err(DebugError::Other("Unsupported pointer width".into()))
+        };
+        let address = match address {
+            Ok(value) => value as u64,
+            Err(error) => {
+                var.set_value(VariableValue::Error(format!(
+                    "Cannot read pointer: {error}"
+                )));
+                return Ok(());
+            }
+        };
+        if address == 0 {
+            var.set_value(VariableValue::Valid("NULL".into()));
+            var.variable_node_type = VariableNodeType::DoNotRecurse;
+            var.read_only = true;
+            return Ok(());
+        }
+        if node.tag() != gimli::DW_TAG_pointer_type {
+            if let Some((unit, die)) = target {
+                // A reference aliases the target, whose size can differ from the pointer's.
+                var.memory_location = VariableLocation::Address(address);
+                var.byte_size = None;
+                var.value = VariableValue::Empty;
+                unit.extract_type(debug, &die, parent, var, memory, cache, frame)?;
+                let modifier = if node.tag() == gimli::DW_TAG_reference_type {
+                    Modifier::Reference
+                } else {
+                    Modifier::RvalueReference
+                };
+                var.type_name = VariableType::Modified(modifier, Box::new(var.type_name.clone()));
+            } else {
+                var.set_value(VariableValue::Error("Missing reference type".into()));
+            }
+            return Ok(());
+        }
+        var.set_value(VariableValue::Valid(format!(
+            "0x{address:0width$X}",
+            width = width as usize * 2
+        )));
+        let Some((unit, die)) = target else {
+            return Ok(());
+        };
+        if function || cache.has_children(var) {
+            return Ok(());
+        }
+        let mut pointee = cache.create_variable(var.variable_key, Some(unit))?;
+        pointee.name = VariableName::Named(match &var.name {
+            VariableName::Named(name) if name.starts_with("Some ") => name.replacen('&', "*", 1),
+            VariableName::Indexed(index) => format!("*[{index}]"),
+            name => format!("*{name}"),
+        });
+        pointee.memory_location = VariableLocation::Address(address);
+        unit.extract_type(debug, &die, var, &mut pointee, memory, cache, frame)?;
+        if matches!(pointee.type_name.inner(), VariableType::Base(name) if name == "()") {
+            cache.remove_cache_entry(pointee.variable_key)?;
+        } else if var.language != gimli::DW_LANG_Rust {
+            var.type_name = VariableType::Pointer(Some(pointee.type_name()));
+        }
         Ok(())
     }
 
@@ -1396,29 +1423,30 @@ impl UnitInfo {
             return Ok(());
         }
 
-        let value = if let VariableLocation::Address(address) = child_variable.memory_location {
-            // NOTE: hard-coding value of variable.byte_size to 1 ... replace with code if necessary.
-            let mut buff = 0u8;
-            memory.read(address, std::slice::from_mut(&mut buff))?;
-            let this_enum_const_value = buff.to_string();
-
-            let enumumerator_value = match enumerator_values
-                .iter()
-                .find(|(_name, value)| value.to_string() == this_enum_const_value)
+        let size = child_variable.byte_size.unwrap_or(1) as usize;
+        let value =
+            match child_variable
+                .memory_location
+                .read_raw(memory, size, debug_info.endianness())
             {
-                Some((name, _value)) => name,
-                None => &VariableName::Named("<Error: Unresolved enum value>".to_string()),
+                Ok(raw) => {
+                    let mask = u128::MAX >> (128 - size * 8);
+                    enumerator_values
+                        .iter()
+                        .find(|(_, value)| {
+                            value
+                                .to_string()
+                                .parse::<i128>()
+                                .is_ok_and(|v| (v as u128 & mask) == raw)
+                        })
+                        .map(|(name, _)| {
+                            self.language
+                                .format_enum_value(&child_variable.type_name, name)
+                        })
+                        .unwrap_or_else(|| VariableValue::Valid(raw.to_string()))
+                }
+                Err(error) => VariableValue::Error(format!("Cannot read enum: {error}")),
             };
-
-            self.language
-                .format_enum_value(&child_variable.type_name, enumumerator_value)
-        } else {
-            VariableValue::Error(format!(
-                "Unsupported variable location {:?}",
-                child_variable.memory_location
-            ))
-        };
-
         child_variable.set_value(value);
 
         Ok(())
@@ -1640,6 +1668,7 @@ impl UnitInfo {
                     child_variable.set_value(value_from_expression);
                 }
                 ExpressionResult::Location(VariableLocation::Unavailable) => {
+                    child_variable.memory_location = VariableLocation::Unavailable;
                     child_variable.set_value(VariableValue::Error(
                         "<value optimized away by compiler, out of scope, or dropped>".to_string(),
                     ));
@@ -1657,12 +1686,24 @@ impl UnitInfo {
             }
         }
 
-        self.handle_memory_location_special_cases(
-            node_die.offset(),
-            child_variable,
-            parent_variable,
-            memory,
-        );
+        child_variable.endian = debug_info.endianness();
+        if let VariableName::Indexed(index) = child_variable.name {
+            // The stride may be unknown until we encounter the underlying
+            // pointer or base type beneath a typedef or volatile qualifier.
+            if let Some(stride) = child_variable.byte_size {
+                child_variable.memory_location = index
+                    .checked_mul(stride)
+                    .map(|offset| parent_variable.memory_location.offset_by(offset))
+                    .unwrap_or_else(|| VariableLocation::Error("Array offset overflow".into()));
+            }
+        } else if child_variable.memory_location == VariableLocation::Unknown {
+            child_variable.memory_location = parent_variable.memory_location.clone();
+        }
+        child_variable.read_only |= parent_variable.read_only
+            || matches!(
+                child_variable.memory_location,
+                VariableLocation::Pieces { .. }
+            );
 
         Ok(())
     }
@@ -1710,18 +1751,7 @@ impl UnitInfo {
                         .convert_incomplete()?,
 
                     gimli::AttributeValue::Udata(offset_from_location) => {
-                        let location = if let VariableLocation::Address(address) = parent_location {
-                            let Some(location) = address.checked_add(offset_from_location) else {
-                                return Err(DebugError::WarnAndContinue {
-                                    message: "Overflow calculating variable address".to_string(),
-                                });
-                            };
-
-                            VariableLocation::Address(location)
-                        } else {
-                            parent_location.clone()
-                        };
-
+                        let location = parent_location.offset_by(offset_from_location);
                         ExpressionResult::Location(location)
                     }
 
@@ -1846,10 +1876,14 @@ impl UnitInfo {
                 "Error: expr_to_piece() returned 0 results".to_string(),
             )));
         }
-        if pieces.len() > 1 {
-            return Ok(ExpressionResult::Location(VariableLocation::Error(
-                "<unsupported memory implementation>".to_string(),
-            )));
+        if pieces.len() > 1 || pieces[0].size_in_bits.is_some() {
+            return crate::pieces::assemble(
+                &pieces,
+                frame_info.registers,
+                memory,
+                debug_info.endianness(),
+            )
+            .map(ExpressionResult::Location);
         }
 
         let result = match &pieces[0].location {
@@ -1949,122 +1983,6 @@ impl UnitInfo {
         }
     }
 
-    /// A helper function, to handle memory_location for special cases, such as array members, pointers, and intermediate nodes.
-    /// Normally, the memory_location is calculated before the type is calculated,
-    ///     but special cases require the type related info of the variable to correctly compute the memory_location.
-    fn handle_memory_location_special_cases(
-        &self,
-        unit_ref: UnitOffset,
-        child_variable: &mut Variable,
-        parent_variable: &Variable,
-        memory: &mut dyn MemoryInterface,
-    ) {
-        let location = if let VariableName::Indexed(child_member_index) = child_variable.name {
-            // Push the array member to the proper location according to its index.
-            if let VariableLocation::Address(address) = parent_variable.memory_location {
-                if let Some(byte_size) = child_variable.byte_size {
-                    let Some(location) = address.checked_add(child_member_index * byte_size) else {
-                        child_variable.set_value(VariableValue::Error(
-                            "Overflow calculating variable address".to_string(),
-                        ));
-                        return;
-                    };
-
-                    VariableLocation::Address(location)
-                } else {
-                    // If this array member doesn't have a byte_size, it may be because it is the first member of an array itself.
-                    // In this case, the byte_size will be calculated when the nested array members are resolved.
-                    // The first member of an array will have a memory location of the same as it's parent.
-                    parent_variable.memory_location.clone()
-                }
-            } else {
-                VariableLocation::Unavailable
-            }
-        } else if child_variable.memory_location == VariableLocation::Unknown {
-            // Non-array members can inherit their memory location from their parent, but only if the parent has a valid memory location.
-            if self.is_pointer(child_variable, parent_variable, unit_ref) {
-                match &parent_variable.memory_location {
-                    address @ (VariableLocation::Address(_)
-                    | VariableLocation::RegisterValue(_)) => {
-                        // Now, retrieve the location by reading the adddress pointed to by the parent variable.
-                        match memory.read_word_32(address.memory_address().unwrap()) {
-                            Ok(memory_location) => {
-                                VariableLocation::Address(memory_location as u64)
-                            }
-                            Err(error) => {
-                                tracing::debug!(
-                                    "Failed to read referenced variable address from memory location {} : {error}.",
-                                    parent_variable.memory_location
-                                );
-                                VariableLocation::Error(format!(
-                                    "Failed to read referenced variable address from memory location {} : {error}.",
-                                    parent_variable.memory_location
-                                ))
-                            }
-                        }
-                    }
-                    other => VariableLocation::Unsupported(format!(
-                        "Location {other:?} not supported for referenced variables."
-                    )),
-                }
-            } else {
-                // If the parent variable is not a pointer, or it is a pointer to the actual data location
-                // (not the address of the data location) then it can inherit it's memory location from it's parent.
-                parent_variable.memory_location.clone()
-            }
-        } else {
-            return;
-        };
-
-        child_variable.memory_location = location;
-    }
-
-    /// Returns `true` if the variable is a pointer, `false` otherwise.
-    fn is_pointer(
-        &self,
-        child_variable: &mut Variable,
-        parent_variable: &Variable,
-        unit_ref: UnitOffset,
-    ) -> bool {
-        // Address Pointer Conditions (any of):
-        // 1. Variable names that start with '*' (e.g '*__0), AND the variable is a variant of the parent.
-        // 2. Pointer names that start with '*' (e.g. '*const u8')
-        // 3. Pointers to base types (includes &str types)
-        // 4. Pointers to variable names that start with `*`
-        // 5. Pointers to types with refrenced memory addresses (e.g. variants, generics, arrays, etc.)
-        (matches!(child_variable.name, VariableName::Named(ref var_name) if var_name.starts_with('*'))
-                && matches!(parent_variable.role, VariantRole::VariantPart(_)))
-            || matches!(&parent_variable.type_name, VariableType::Pointer(Some(pointer_name)) if pointer_name.starts_with('*'))
-            || (matches!(&parent_variable.type_name, VariableType::Pointer(_))
-                && (matches!(child_variable.type_name, VariableType::Base(_))
-                    || matches!(child_variable.type_name, VariableType::Struct(ref type_name) if type_name.starts_with("&str"))
-                    || matches!(child_variable.name, VariableName::Named(ref var_name) if var_name.starts_with('*'))
-                    || self.has_address_pointer(unit_ref).unwrap_or_else(|error| {
-                        child_variable.set_value(VariableValue::Error(format!("Failed to determine if a struct has variant or generic type fields: {error}")));
-                        false
-                    })))
-    }
-
-    /// A helper function to determine if the type we are referencing requires a pointer to the address of the referenced variable (e.g. variants, generics, arrays, etc.)
-    fn has_address_pointer(&self, unit_ref: UnitOffset) -> Result<bool, DebugError> {
-        let mut entries_tree = self.unit.entries_tree(Some(unit_ref))?;
-        let entry_node = entries_tree.root()?;
-        if matches!(
-            entry_node.entry().tag(),
-            gimli::DW_TAG_array_type | gimli::DW_TAG_enumeration_type | gimli::DW_TAG_union_type
-        ) {
-            return Ok(true);
-        }
-        // If the child node has a variant_part, then the variant will be a pointer to the address of the referenced variable.
-        let mut child_nodes = entry_node.children();
-        while let Some(child_node) = child_nodes.next()? {
-            if child_node.entry().tag() == gimli::DW_TAG_variant_part {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Returns the `DW_AT_name` attribute in the subtree of a given node or recurses into the node referenced by the `DW_AT_type` attribute.
     pub(crate) fn extract_type_name(
         &self,
@@ -2105,6 +2023,18 @@ impl UnitInfo {
         match self.extract_bitfield_info(child_variable, entry) {
             Ok(Some(bitfield)) => {
                 if let Some(byte_size) = child_variable.byte_size {
+                    let offset = match bitfield.offset {
+                        BitOffset::FromLsb(n) | BitOffset::FromMsb(n) => n,
+                    };
+                    if !(1..=16).contains(&byte_size)
+                        || bitfield.length == 0
+                        || offset.saturating_add(bitfield.length) > byte_size * 8
+                    {
+                        child_variable.read_only = true;
+                        child_variable
+                            .set_value(VariableValue::Error("Invalid bitfield extent".into()));
+                        return Ok(());
+                    }
                     let bitfield = bitfield.normalize(byte_size);
                     child_variable.type_name = VariableType::Bitfield(
                         bitfield,

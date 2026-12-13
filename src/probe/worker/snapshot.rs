@@ -185,9 +185,6 @@ impl ProbeWorker {
             2,
             frame_info,
         );
-        if self.debug.inspection_ram().is_some() {
-            return Ok(());
-        }
         self.refresh_cpp_local_values(core, frame_index)
     }
 
@@ -231,9 +228,6 @@ impl ProbeWorker {
                 frame_info,
             )
             .map_err(|error| format!("展开局部变量失败: {error}"))?;
-        if self.debug.inspection_ram().is_some() {
-            return Ok(());
-        }
         self.refresh_cpp_local_values(core, frame_index)
     }
 
@@ -244,6 +238,9 @@ impl ProbeWorker {
         variable_ref: i64,
         new_value: String,
     ) -> Result<(), String> {
+        if self.debug.inspection_ram().is_some() {
+            return Err("Agent 调试快照只允许读取局部变量".to_owned());
+        }
         if !self.target_state.is_halted() {
             return Err("目标运行时不能写入局部变量".to_owned());
         }
@@ -267,7 +264,12 @@ impl ProbeWorker {
             .ok_or_else(|| "局部变量不存在或已失效".to_owned())?;
         let has_children =
             cache.has_children(&variable) || variable.variable_node_type.is_deferred();
-        if !is_variable_writable(&variable, has_children) {
+        if !is_variable_writable(&variable, has_children)
+            || (variable.is_cpp()
+                && !self
+                    .local_value_overrides
+                    .contains_key(&(frame_index, variable_ref)))
+        {
             return Err(format!(
                 "局部变量 {} 当前不可写（仅支持非 const 内存标量/位域）",
                 variable.name
@@ -280,7 +282,7 @@ impl ProbeWorker {
             ));
         };
 
-        if is_cpp_language(variable.language) {
+        if variable.is_cpp() {
             let size = variable
                 .byte_size
                 .and_then(|s| usize::try_from(s).ok())
@@ -300,7 +302,7 @@ impl ProbeWorker {
                 None
             };
             let encoded = encode_cpp_scalar_write(
-                variable.type_name.inner(),
+                &cpp_scalar_type(&variable),
                 size,
                 &new_value,
                 existing_raw,
@@ -327,30 +329,22 @@ impl ProbeWorker {
         core: &mut probe_rs::Core<'_>,
         frame_index: usize,
     ) -> Result<(), String> {
-        let variables = self
+        let cache = self
             .stack
             .frames
             .get(frame_index)
             .and_then(|frame| frame.local_variables.as_ref())
-            .map(all_cached_variables)
-            .unwrap_or_default();
-        let debug_info = self
-            .debug_info
-            .as_ref()
-            .ok_or_else(|| "请先加载 ELF 调试信息".to_owned())?;
-        let endian = debug_info.endianness();
-        // Only clear overrides belonging to `frame_index`; keep other frames intact.
-        self.local_value_overrides
-            .retain(|(frame, _), _| *frame != frame_index);
-        for variable in variables {
-            if !is_cpp_language(variable.language) {
-                continue;
-            }
-            if let Some(value) = read_cpp_variable_value(core, &variable, endian) {
-                self.local_value_overrides
-                    .insert((frame_index, i64::from(variable.variable_key())), value);
-            }
-        }
+            .ok_or_else(|| "该栈帧没有局部变量信息".to_owned())?;
+        let mut memory = Inspection {
+            core,
+            ram: self.debug.inspection_ram(),
+        };
+        refresh_cpp_values(
+            cache,
+            frame_index,
+            &mut memory,
+            &mut self.local_value_overrides,
+        );
         Ok(())
     }
 
@@ -427,13 +421,19 @@ impl ProbeWorker {
                 bp
             })
             .collect();
-        let variables = self
+        let mut variables = self
             .stack
             .frames
             .get(self.selected_frame)
             .and_then(|frame| frame.local_variables.as_ref())
             .map(|cache| flatten_variables(cache, self.selected_frame, &self.local_value_overrides))
             .unwrap_or_default();
+        if self.debug.inspection_ram().is_some() {
+            for variable in &mut variables {
+                variable.writable = false;
+                variable.editable_value = None;
+            }
+        }
         DebugSnapshot {
             revision: self.debug_revision,
             last_handled_request_id: self.last_handled_request_id,

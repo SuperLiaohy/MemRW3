@@ -1,10 +1,10 @@
 //! Constrain memory access initiated by DWARF expressions while unwinding an
 //! Agent-provided program. Never service writes through the inspection adapter.
-use probe_rs::{Core, Error, MemoryInterface};
+use probe_rs::{Error, MemoryInterface};
 use std::ops::Range;
 
-pub(super) struct Inspection<'a, 'b> {
-    pub core: &'a mut Core<'b>,
+pub(super) struct Inspection<'a, M> {
+    pub core: &'a mut M,
     pub ram: Option<&'a [Range<u64>]>,
 }
 fn denied() -> Error {
@@ -35,7 +35,7 @@ macro_rules! reader {
         }
     };
 }
-impl MemoryInterface for Inspection<'_, '_> {
+impl<M: MemoryInterface> MemoryInterface for Inspection<'_, M> {
     reader!(read_8, write_8, u8);
     reader!(read_16, write_16, u16);
     reader!(read_32, write_32, u32);

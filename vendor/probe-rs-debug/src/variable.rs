@@ -226,7 +226,7 @@ impl Bitfield {
     }
 
     pub(crate) fn mask(&self) -> u128 {
-        (1 << self.length) - 1
+        u128::MAX >> (128 - self.length)
     }
 
     pub(crate) fn extract(&self, value: u128) -> u128 {
@@ -263,6 +263,10 @@ pub enum Modifier {
 
     /// The type is an alias with the given name.
     Typedef(String),
+    /// C++ reference after resolving its target location.
+    Reference,
+    /// C++ rvalue reference after resolving its target location.
+    RvalueReference,
 }
 
 /// The variants of VariableType allows us to streamline the conditional logic that requires
@@ -417,6 +421,11 @@ pub enum VariableLocation {
     Value,
     /// The variable is stored in a register, and the value is read from there.
     RegisterValue(RegisterValue),
+    /// A read-only, assembled DWARF location. Subobjects share the same bytes.
+    Pieces {
+        bytes: std::sync::Arc<[u8]>,
+        offset: usize,
+    },
     /// There was an error evaluating the variable location.
     Error(String),
     /// Support for handling the location of this variable is not (yet) implemented.
@@ -424,16 +433,74 @@ pub enum VariableLocation {
 }
 
 impl VariableLocation {
+    /// Offset into an object without treating the contents as an address.
+    pub(crate) fn offset_by(&self, delta: u64) -> Self {
+        match self {
+            Self::Address(base) => base.checked_add(delta).map(Self::Address),
+            Self::Pieces { bytes, offset } => usize::try_from(delta)
+                .ok()
+                .and_then(|d| offset.checked_add(d))
+                .filter(|&o| o < bytes.len())
+                .map(|offset| Self::Pieces {
+                    bytes: bytes.clone(),
+                    offset,
+                }),
+            _ if delta == 0 => Some(self.clone()),
+            _ => None,
+        }
+        .unwrap_or_else(|| Self::Error("Invalid subobject offset".into()))
+    }
+
+    /// Read a scalar from its storage exactly once. Register values are already
+    /// numbers, whereas memory and assembled pieces use target byte order.
+    pub fn read_raw(
+        &self,
+        memory: &mut dyn MemoryInterface,
+        size: usize,
+        endian: RunTimeEndian,
+    ) -> Result<u128, DebugError> {
+        let invalid = || DebugError::Other("Invalid scalar storage or width".into());
+        if !(1..=16).contains(&size) {
+            return Err(invalid());
+        }
+        let mut buf = [0u8; 16];
+        let out = &mut buf[..size];
+        match self {
+            Self::Address(address) => {
+                address.checked_add(size as u64 - 1).ok_or_else(invalid)?;
+                memory.read(*address, out)?;
+            }
+            Self::RegisterValue(value) => {
+                let width = match value {
+                    RegisterValue::U32(_) => 4,
+                    RegisterValue::U64(_) => 8,
+                    RegisterValue::U128(_) => 16,
+                };
+                if size > width {
+                    return Err(invalid());
+                }
+                return Ok(TryInto::<u128>::try_into(*value)? & (u128::MAX >> ((16 - size) * 8)));
+            }
+            Self::Pieces { bytes, offset } => {
+                out.copy_from_slice(
+                    bytes
+                        .get(*offset..)
+                        .and_then(|b| b.get(..size))
+                        .ok_or_else(invalid)?,
+                );
+            }
+            _ => return Err(invalid()),
+        }
+        if endian == RunTimeEndian::Big {
+            out.reverse();
+        }
+        Ok(u128::from_le_bytes(buf))
+    }
+
     /// Return the memory address, if available. Otherwise an error is returned.
     pub fn memory_address(&self) -> Result<u64, DebugError> {
         match self {
             VariableLocation::Address(address) => Ok(*address),
-            VariableLocation::RegisterValue(address) => match TryInto::<u64>::try_into(*address) {
-                Ok(address) => Ok(address),
-                Err(_) => Err(DebugError::WarnAndContinue {
-                    message: "Register value is not a valid address".to_string(),
-                }),
-            },
             VariableLocation::Error(error) => Err(DebugError::WarnAndContinue {
                 message: error.clone(),
             }),
@@ -447,6 +514,7 @@ impl VariableLocation {
     pub fn valid(&self) -> bool {
         match self {
             VariableLocation::Address(_)
+            | VariableLocation::Pieces { .. }
             | VariableLocation::RegisterValue(_)
             | VariableLocation::Value
             | VariableLocation::Unknown => true,
@@ -460,6 +528,7 @@ impl std::fmt::Display for VariableLocation {
         match self {
             VariableLocation::Unknown => "<unknown value>".fmt(f),
             VariableLocation::Unavailable => "<value not available>".fmt(f),
+            VariableLocation::Pieces { .. } => "<DW_OP_piece>".fmt(f),
             VariableLocation::Address(address) => {
                 write!(f, "{address:#010X}")
             }
@@ -512,6 +581,12 @@ pub struct Variable {
     pub variable_node_type: VariableNodeType,
     /// The starting location/address in memory where this Variable's value is stored.
     pub memory_location: VariableLocation,
+    /// Inherited restrictions on a const or fragmented object's descendants.
+    pub read_only: bool,
+    /// DWARF base type encoding, retained across typedefs and qualifiers.
+    pub encoding: Option<gimli::DwAte>,
+    /// Byte order of the owning debug image.
+    pub endian: RunTimeEndian,
     /// The size of this variable in bytes.
     pub byte_size: Option<u64>,
     /// The role of this variable.
@@ -519,6 +594,60 @@ pub struct Variable {
 }
 
 impl Variable {
+    /// Whether this variable uses the application's C++ scalar formatter.
+    pub fn is_cpp(&self) -> bool {
+        Self::is_cpp_language(self.language)
+    }
+
+    /// Test the DWARF language code without creating a variable.
+    pub fn is_cpp_language(language: DwLang) -> bool {
+        matches!(
+            language,
+            gimli::DW_LANG_C_plus_plus
+                | gimli::DW_LANG_C_plus_plus_03
+                | gimli::DW_LANG_C_plus_plus_11
+                | gimli::DW_LANG_C_plus_plus_14
+                | gimli::DW_LANG_C_plus_plus_17
+                | gimli::DW_LANG_C_plus_plus_20
+        )
+    }
+
+    /// Whether the DWARF evaluator has already supplied a usable value.
+    pub fn has_value(&self) -> bool {
+        matches!(self.value, VariableValue::Valid(_))
+    }
+
+    /// Determine signedness using the base DIE first. Old producers may
+    /// omit the encoding or spell the same C integer type in different orders.
+    pub fn integer_signedness(&self) -> Option<bool> {
+        let base = match self.type_name.inner() {
+            VariableType::Bitfield(_, ty) => ty.inner(),
+            ty => ty,
+        };
+        let VariableType::Base(name) = base else {
+            return None;
+        };
+        match self.encoding {
+            Some(gimli::DW_ATE_signed | gimli::DW_ATE_signed_char) => Some(true),
+            Some(gimli::DW_ATE_unsigned | gimli::DW_ATE_unsigned_char | gimli::DW_ATE_boolean) => {
+                Some(false)
+            }
+            Some(_) => None,
+            None if matches!(name.as_str(), "_Bool" | "bool") => Some(false),
+            None if !name.is_empty()
+                && name.split_whitespace().all(|word| {
+                    matches!(
+                        word,
+                        "char" | "signed" | "unsigned" | "short" | "int" | "long"
+                    )
+                }) =>
+            {
+                Some(!name.contains("unsigned"))
+            }
+            None => None,
+        }
+    }
+
     /// In most cases, Variables will be initialized with their ELF references so that we resolve
     /// their data types and values on demand.
     pub fn new(unit_info: Option<&UnitInfo>) -> Variable {
@@ -536,6 +665,9 @@ impl Variable {
             type_name: Default::default(),
             variable_node_type: Default::default(),
             memory_location: Default::default(),
+            read_only: false,
+            encoding: None,
+            endian: RunTimeEndian::Little,
             byte_size: None,
             role: Default::default(),
         }
@@ -583,7 +715,8 @@ impl Variable {
     ) -> Result<(), DebugError> {
         let valid_value = self.is_valid();
         let valid_type = self.type_name != VariableType::Unknown;
-        let valid_memory = self.memory_location.valid();
+        let valid_memory =
+            !self.read_only && matches!(self.memory_location, VariableLocation::Address(_));
         if !valid_value || !valid_type || !valid_memory {
             // Insufficient data available.
             Err(DebugError::Other(format!(
@@ -598,11 +731,17 @@ impl Variable {
                     message: format!("Invalid data value={new_value:?}: {error}"),
                 })?;
 
-            // Now update the cache with the new value for this variable.
+            // Invalidate the previous value so extract_value reads the target
+            // instead of echoing the supplied text.
             let mut cache_variable = self.clone();
-            cache_variable.value = VariableValue::Valid(new_value);
+            cache_variable.value = VariableValue::Empty;
             cache_variable.extract_value(memory, variable_cache);
             variable_cache.update_variable(&cache_variable)?;
+            if !cache_variable.is_valid() {
+                return Err(DebugError::Other(
+                    "Write succeeded but readback failed".into(),
+                ));
+            }
             Ok(())
         }
     }
@@ -690,6 +829,11 @@ impl Variable {
             return;
         }
 
+        // C++ scalar evaluation is performed by MemRW3 after modifiers and
+        // bitfields are complete. Do not poison the location before that pass.
+        if self.is_cpp() {
+            return;
+        }
         tracing::trace!(
             "Extracting value for {:?}, type={:?}",
             self.name,

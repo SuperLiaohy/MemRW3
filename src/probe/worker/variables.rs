@@ -24,30 +24,33 @@ pub(super) fn flatten_variables(
             let reference = i64::from(variable.variable_key());
             let has_children =
                 cache.has_children(&variable) || variable.variable_node_type.is_deferred();
-            let type_name = if is_cpp_language(variable.language) {
+            let type_name = if variable.is_cpp() {
                 cpp_type_name(&variable.type_name)
             } else {
                 variable.type_name()
             };
-            let writable = is_variable_writable(&variable, has_children);
-            let (value, editable_value) =
-                if let Some(override_entry) = value_overrides.get(&(frame_index, reference)) {
-                    (
-                        override_entry.display.clone(),
-                        writable.then(|| override_entry.editable.clone()).flatten(),
-                    )
-                } else if is_cpp_language(variable.language) && !variable.is_valid() {
-                    let display = if has_children {
-                        format!("<{type_name}>")
-                    } else {
-                        "<当前值不可用>".to_owned()
-                    };
-                    (display, None)
+            let override_value = value_overrides.get(&(frame_index, reference));
+            let writable = is_variable_writable(&variable, has_children)
+                && (!variable.is_cpp() || override_value.is_some());
+            let (value, editable_value) = if let Some(override_entry) = override_value {
+                (
+                    override_entry.display.clone(),
+                    writable.then(|| override_entry.editable.clone()).flatten(),
+                )
+            } else if variable.is_cpp()
+                && (!variable.is_valid() || (!has_children && !variable.has_value()))
+            {
+                let display = if has_children {
+                    format!("<{type_name}>")
                 } else {
-                    let display = variable.to_string(cache);
-                    let editable = writable.then(|| default_editable_value(&display));
-                    (display, editable)
+                    "<当前值不可用>".to_owned()
                 };
+                (display, None)
+            } else {
+                let display = variable.to_string(cache);
+                let editable = writable.then(|| default_editable_value(&display));
+                (display, editable)
+            };
             out.push(VariableView {
                 reference,
                 parent_reference: display_parent,
@@ -83,6 +86,10 @@ pub(super) fn flatten_variables(
 
 pub(super) fn is_variable_writable(variable: &Variable, has_children: bool) -> bool {
     !has_children
+        && variable.is_valid()
+        && (variable.is_cpp() || variable.has_value())
+        && !variable.read_only
+        && variable.byte_size.is_some_and(|n| (1..=16).contains(&n))
         && !has_const_modifier(&variable.type_name)
         && matches!(variable.memory_location, VariableLocation::Address(_))
         && matches!(
@@ -110,30 +117,22 @@ fn default_editable_value(display: &str) -> String {
         .to_owned()
 }
 
-pub(super) fn all_cached_variables(cache: &VariableCache) -> Vec<Variable> {
-    fn visit(cache: &VariableCache, parent: ObjectRef, out: &mut Vec<Variable>) {
-        let children: Vec<_> = cache.get_children(parent).cloned().collect();
-        for variable in children {
-            visit(cache, variable.variable_key(), out);
-            out.push(variable);
+pub(super) fn refresh_cpp_values(
+    cache: &VariableCache,
+    frame_index: usize,
+    memory: &mut super::inspect_memory::Inspection<'_, impl MemoryInterface>,
+    overrides: &mut HashMap<(usize, i64), LocalValueOverride>,
+) {
+    overrides.retain(|(index, _), _| *index != frame_index);
+    let mut pending = vec![cache.root_variable().variable_key()];
+    while let Some(key) = pending.pop() {
+        for variable in cache.get_children(key) {
+            pending.push(variable.variable_key());
+            if let Some(value) = read_cpp_variable_value(memory, variable, variable.endian) {
+                overrides.insert((frame_index, i64::from(variable.variable_key())), value);
+            }
         }
     }
-
-    let mut variables = Vec::new();
-    visit(cache, cache.root_variable().variable_key(), &mut variables);
-    variables
-}
-
-pub(super) fn is_cpp_language(language: gimli::DwLang) -> bool {
-    matches!(
-        language,
-        gimli::DW_LANG_C_plus_plus
-            | gimli::DW_LANG_C_plus_plus_03
-            | gimli::DW_LANG_C_plus_plus_11
-            | gimli::DW_LANG_C_plus_plus_14
-            | gimli::DW_LANG_C_plus_plus_17
-            | gimli::DW_LANG_C_plus_plus_20
-    )
 }
 
 pub(super) fn cpp_type_name(variable_type: &VariableType) -> String {
@@ -151,6 +150,8 @@ pub(super) fn cpp_type_name(variable_type: &VariableType) -> String {
         VariableType::Modified(modifier, inner) => match modifier {
             Modifier::Typedef(name) => name.clone(),
             Modifier::Const => format!("const {}", cpp_type_name(inner)),
+            Modifier::Reference => format!("{}&", cpp_type_name(inner)),
+            Modifier::RvalueReference => format!("{}&&", cpp_type_name(inner)),
             Modifier::Volatile => format!("volatile {}", cpp_type_name(inner)),
             Modifier::Restrict => format!("restrict {}", cpp_type_name(inner)),
             Modifier::Atomic => format!("_Atomic {}", cpp_type_name(inner)),
@@ -162,42 +163,47 @@ pub(super) fn cpp_type_name(variable_type: &VariableType) -> String {
     }
 }
 
+/// Keep the original spelling for display, but use the same DWARF encoding
+/// for both the formatter and the write parser.
+pub(super) fn cpp_scalar_type(variable: &Variable) -> std::borrow::Cow<'_, VariableType> {
+    use std::borrow::Cow;
+    let ty = variable.type_name.inner();
+    let Some(signed) = variable.integer_signedness() else {
+        return Cow::Borrowed(ty);
+    };
+    if matches!(ty, VariableType::Base(name) if matches!(name.as_str(), "char" | "bool" | "_Bool"))
+    {
+        return Cow::Borrowed(ty);
+    }
+    let int = VariableType::Base(if signed { "int" } else { "unsigned int" }.into());
+    Cow::Owned(match ty {
+        VariableType::Bitfield(field, _) => VariableType::Bitfield(*field, Box::new(int)),
+        _ => int,
+    })
+}
+
 pub(super) fn read_cpp_variable_value(
-    core: &mut probe_rs::Core<'_>,
+    memory: &mut impl MemoryInterface,
     variable: &Variable,
     endian: gimli::RunTimeEndian,
 ) -> Option<LocalValueOverride> {
-    let size = usize::try_from(variable.byte_size?).ok()?;
-    if size == 0 || size > 16 {
+    // Preserve symbolic enums, constants, pointer addresses and diagnostics.
+    if !variable.is_cpp()
+        || !variable.is_valid()
+        || variable.has_value()
+        || !matches!(
+            variable.type_name.inner(),
+            VariableType::Base(_) | VariableType::Bitfield(..)
+        )
+    {
         return None;
     }
-    let (mut bytes, from_register) = match variable.memory_location {
-        VariableLocation::Address(address) => {
-            let mut bytes = vec![0u8; size];
-            core.read(address, &mut bytes).ok()?;
-            (bytes, false)
-        }
-        VariableLocation::RegisterValue(value) => {
-            let mut bytes = match value {
-                RegisterValue::U32(value) => value.to_le_bytes().to_vec(),
-                RegisterValue::U64(value) => value.to_le_bytes().to_vec(),
-                RegisterValue::U128(value) => value.to_le_bytes().to_vec(),
-            };
-            bytes.resize(size, 0);
-            (bytes, true)
-        }
-        _ => return None,
-    };
-    if !from_register && endian == gimli::RunTimeEndian::Big {
-        bytes.reverse();
-    }
-    let raw = bytes
-        .iter()
-        .enumerate()
-        .fold(0u128, |value, (index, byte)| {
-            value | (u128::from(*byte) << (index * 8))
-        });
-    format_cpp_raw_value(variable.type_name.inner(), size, raw)
+    let size = usize::try_from(variable.byte_size?).ok()?;
+    let raw = variable
+        .memory_location
+        .read_raw(memory, size, endian)
+        .ok()?;
+    format_cpp_raw_value(&cpp_scalar_type(variable), size, raw)
 }
 
 pub(super) fn format_cpp_raw_value(
@@ -251,17 +257,6 @@ pub(super) fn format_cpp_raw_value(
             editable: Some(raw.to_string()),
         }),
         VariableType::Base(_) => None,
-        VariableType::Enum(_) => Some(LocalValueOverride {
-            display: format!("{raw} (0x{raw:X})"),
-            editable: Some(raw.to_string()),
-        }),
-        VariableType::Pointer(_) => {
-            let text = format!("0x{raw:0width$X}", width = size * 2);
-            Some(LocalValueOverride {
-                editable: Some(text.clone()),
-                display: text,
-            })
-        }
         VariableType::Bitfield(bitfield, inner) => {
             let total_bits = (size as u64).checked_mul(8)?;
             let offset = match bitfield.offset {

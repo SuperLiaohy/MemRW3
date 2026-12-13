@@ -11,6 +11,7 @@ pub mod debug_step;
 pub mod function_die;
 /// Programming languages
 pub(crate) mod language;
+mod pieces;
 /// Target Register definitions, expanded from [`crate::core::registers::CoreRegister`] to include unwind specific information.
 pub mod registers;
 /// The source statement information used while identifying haltpoints for debug stepping and breakpoints.
