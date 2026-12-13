@@ -64,7 +64,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 | egui-notify | 0.22 | Toast 通知 |
 | fontdb / ttf-parser | 0.24 / 0.25 | 系统字体发现、TTC face 选择与中文字形校验 |
 | probe-rs | 0.31 | MCU 调试探针连接与采集 |
-| probe-rs-debug | 0.31 | 源码断点、源码级步进、调用栈和局部变量求值 |
+| probe-rs-debug | 0.31 + [本地补丁](vendor/probe-rs-debug/README.md) | 源码断点、源码级步进、调用栈和局部变量求值 |
 | capstone | 0.14 | ARM/Thumb/AArch64/RISC-V 反汇编 |
 | crossbeam-queue | 0.3 | 有界 lock-free 采集环形队列 |
 | gimli | 0.31 | DWARF 调试信息解析 |
@@ -204,6 +204,8 @@ cargo run --release
 - 断点面板只显示硬件容量和已有断点；新增断点统一通过源码/汇编双击或 `F9`
 - 源码断点支持规范化路径、构建路径后缀匹配，并会从空行/注释行向后查找最近的可执行行；断点列表显示最终解析行和硬件地址
 - 命中断点或点击“暂停”后，Chart 高频流自动停止，Debug 面板刷新 PC、CPU 寄存器、汇编、调用栈、原始栈内存和当前栈帧局部变量
+- 支持 DWARF 4 和 Clang 常用的 DWARF 5 索引名称、作用域和位置列表。编译器已删除或未提供有效位置的变量仍可能不可用
+- Cortex-M 到达已知栈顶后正常结束展开。调用栈不完整时仍可检查已恢复的帧，但会暂停依赖栈深的源码步过和步出。没有调用者时无法步出
 - 支持单指令、源码级步入、步过和步出；源码步过遇到已验证的直接调用时使用临时硬件断点跨过函数，源码步出优先运行到 unwind 得到的调用者地址，无法可靠加速时自动回退到硬件 single-step。每一步只按 DWARF 规范化文件路径和行号判断源码是否前进，不把同一行的列号变化误判为完成；Fault、watchpoint、软件断点和外部暂停会立即结束步进
 - Cortex-M 源码步进默认依赖 `DHCSR.C_MASKINTS`。需要额外屏蔽可屏蔽中断时，可在 Debug 设置中开启 PRIMASK 选项。步进结束后恢复原位，NMI 和 Fault 仍可能改变落点
 - C++ 局部变量会在 probe-rs-debug 完成位置求值后，由 MemRW3 补充基础整数、浮点、布尔、字符、枚举、指针和位域解码

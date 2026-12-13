@@ -255,12 +255,18 @@ enum TargetState {
 - `set_hw_breakpoint/clear_hw_breakpoint`
 - MemoryInterface 代码和栈读取
 
-高层调试使用 `probe-rs-debug 0.31`：
+高层调试使用 [probe-rs-debug 0.31 本地补丁](vendor/probe-rs-debug/README.md)。
 
 - `DebugInfo::get_source_location/get_breakpoint_location`
 - `DebugRegisters::from_core`
 - `DebugInfo::unwind`
 - `VariableCache` 的局部变量懒加载
+
+调试库按编译单元解析函数、变量和类型名，使用 `gimli` 的 `attr_string`、`die_ranges`、`attr_locations` 以及地址表处理 DWARF 4 和 5。寄存器、表达式求值和变量读取仍共用原有的内存访问策略。
+
+`worker/unwind.rs` 为 GUI、MCP 和源码步进提供同一套展开策略，最多保留 64 帧。Cortex-M 按当前 RAM 区和主栈符号限制 CFA，校验保存寄存器的实际读区间。异常切换栈后重新判断范围。仅最内层物理帧可以在缺少 LR 保存规则时尝试使用现场 LR，Thumb 调用点需要通过映像检查。内联帧按原顺序保留，递归检测比较物理 PC 和 SP。
+
+展开结果将合法帧、结束原因、首个普通调用位置分别返回。到达栈顶正常结束，遇到无效地址、循环或读失败时保留可用帧并报告诊断。步过和步出只使用完整栈深，步出加速目标来自本次停机的同一次展开，跨异常或内联帧时不使用硬件返回断点。
 
 源码步进由 Worker 自己控制，不使用 `probe-rs-debug::SteppingMode` 的运行等待：
 
@@ -366,7 +372,7 @@ Debug 工作区底部拆分为局部变量和 CPU 寄存器两个可调整面板
 ELF。重新连接不会自动启动调试；用户选择 Attach 或 Reset 并启动后，Worker 才查询
 硬件断点容量并安装逻辑断点。异步 UI 使用 `request_id` / `revision` / `program_generation` 确定性对账，防止过期结果覆盖新状态或命令被拒时永久锁死待决状态。
 
-Worker 在构造停机快照和计算源码步进深度时统一处理 probe-rs 的栈展开诊断。展开失败时保留有效帧，剔除诊断占位帧。Agent 调试期间，读取停机数据受目标 RAM 分区约束。GUI 接管后重新附加时使用手动调试流程。GUI 显示具体警告，`memrw_inspect` 查询 `frames` 时只额外返回 `unwind_incomplete` 标记。
+Agent 调试期间，读取停机数据受目标 RAM 分区约束。GUI 接管后重新附加时使用手动调试流程。GUI 显示具体展开诊断，`memrw_inspect` 查询 `frames` 时只额外返回 `unwind_incomplete` 标记。
 
 ## MCP 共享调试
 
