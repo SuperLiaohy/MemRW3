@@ -25,6 +25,7 @@ pub struct ControlBarView<'a> {
     pub all_chips: &'a [ChipEntry],
     pub connected: bool,
     pub busy: bool,
+    pub recovery: bool,
     pub halted: bool,
     pub running: bool,
     pub acquisition_requested: bool,
@@ -581,7 +582,7 @@ fn connect_button(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<Cont
     };
     let missing_chip = !view.connected && view.probe.chip_name.trim().is_empty();
     let resp = ui
-        .add_enabled_ui(!view.busy && !missing_chip, |ui| {
+        .add_enabled_ui((!view.busy || view.recovery) && !missing_chip, |ui| {
             ui.add_sized(
                 [width, TOOLBAR_BUTTON_HEIGHT],
                 egui::Button::new(RichText::new(label).size(12.0)),
@@ -698,6 +699,12 @@ fn run_control_button(
 }
 
 fn run_control(ui: &mut Ui, view: &ControlBarView<'_>, actions: &mut Vec<ControlAction>) {
+    if view.recovery {
+        if ui.button(tr!("重试清理", "Retry cleanup")).clicked() {
+            actions.push(ControlAction::SetAcquisition(false));
+        }
+        return;
+    }
     let resp = run_control_button(
         ui,
         view.connected,

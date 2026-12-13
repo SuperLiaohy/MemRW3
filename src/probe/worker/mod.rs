@@ -1,6 +1,6 @@
 mod automation;
 mod breakpoints;
-use crate::automation::{Controller, Handoff, Job, Work};
+use crate::automation::{Controller, Job, Work};
 mod code;
 mod debug;
 mod handle;
@@ -44,8 +44,8 @@ use crate::model::{
     CodeLocation, DebugCommand, DebugMode, DebugSettings, DebugSnapshot, DebugStartMode,
     HaltReason as ModelHaltReason, InlineDisassemblyResponse, InstructionView, ProbeDescriptor,
     ProbeSettings, RegisterReadRequest, RegisterView, SourceLocationView, StackFrameView,
-    StackMemoryWord, StepExecutionMethod, StepKind, TargetIsa, TargetState, VariableAvailability,
-    VariableView, canonical_source_path,
+    StackMemoryWord, StepExecutionMethod, StepKind, TargetIsa, TargetState, TransactionId,
+    VariableAvailability, VariableView, canonical_source_path,
 };
 
 use super::{AcqPlan, FirmwareImageKind, ProbeSession};
@@ -124,8 +124,8 @@ impl StepInterruptState {
 
 fn interrupt_kind_for_command(command: &ProbeCommand) -> Option<StepInterruptKind> {
     match command {
-        ProbeCommand::Reset => Some(StepInterruptKind::Reset),
-        ProbeCommand::Disconnect | ProbeCommand::StopAcquisition { .. } => {
+        ProbeCommand::Reset(_) => Some(StepInterruptKind::Reset),
+        ProbeCommand::Disconnect(_) | ProbeCommand::StopAcquisition { .. } => {
             Some(StepInterruptKind::Stop)
         }
         ProbeCommand::Debug {
@@ -142,15 +142,22 @@ fn interrupt_kind_for_command(command: &ProbeCommand) -> Option<StepInterruptKin
 }
 
 enum ProbeCommand {
+    StartAcquisition {
+        id: TransactionId,
+        plan: AcqPlan,
+        reset_timer: bool,
+    },
     StopAcquisition {
-        handoff: Option<Handoff>,
+        id: TransactionId,
+        observer: Option<std::sync::Weak<Controller>>,
     },
     Automate(Job, Box<Work>),
     ListProbes,
-    Connect(ProbeSettings),
-    Disconnect,
-    Reset,
+    Connect(ProbeSettings, TransactionId),
+    Disconnect(TransactionId),
+    Reset(TransactionId),
     Flash {
+        id: TransactionId,
         path: PathBuf,
     },
     ConfigureSlots(AcqPlan),
@@ -185,7 +192,12 @@ pub enum WriteKind {
 }
 
 pub enum ProbeEvent {
-    AcquisitionStopped,
+    AcquisitionStarted(TransactionId, Result<(), String>),
+    AcquisitionStopped {
+        id: TransactionId,
+        revision: u64,
+        result: Result<Option<String>, String>,
+    },
     ImageChanged {
         generation: u64,
         path: String,
@@ -193,12 +205,13 @@ pub enum ProbeEvent {
     },
     ProbesListed(Vec<ProbeDescriptor>),
     ConnectFinished {
+        id: TransactionId,
         settings: ProbeSettings,
         result: Result<crate::model::TargetMemory, String>,
     },
-    Disconnected,
-    ResetFinished(Result<(), String>),
-    FlashFinished(Result<(), String>),
+    Disconnected(TransactionId),
+    ResetFinished(TransactionId, Result<(), String>),
+    FlashFinished(TransactionId, Result<(), String>),
     WriteFinished {
         request_id: u64,
         kind: WriteKind,
@@ -208,7 +221,7 @@ pub enum ProbeEvent {
         request_id: u64,
         results: Vec<(u64, Result<u64, String>)>,
     },
-    LinkLost(String),
+    LinkLost(u64, String),
     ProgramLoaded {
         generation: u64,
         result: Result<(), String>,
@@ -247,6 +260,7 @@ enum DisconnectedExit {
 }
 
 struct ProbeWorker {
+    transaction: TransactionId,
     observer: std::sync::Weak<Controller>,
     deployed_image: Option<(crate::dwarf::model::DwarfModel, Vec<std::ops::Range<u64>>)>,
     verified_digest: Option<String>,
@@ -300,6 +314,7 @@ impl ProbeWorker {
             step_interrupt,
         } = io;
         Self {
+            transaction: Default::default(),
             observer: Default::default(),
             deployed_image: None,
             verified_digest: None,
@@ -458,31 +473,38 @@ impl ProbeWorker {
             self.step_interrupt.ack(kind);
         }
         match command {
-            ProbeCommand::StopAcquisition { handoff } => {
-                if let Some(handoff) = handoff {
-                    handoff.disconnected();
+            ProbeCommand::StopAcquisition { id, observer } => {
+                if let Some(c) = observer.and_then(|weak| weak.upgrade()) {
+                    c.disconnected();
                 }
-                self.emit(ProbeEvent::Disconnected);
+                self.emit(ProbeEvent::Disconnected(id));
+            }
+            ProbeCommand::StartAcquisition { id, .. } => {
+                self.emit(ProbeEvent::AcquisitionStarted(id, Err("设备未连接".into())));
             }
             ProbeCommand::Automate(job, _) => job.finish(Err("disconnected")),
             ProbeCommand::ListProbes => {
                 self.emit(ProbeEvent::ProbesListed(ProbeSession::list_probes()));
             }
-            ProbeCommand::Connect(settings) => {
+            ProbeCommand::Connect(settings, id) => {
+                self.transaction = id;
                 if self.handle_connect(session, settings) {
                     return Some(DisconnectedExit::Connected);
                 }
             }
-            ProbeCommand::Disconnect => {
+            ProbeCommand::Disconnect(id) => {
+                self.transaction = id;
                 self.finish_disconnect();
             }
-            ProbeCommand::Reset => {
+            ProbeCommand::Reset(id) => {
                 self.emit(ProbeEvent::ResetFinished(
+                    id,
                     Err("请先连接目标设备".to_owned()),
                 ));
             }
-            ProbeCommand::Flash { .. } => {
+            ProbeCommand::Flash { id, .. } => {
                 self.emit(ProbeEvent::FlashFinished(
+                    id,
                     Err("请先连接目标设备".to_owned()),
                 ));
             }
@@ -661,9 +683,31 @@ impl ProbeWorker {
             self.step_interrupt.ack(kind);
         }
         match command {
-            ProbeCommand::StopAcquisition { handoff } => {
-                self.end_sampling(Some(core), handoff);
-                self.emit(ProbeEvent::AcquisitionStopped);
+            ProbeCommand::StartAcquisition {
+                id,
+                plan,
+                reset_timer,
+            } => {
+                self.probe.set_acq_plan(plan);
+                if reset_timer {
+                    self.probe.timer = Instant::now();
+                }
+                self.acquisition.start(self.target_state.is_halted());
+                self.sync_acquisition_with_target();
+                self.emit(ProbeEvent::AcquisitionStarted(id, Ok(())));
+            }
+            ProbeCommand::StopAcquisition { id, observer } => {
+                if let Some(observer) = observer {
+                    self.observer = observer;
+                }
+                let result = self
+                    .end_sampling(Some(core))
+                    .map(|()| self.verified_digest.clone());
+                self.emit(ProbeEvent::AcquisitionStopped {
+                    id,
+                    revision: self.debug_revision,
+                    result,
+                });
             }
             ProbeCommand::Automate(job, work) => {
                 return ConnectedCommandControl::Exit(ConnectedExit::Automate(job, work));
@@ -671,13 +715,15 @@ impl ProbeWorker {
             ProbeCommand::ListProbes => {
                 self.emit(ProbeEvent::ProbesListed(ProbeSession::list_probes()));
             }
-            ProbeCommand::Connect(settings) => {
+            ProbeCommand::Connect(settings, id) => {
+                self.transaction = id;
                 return ConnectedCommandControl::Exit(ConnectedExit::Reconnect(settings));
             }
-            ProbeCommand::Disconnect => {
+            ProbeCommand::Disconnect(id) => {
+                self.transaction = id;
                 return ConnectedCommandControl::Exit(ConnectedExit::Disconnect);
             }
-            ProbeCommand::Reset => {
+            ProbeCommand::Reset(id) => {
                 self.last_step_method = None;
                 let result = self
                     .disarm_breakpoints(Some(core))
@@ -689,23 +735,25 @@ impl ProbeWorker {
                 }
                 self.reconcile_breakpoints(Some(core));
                 self.publish_debug(None);
-                self.emit(ProbeEvent::ResetFinished(result));
+                self.emit(ProbeEvent::ResetFinished(id, result));
             }
-            ProbeCommand::Flash { path } => {
+            ProbeCommand::Flash { id, path } => {
+                self.transaction = id;
                 if self.acquisition.is_requested() {
-                    self.emit(ProbeEvent::FlashFinished(Err(
-                        "烧录固件前请先停止采集".into()
-                    )));
+                    self.emit(ProbeEvent::FlashFinished(
+                        id,
+                        Err("烧录固件前请先停止采集".into()),
+                    ));
                     return ConnectedCommandControl::Continue;
                 }
                 // Validate image extension before dropping Core or invalidating state.
                 if let Err(error) = FirmwareImageKind::from_path(&path) {
-                    self.emit(ProbeEvent::FlashFinished(Err(error)));
+                    self.emit(ProbeEvent::FlashFinished(id, Err(error)));
                     return ConnectedCommandControl::Continue;
                 }
                 if let Err(error) = self.debug_stop(Some(core)) {
                     self.publish_debug(None);
-                    self.emit(ProbeEvent::FlashFinished(Err(error)));
+                    self.emit(ProbeEvent::FlashFinished(id, Err(error)));
                     return ConnectedCommandControl::Continue;
                 }
                 return ConnectedCommandControl::Exit(ConnectedExit::Flash { path });
@@ -793,6 +841,7 @@ impl ProbeWorker {
         }
         self.publish_debug(None);
         self.emit(ProbeEvent::ConnectFinished {
+            id: self.transaction,
             settings: request,
             result,
         });
@@ -806,7 +855,7 @@ impl ProbeWorker {
         self.target_state = TargetState::Unknown;
         self.invalidate_halted_data();
         self.publish_debug(None);
-        self.emit(ProbeEvent::FlashFinished(result));
+        self.emit(ProbeEvent::FlashFinished(self.transaction, result));
     }
 
     fn cleanup_before_disconnect(&mut self, core: &mut probe_rs::Core<'_>) {
@@ -854,7 +903,7 @@ impl ProbeWorker {
 
     fn finish_disconnect(&mut self) {
         self.clear_connection();
-        self.emit(ProbeEvent::Disconnected);
+        self.emit(ProbeEvent::Disconnected(self.transaction));
     }
 
     fn clear_connection(&mut self) {
@@ -882,7 +931,7 @@ impl ProbeWorker {
 
     fn finish_link_lost(&mut self, error: String) {
         self.clear_connection();
-        self.emit(ProbeEvent::LinkLost(error));
+        self.emit(ProbeEvent::LinkLost(self.transaction.epoch, error));
     }
 
     fn record_link_failure(&mut self, _error: &str) -> bool {

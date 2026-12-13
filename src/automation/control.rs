@@ -19,6 +19,10 @@ pub struct Handoff {
 }
 
 impl Handoff {
+    pub(crate) fn observer(&self) -> std::sync::Weak<Controller> {
+        self.controller.clone()
+    }
+
     pub fn complete(
         mut self,
         snapshot: DebugSnapshot,

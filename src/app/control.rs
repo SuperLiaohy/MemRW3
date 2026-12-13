@@ -11,8 +11,9 @@ impl MemRW3App {
             agent: agent.as_ref(),
             probe: &session.probe,
             all_chips: &session.all_chips,
-            connected: session.connection.is_connected(),
-            busy: session.connection.is_busy() || self.mcp_blocks_gui(),
+            recovery: self.service.recovery(),
+            connected: self.service.phase().is_connected(),
+            busy: self.service.phase().is_busy() || self.mcp_blocks_gui(),
             halted: self.debug_snapshot.target_state.is_halted(),
             running: session.acquisition.is_running(),
             acquisition_requested: session.acquisition.is_requested(),
@@ -37,7 +38,7 @@ impl MemRW3App {
             ControlAction::SetConnected(connected) => self.set_connected(connected),
             ControlAction::RefreshProbes => self.request_probe_list(),
             ControlAction::ApplyProbeSettings(settings) => {
-                if self.session.connection == ConnectionState::Disconnected {
+                if *self.service.phase() == ConnectionState::Disconnected {
                     self.session.probe = settings;
                 }
             }
@@ -48,7 +49,7 @@ impl MemRW3App {
                 }
             }
             ControlAction::SetDelay(delay) => {
-                if !self.session.acquisition.is_requested() && !self.session.connection.is_busy() {
+                if !self.session.acquisition.is_requested() && !self.service.phase().is_busy() {
                     self.session.acquisition.set_delay_us(delay);
                 }
             }
@@ -74,7 +75,7 @@ mod tests {
         let mut app = MemRW3App::new_for_test();
         assert!(app.session.probe.chip_name.is_empty());
         app.handle_control_action(ControlAction::SetConnected(true));
-        assert_eq!(app.session.connection, ConnectionState::Disconnected);
+        assert_eq!(*app.service.phase(), ConnectionState::Disconnected);
         assert!(app.probe_worker.try_event().is_none());
     }
 
@@ -84,14 +85,14 @@ mod tests {
         let original = app.session.probe.clone();
         let mut settings = original.clone();
         settings.speed_khz = 500;
-        app.session.connection = ConnectionState::Connecting;
+        app.service.set_for_test(ConnectionState::Connecting);
         app.handle_control_action(ControlAction::ApplyProbeSettings(settings.clone()));
         assert_eq!(app.session.probe, original);
-        app.session.connection = ConnectionState::Connected;
+        app.service.set_for_test(ConnectionState::Connected);
         app.handle_control_action(ControlAction::ApplyProbeSettings(settings));
         app.handle_control_action(ControlAction::SetConnected(true));
         assert_eq!(app.session.probe, original);
-        assert_eq!(app.session.connection, ConnectionState::Connected);
+        assert_eq!(*app.service.phase(), ConnectionState::Connected);
     }
 
     #[test]

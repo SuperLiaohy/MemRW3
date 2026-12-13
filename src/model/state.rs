@@ -144,6 +144,13 @@ impl Acquisition {
     }
 }
 
+/// Commands and completions are paired across reconnects and repeated operations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransactionId {
+    pub epoch: u64,
+    pub sequence: u64,
+}
+
 /// Application-side lifecycle. A pending operation is not a second independent
 /// flag, so a lost link cannot leave a "connected + flashing" UI behind.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -152,6 +159,9 @@ pub enum ConnectionState {
     Disconnected,
     Connecting,
     Connected,
+    Starting,
+    Resetting,
+    CleanupFailed,
     StoppingAcquisition,
     Disconnecting,
     Flashing {
@@ -165,6 +175,9 @@ impl ConnectionState {
         matches!(
             self,
             Self::Connected
+                | Self::Starting
+                | Self::Resetting
+                | Self::CleanupFailed
                 | Self::StoppingAcquisition
                 | Self::Disconnecting
                 | Self::Flashing { .. }
@@ -194,7 +207,6 @@ impl ConnectionState {
 }
 
 pub struct AppSession {
-    pub connection: ConnectionState,
     pub acquisition: Arc<Acquisition>,
     pub sampling_hz: f64,
     pub slot_count: usize,
@@ -209,7 +221,6 @@ pub struct AppSession {
 impl AppSession {
     pub fn new(all_chips: Vec<ChipEntry>) -> Self {
         Self {
-            connection: ConnectionState::Disconnected,
             acquisition: Arc::default(),
             sampling_hz: 0.0,
             slot_count: 0,

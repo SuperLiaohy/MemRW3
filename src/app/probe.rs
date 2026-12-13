@@ -8,7 +8,12 @@ use std::time::Duration;
 
 impl MemRW3App {
     pub(super) fn set_connected(&mut self, connected: bool) {
-        if connected == self.session.connection.is_connected() || self.session.connection.is_busy()
+        if self.mcp_blocks_gui()
+            || !self.service.permits(&if connected {
+                ConnectionState::Connecting
+            } else {
+                ConnectionState::Disconnecting
+            })
         {
             return;
         }
@@ -24,27 +29,31 @@ impl MemRW3App {
             return;
         }
         let result = if connected {
-            self.probe_worker.connect(&self.session.probe)
+            self.service.submit(ConnectionState::Connecting, |id| {
+                self.probe_worker.connect(id, &self.session.probe)
+            })
         } else {
-            self.probe_worker.disconnect()
+            self.service.submit(ConnectionState::Disconnecting, |id| {
+                self.probe_worker.disconnect(id)
+            })
         };
         if let Err(error) = result {
             self.show_toast(ToastLevel::Error, error);
             return;
         }
         if connected {
-            self.session.connection = ConnectionState::Connecting;
             for var in self.session.pool.iter() {
                 var.discard_stream();
             }
         } else {
-            self.session.connection = ConnectionState::Disconnecting;
             self.finish_acquisition();
         }
     }
 
     fn finish_connection(&mut self) {
-        self.session.connection = ConnectionState::Disconnected;
+        if let Some(transfer) = self.handoff.take() {
+            transfer.disconnected();
+        }
         self.target_memory = Default::default();
         self.finish_acquisition();
         self.session.timer_was_started = false;
@@ -64,10 +73,13 @@ impl MemRW3App {
     }
 
     pub(super) fn request_reset(&mut self) {
-        if self.session.connection != ConnectionState::Connected {
+        if *self.service.phase() != ConnectionState::Connected {
             return;
         }
-        if let Err(error) = self.probe_worker.reset() {
+        if let Err(error) = self
+            .service
+            .submit(ConnectionState::Resetting, |id| self.probe_worker.reset(id))
+        {
             self.show_toast(ToastLevel::Error, error);
         }
     }
@@ -78,17 +90,53 @@ impl MemRW3App {
         }
     }
 
-    fn handle_probe_event(&mut self, event: ProbeEvent) {
+    pub(super) fn handle_probe_event(&mut self, event: ProbeEvent) {
         match event {
-            ProbeEvent::AcquisitionStopped => {
-                if self.session.connection == ConnectionState::StoppingAcquisition {
-                    // The FIFO has drained. Even an in-flight full-speed read
-                    // cannot append old samples after this point.
-                    for variable in self.session.pool.iter() {
-                        variable.discard_stream();
+            ProbeEvent::AcquisitionStarted(id, result) => {
+                if !self.service.complete(id, ConnectionState::Starting) {
+                    return;
+                }
+                match result {
+                    Ok(()) => self.acquisition_started(),
+                    Err(error) => {
+                        self.finish_acquisition();
+                        self.show_toast(ToastLevel::Error, error);
                     }
-                    self.pending_stream_clear_vars.clear();
-                    self.session.connection = ConnectionState::Connected;
+                }
+            }
+            ProbeEvent::AcquisitionStopped {
+                id,
+                revision,
+                result,
+            } => {
+                let result = result.and_then(|digest| {
+                    if self.debug_snapshot.revision != revision || self.debug_snapshot.is_active() {
+                        Err(tr!(
+                            "停止回执与调试状态不一致",
+                            "Stop acknowledgement does not match debugger state"
+                        )
+                        .into())
+                    } else {
+                        Ok(digest)
+                    }
+                });
+                if !self.service.stopped(id, result.is_ok()) {
+                    return;
+                }
+                for variable in self.session.pool.iter() {
+                    variable.discard_stream();
+                    variable.clear_latest();
+                }
+                self.register_data.clear_results();
+                self.pending_stream_clear_vars.clear();
+                let handoff = self.handoff.take();
+                match result {
+                    Ok(digest) => {
+                        if let Some(transfer) = handoff {
+                            transfer.complete(self.debug_snapshot.clone(), digest);
+                        }
+                    }
+                    Err(error) => self.show_toast(ToastLevel::Error, error),
                 }
             }
             ProbeEvent::ImageChanged {
@@ -136,16 +184,15 @@ impl MemRW3App {
             ProbeEvent::ProbesListed(probes) => {
                 self.control_bar.set_probes(probes);
             }
-            ProbeEvent::ConnectFinished { settings, result } => {
-                if self.session.connection != ConnectionState::Connecting {
+            ProbeEvent::ConnectFinished {
+                id,
+                settings,
+                result,
+            } => {
+                if !self.service.connected(id, result.is_ok()) {
                     return;
                 }
                 self.target_memory = result.as_ref().ok().cloned().unwrap_or_default();
-                self.session.connection = if result.is_ok() {
-                    ConnectionState::Connected
-                } else {
-                    ConnectionState::Disconnected
-                };
                 let crate::model::ProbeSettings {
                     chip_name,
                     speed_khz,
@@ -176,11 +223,8 @@ impl MemRW3App {
                     self.rebuild_slots();
                 }
             }
-            ProbeEvent::Disconnected => {
-                if !matches!(
-                    self.session.connection,
-                    ConnectionState::Disconnecting | ConnectionState::StoppingAcquisition
-                ) {
+            ProbeEvent::Disconnected(id) => {
+                if !self.service.disconnected(id) {
                     return;
                 }
                 self.finish_connection();
@@ -188,21 +232,25 @@ impl MemRW3App {
                     .info(tr!("已断开连接", "Disconnected"))
                     .duration(Some(Duration::from_secs(5)));
             }
-            ProbeEvent::ResetFinished(result) => match result {
-                Ok(()) => {
-                    self.toasts
-                        .success(tr!("目标已复位", "Target reset"))
-                        .duration(Some(Duration::from_secs(2)));
+            ProbeEvent::ResetFinished(id, result) => {
+                if !self.service.complete(id, ConnectionState::Resetting) {
+                    return;
                 }
-                Err(error) => {
-                    self.toasts
-                        .error(error)
-                        .duration(Some(Duration::from_secs(5)));
+                match result {
+                    Ok(()) => {
+                        self.toasts
+                            .success(tr!("目标已复位", "Target reset"))
+                            .duration(Some(Duration::from_secs(2)));
+                    }
+                    Err(error) => {
+                        self.toasts
+                            .error(error)
+                            .duration(Some(Duration::from_secs(5)));
+                    }
                 }
-            },
-            ProbeEvent::FlashFinished(result) => {
-                let Some((file_name, rebuild_slots)) = self.session.connection.finish_flash()
-                else {
+            }
+            ProbeEvent::FlashFinished(id, result) => {
+                let Some((file_name, rebuild_slots)) = self.service.flashed(id) else {
                     return;
                 };
                 // A read already in progress when sampling stopped may have
@@ -261,7 +309,7 @@ impl MemRW3App {
                 request_id,
                 results,
             } => {
-                if self.session.connection != ConnectionState::Connected || self.mcp_blocks_gui() {
+                if *self.service.phase() != ConnectionState::Connected || self.mcp_blocks_gui() {
                     self.register_data.mark_completed(request_id);
                     return;
                 }
@@ -270,7 +318,10 @@ impl MemRW3App {
                 self.register_data
                     .record_batch(request_id, sequence, results);
             }
-            ProbeEvent::LinkLost(error) => {
+            ProbeEvent::LinkLost(epoch, error) => {
+                if !self.service.lost(epoch) {
+                    return;
+                }
                 self.finish_connection();
                 self.toasts
                     .error(tr!(
@@ -331,11 +382,12 @@ mod tests {
     fn halted_sampling_stops_immediately_and_waits_for_worker_before_restarting() {
         use crate::model::{HaltReason, TargetState};
         let mut app = MemRW3App::new_for_test();
-        app.session.connection = ConnectionState::Connected;
+        app.service.set_for_test(ConnectionState::Connected);
         app.debug_snapshot.target_state = TargetState::Halted {
             reason: HaltReason::HardwareBreakpoint,
         };
         app.start_acquisition();
+        app.simulate_start_ack();
         assert!(app.session.acquisition.is_requested());
         assert!(!app.session.acquisition.is_running());
         let (id, _) = app.session.pool.intern_and_bind(
@@ -350,7 +402,7 @@ mod tests {
         );
         app.session.sampling_hz = 99.0;
         app.stop_acquisition(None).unwrap();
-        assert_eq!(app.session.connection, ConnectionState::StoppingAcquisition);
+        assert_eq!(*app.service.phase(), ConnectionState::StoppingAcquisition);
         app.session.acquisition.resume();
         app.start_acquisition();
         assert!(!app.session.acquisition.is_requested());
@@ -363,8 +415,13 @@ mod tests {
             .stream_buffer()
             .unwrap()
             .push((7.0, [7; 8]));
-        app.handle_probe_event(ProbeEvent::AcquisitionStopped);
+        app.handle_probe_event(ProbeEvent::AcquisitionStopped {
+            id: app.service.ticket(),
+            revision: app.debug_snapshot.revision,
+            result: Ok(None),
+        });
         app.start_acquisition();
+        app.simulate_start_ack();
         let mut samples = Vec::new();
         app.session
             .pool
@@ -381,11 +438,17 @@ mod tests {
     #[test]
     fn late_stop_connection_and_image_events_cannot_revive_a_lost_session() {
         let mut app = MemRW3App::new_for_test();
-        app.session.connection = ConnectionState::StoppingAcquisition;
+        app.service
+            .set_for_test(ConnectionState::StoppingAcquisition);
         app.program.adopt("new.elf".into(), 8);
-        app.handle_probe_event(ProbeEvent::LinkLost("offline".into()));
-        app.handle_probe_event(ProbeEvent::AcquisitionStopped);
+        app.handle_probe_event(ProbeEvent::LinkLost(0, "offline".into()));
+        app.handle_probe_event(ProbeEvent::AcquisitionStopped {
+            id: app.service.ticket(),
+            revision: app.debug_snapshot.revision,
+            result: Ok(None),
+        });
         app.handle_probe_event(ProbeEvent::ConnectFinished {
+            id: Default::default(),
             settings: Default::default(),
             result: Ok(Default::default()),
         });
@@ -395,10 +458,45 @@ mod tests {
             model: None,
         });
         assert_eq!(app.program.path(), "new.elf");
-        assert_eq!(app.session.connection, ConnectionState::Disconnected);
-        app.session.connection = ConnectionState::Connecting;
-        app.handle_probe_event(ProbeEvent::Disconnected);
-        assert_eq!(app.session.connection, ConnectionState::Connecting);
+        assert_eq!(*app.service.phase(), ConnectionState::Disconnected);
+        app.service.set_for_test(ConnectionState::Connecting);
+        app.handle_probe_event(ProbeEvent::Disconnected(Default::default()));
+        assert_eq!(*app.service.phase(), ConnectionState::Connecting);
+    }
+
+    #[test]
+    fn failed_or_mismatched_stop_never_grants_the_handoff() {
+        use crate::automation::{Controller, Target};
+        for result in [Err("cleanup failed".to_owned()), Ok(None)] {
+            let mut app = MemRW3App::new_for_test();
+            app.service.set_for_test(ConnectionState::Connected);
+            let c = Controller::new(
+                Target {
+                    chip: "test".into(),
+                    memory: Default::default(),
+                },
+                app.session.acquisition.clone(),
+                Default::default(),
+                Box::new(|_, _| panic!("unauthorized")),
+                Box::new(|| {}),
+            );
+            app.handoff = Some(c.prepare_control().unwrap());
+            let id = app
+                .service
+                .submit(ConnectionState::StoppingAcquisition, Ok)
+                .unwrap();
+            let revision = u64::from(result.is_ok());
+            app.handle_probe_event(ProbeEvent::AcquisitionStopped {
+                id,
+                revision,
+                result,
+            });
+            assert!(app.service.recovery());
+            assert_eq!(c.describe()["control"], false);
+            assert!(app.handoff.is_none());
+            app.start_acquisition();
+            assert!(app.service.recovery());
+        }
     }
 
     #[test]
@@ -408,7 +506,7 @@ mod tests {
 
         let mut app = MemRW3App::new_for_test();
         // Only simulate the GUI state. The test worker has no probe session.
-        app.session.connection = ConnectionState::Connected;
+        app.service.set_for_test(ConnectionState::Connected);
         let (id, _) = app.session.pool.intern_and_bind(
             &VariableSpec {
                 name: "counter".into(),
@@ -428,7 +526,7 @@ mod tests {
         app.start_flash_firmware("test.elf".into()).unwrap();
         assert!(mailbox.load().is_none());
         mailbox.store([1; 8], Instant::now());
-        app.handle_probe_event(ProbeEvent::FlashFinished(Ok(())));
+        app.handle_probe_event(ProbeEvent::FlashFinished(app.service.ticket(), Ok(())));
         assert!(mailbox.load().is_none());
         mailbox.store([1; 8], Instant::now());
         assert!(mailbox.load().is_some());

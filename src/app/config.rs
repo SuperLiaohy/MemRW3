@@ -199,7 +199,7 @@ impl MemRW3App {
 
     pub(super) fn load_config(&mut self) {
         if self.server.is_some()
-            || self.session.connection != ConnectionState::Disconnected
+            || *self.service.phase() != ConnectionState::Disconnected
             || self.session.acquisition.is_requested()
         {
             self.toasts

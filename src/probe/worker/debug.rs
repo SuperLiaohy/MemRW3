@@ -289,24 +289,24 @@ impl ProbeWorker {
         if self.debug.mode() == DebugMode::Agent
             && self.observer.upgrade().is_none_or(|c| c.return_pending())
         {
-            self.end_sampling(core, None);
+            let _ = self.end_sampling(core);
         }
     }
 
-    /// A FIFO barrier. Neither direction of control transfer inherits a live debugger.
+    /// An ack is a hardware barrier, not an authorization. The application
+    /// must apply the final snapshot before granting a pending handoff.
     pub(super) fn end_sampling(
         &mut self,
         core: Option<&mut probe_rs::Core<'_>>,
-        handoff: Option<Handoff>,
-    ) {
-        if let Err(error) = self.debug_stop(core) {
-            self.publish_debug_error(None, error);
-            return; // The uncompleted handoff faults the controller.
+    ) -> Result<(), String> {
+        self.acquisition.stop();
+        let result = self.debug_stop(core);
+        self.probe.set_acq_plan(AcqPlan::default());
+        match &result {
+            Ok(()) => self.publish_debug(None),
+            Err(error) => self.publish_debug_error(None, error.clone()),
         }
-        self.publish_debug(None);
-        if let Some(transfer) = handoff {
-            self.observer = transfer.complete(self.build_snapshot(), self.verified_digest.clone());
-        }
+        result
     }
 
     pub(super) fn debug_stop(

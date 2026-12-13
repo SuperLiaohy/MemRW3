@@ -45,46 +45,57 @@ impl MemRW3App {
         &mut self,
         transfer: Option<crate::automation::Handoff>,
     ) -> Result<(), String> {
-        if self.session.connection != ConnectionState::Connected {
-            return Err(tr!("设备未就绪。", "Target is not ready.").into());
+        if transfer.is_none() && self.mcp_blocks_gui() {
+            return Err(tr!("控制权已移交", "Agent has control").into());
         }
+        self.service
+            .submit(ConnectionState::StoppingAcquisition, |id| {
+                self.probe_worker.stop_acquisition(id, transfer.as_ref())
+            })?;
+        self.handoff = transfer;
         self.finish_acquisition();
-        self.probe_worker.stop_acquisition(transfer)?;
-        self.session.connection = ConnectionState::StoppingAcquisition;
         Ok(())
     }
 
     pub(super) fn start_acquisition(&mut self) {
-        if self.session.connection != ConnectionState::Connected
-            || self.session.acquisition.is_requested()
-            || self.mcp_blocks_gui()
-            || !self.rebuild_slots()
+        if !self.service.ready() || self.session.acquisition.is_requested() || self.mcp_blocks_gui()
         {
             return;
         }
+        let reset_timer = !self.session.timer_was_started;
+        // Clear old deliveries before the sole producer can publish a new frame.
+        for variable in self.session.pool.iter() {
+            variable.discard_stream();
+            variable.clear_latest();
+        }
+        self.pending_stream_clear_vars.clear();
+        match self.service.submit(ConnectionState::Starting, |id| {
+            self.probe_worker
+                .start_acquisition(id, &self.session.pool, reset_timer)
+        }) {
+            Ok(count) => self.session.slot_count = count,
+            Err(error) => self.show_toast(ToastLevel::Error, error),
+        }
+    }
+
+    pub(super) fn acquisition_started(&mut self) {
         if !self.session.timer_was_started {
-            if let Err(error) = self.probe_worker.reset_timer() {
-                self.show_toast(ToastLevel::Error, error);
-                return;
-            }
-            for variable in self.session.pool.iter() {
-                variable.discard_stream();
-                variable.clear_latest();
-            }
-            self.pending_stream_clear_vars.clear();
             self.reset_active_plugin_data();
             self.session.timer_was_started = true;
-        } else if !self.pending_stream_clear_vars.is_empty() {
-            for var_id in self.pending_stream_clear_vars.drain() {
-                if let Some(variable) = self.session.pool.get(var_id) {
-                    variable.discard_stream();
-                }
-            }
         }
         self.session.reset_sampling_rate();
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_start_ack(&mut self) {
+        assert_eq!(*self.service.phase(), ConnectionState::Starting);
         self.session
             .acquisition
             .start(self.debug_snapshot.target_state.is_halted());
+        self.handle_probe_event(crate::probe::ProbeEvent::AcquisitionStarted(
+            self.service.ticket(),
+            Ok(()),
+        ));
     }
 
     pub(super) fn clear_stream_buffers(&mut self, var_ids: &[usize]) {
@@ -156,7 +167,7 @@ mod tests {
     #[test]
     fn clear_stream_buffers_discards_paused_and_trailing_samples_before_next_start() {
         let mut app = test_app();
-        app.session.connection = ConnectionState::Connected;
+        app.service.set_for_test(ConnectionState::Connected);
         app.session.timer_was_started = true;
         let (var_id, _binding) = app.session.pool.intern_and_bind(
             &VariableSpec {
@@ -195,6 +206,7 @@ mod tests {
 
         // Starting acquisition flushes any trailing samples before running begins.
         app.start_acquisition();
+        app.simulate_start_ack();
         app.session
             .pool
             .get(var_id)
@@ -209,7 +221,7 @@ mod tests {
     #[test]
     fn reset_acquisition_timer_disarms_timer_until_next_start_when_paused() {
         let mut app = test_app();
-        app.session.connection = ConnectionState::Connected;
+        app.service.set_for_test(ConnectionState::Connected);
         app.session.timer_was_started = true;
         let (var_id, _binding) = app.session.pool.intern_and_bind(
             &VariableSpec {
@@ -244,6 +256,7 @@ mod tests {
 
         // Next start re-arms the timer from 0s.
         app.start_acquisition();
+        app.simulate_start_ack();
         assert!(app.session.timer_was_started);
     }
 }

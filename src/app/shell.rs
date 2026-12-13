@@ -25,7 +25,7 @@ impl eframe::App for MemRW3App {
         self.mcp_panel(ui.ctx());
         self.show_main_window(ui);
         self.show_popouts(ui.ctx());
-        if let ConnectionState::Flashing { file_name, .. } = &self.session.connection {
+        if let ConnectionState::Flashing { file_name, .. } = self.service.phase() {
             firmware_flash_modal(ui.ctx(), file_name);
         }
         self.toasts.show(ui.ctx());
@@ -36,7 +36,7 @@ impl MemRW3App {
     fn hardware_access(&self) -> HardwareAccess {
         if self.mcp_blocks_gui() {
             HardwareAccess::Agent
-        } else if self.session.connection.is_busy() {
+        } else if self.service.phase().is_busy() {
             HardwareAccess::Busy
         } else {
             HardwareAccess::Gui
@@ -47,7 +47,7 @@ impl MemRW3App {
         self.system_theme_monitor.apply(ctx);
         self.poll_probe_events();
         self.finish_mcp_stop();
-        if self.session.connection.is_flashing() {
+        if self.service.phase().is_flashing() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         let running = self.session.acquisition.is_running();
@@ -82,7 +82,7 @@ impl MemRW3App {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
         }
-        let connected = self.session.connection.is_connected();
+        let connected = self.service.phase().is_connected();
         let acquisition_requested = self.session.acquisition.is_requested();
         let hardware_busy = !self.hardware_access().interactive();
         let mut update_actions = Vec::new();

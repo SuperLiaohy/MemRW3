@@ -51,7 +51,10 @@ fn worker_and_controller() -> (ProbeWorker, Arc<crate::automation::Controller>) 
 #[test]
 fn stop_interrupts_source_stepping_and_handoff_drops_sampling_debug_state() {
     use super::{DebugMode, ProbeCommand};
-    let command = ProbeCommand::StopAcquisition { handoff: None };
+    let command = ProbeCommand::StopAcquisition {
+        id: Default::default(),
+        observer: None,
+    };
     assert_eq!(
         super::interrupt_kind_for_command(&command),
         Some(StepInterruptKind::Stop)
@@ -75,7 +78,11 @@ fn stop_interrupts_source_stepping_and_handoff_drops_sampling_debug_state() {
         };
         let transfer = c.prepare_control().unwrap();
         assert_eq!(c.describe()["control"], false);
-        worker.end_sampling(None, Some(transfer));
+        let transfer = transfer;
+        worker.observer = transfer.observer();
+        worker.end_sampling(None).unwrap();
+        assert_eq!(c.describe()["control"], false);
+        transfer.complete(worker.build_snapshot(), worker.verified_digest.clone());
         assert_eq!(worker.debug.mode(), DebugMode::Off);
         assert!(worker.hw_breakpoints.is_empty());
         assert!(worker.temporary_breakpoint.is_none());
@@ -98,7 +105,11 @@ fn release_and_takeover_detach_agent_before_the_gui_can_sample() {
     for release in [true, false] {
         let (mut worker, c) = worker_and_controller();
         worker.verified_digest = Some("1".repeat(64));
-        worker.end_sampling(None, Some(c.prepare_control().unwrap()));
+        let transfer = c.prepare_control().unwrap();
+        worker.observer = transfer.observer();
+        worker.end_sampling(None).unwrap();
+        assert_eq!(c.describe()["control"], false);
+        transfer.complete(worker.build_snapshot(), worker.verified_digest.clone());
         worker.deployed_image = Some((Default::default(), vec![0x20000000..0x20010000]));
         worker.activate_debug(super::DebugOwner::Agent(vec![0x20000000..0x20010000]), None);
         assert!(worker.debug.inspection_ram().is_some());
@@ -160,7 +171,11 @@ fn release_and_takeover_detach_agent_before_the_gui_can_sample() {
         assert!(worker.debug.inspection_ram().is_none());
         assert_eq!(worker.debug.mode(), DebugMode::Acquisition);
         worker.acquisition.stop();
-        worker.end_sampling(None, Some(c.prepare_control().unwrap()));
+        let transfer = c.prepare_control().unwrap();
+        worker.observer = transfer.observer();
+        worker.end_sampling(None).unwrap();
+        assert_eq!(c.describe()["control"], false);
+        transfer.complete(worker.build_snapshot(), worker.verified_digest.clone());
         assert!(c.describe()["stop_ref"].is_null());
         worker.clear_connection();
         assert_eq!(c.describe()["connected"], false);
@@ -173,7 +188,11 @@ fn server_shutdown_only_detaches_agent_owned_debug() {
     use super::DebugMode;
     for mode in [DebugMode::Agent, DebugMode::Acquisition] {
         let (mut worker, c) = worker_and_controller();
-        worker.end_sampling(None, Some(c.prepare_control().unwrap()));
+        let transfer = c.prepare_control().unwrap();
+        worker.observer = transfer.observer();
+        worker.end_sampling(None).unwrap();
+        assert_eq!(c.describe()["control"], false);
+        transfer.complete(worker.build_snapshot(), worker.verified_digest.clone());
         c.revoke();
         drop(c);
         worker.activate_debug(

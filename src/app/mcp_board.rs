@@ -114,9 +114,9 @@ fn authorized_mcp_board_loop() {
     app.session.probe.chip_name = target.chip.clone();
     app.set_connected(true);
     update(&mut app, |a| {
-        a.session.connection != ConnectionState::Connecting
+        *a.service.phase() != ConnectionState::Connecting
     });
-    assert_eq!(app.session.connection, ConnectionState::Connected);
+    assert_eq!(*app.service.phase(), ConnectionState::Connected);
     app.mcp.port_text = std::net::TcpListener::bind(("127.0.0.1", 0))
         .unwrap()
         .local_addr()
@@ -253,7 +253,7 @@ fn authorized_mcp_board_loop() {
         }
         app.stop_acquisition(None).unwrap();
         update(&mut app, |a| {
-            a.session.connection == ConnectionState::Connected
+            *a.service.phase() == ConnectionState::Connected
         });
         assert!(!app.debug_snapshot.is_active());
     }
@@ -265,7 +265,7 @@ fn authorized_mcp_board_loop() {
     ));
     app.set_connected(false);
     update(&mut app, |a| {
-        a.session.connection == ConnectionState::Disconnected
+        *a.service.phase() == ConnectionState::Disconnected
     });
     if verified.len() == 2 {
         assert_eq!(verified, ["failed", "passed"])

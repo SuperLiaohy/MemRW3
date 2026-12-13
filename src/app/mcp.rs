@@ -16,7 +16,7 @@ impl MemRW3App {
     }
 
     pub(super) fn start_mcp(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        if self.session.connection != ConnectionState::Connected {
+        if *self.service.phase() != ConnectionState::Connected {
             return Err(tr!("请先连接目标板。", "Connect the target first.").into());
         }
         if self.target_memory.flash.is_empty() || self.target_memory.ram.is_empty() {
@@ -64,7 +64,7 @@ impl MemRW3App {
     }
 
     fn transfer_to_agent(&mut self, controller: &std::sync::Arc<Controller>) -> Result<(), String> {
-        if self.session.connection != ConnectionState::Connected
+        if *self.service.phase() != ConnectionState::Connected
             || self.server.as_ref().is_some_and(Server::is_stopping)
             || self.mcp_blocks_gui()
         {
@@ -107,8 +107,8 @@ impl MemRW3App {
                     .server
                     .as_ref()
                     .map_or(&self.session.probe.chip_name, |s| &s.controller.target.chip),
-                connected: self.session.connection.is_connected(),
-                busy: self.session.connection.is_busy() || self.mcp_blocks_gui(),
+                connected: self.service.phase().is_connected(),
+                busy: self.service.phase().is_busy() || self.mcp_blocks_gui(),
                 acquiring: self.session.acquisition.is_requested(),
                 closing: self.server.as_ref().is_some_and(Server::is_stopping),
             },
@@ -156,7 +156,7 @@ mod tests {
         let mut app = MemRW3App::new_for_test();
         let ctx = egui::Context::default();
         assert!(app.start_mcp(&ctx).is_err());
-        app.session.connection = ConnectionState::Connected;
+        app.service.set_for_test(ConnectionState::Connected);
         assert!(app.start_mcp(&ctx).is_err());
         assert!(app.server.is_none());
     }
@@ -165,7 +165,7 @@ mod tests {
     fn gui_connection_alone_cannot_grant_control_and_token_copy_is_explicit() {
         let mut app = MemRW3App::new_for_test();
         let ctx = egui::Context::default();
-        app.session.connection = ConnectionState::Connected;
+        app.service.set_for_test(ConnectionState::Connected);
         app.session.probe.chip_name = "test".into();
         app.target_memory.flash.push(0x08000000..0x08020000);
         app.target_memory.ram.push(0x20000000..0x20010000);
@@ -208,12 +208,12 @@ mod tests {
         }
         assert!(!app.mcp_blocks_gui());
         assert_eq!(server.controller.describe()["connected"], false);
-        while app.session.connection.is_busy() {
+        while app.service.phase().is_busy() {
             assert!(std::time::Instant::now() < deadline);
             app.poll_probe_events();
             std::thread::yield_now();
         }
-        assert_eq!(app.session.connection, ConnectionState::Disconnected);
+        assert_eq!(*app.service.phase(), ConnectionState::Disconnected);
         let out = ctx.run_ui(Default::default(), |ui| {
             app.mcp_action(Action::CopyToken, ui.ctx()).unwrap();
         });

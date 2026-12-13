@@ -17,9 +17,7 @@ impl MemRW3App {
     pub(super) fn handle_plugin_actions(&mut self, actions: Vec<PluginAction>) {
         let mut rebuild_slots = false;
         for action in actions {
-            if self.mcp_blocks_gui()
-                || self.session.connection == ConnectionState::StoppingAcquisition
-            {
+            if self.mcp_blocks_gui() || self.service.phase().is_busy() {
                 match action {
                     PluginAction::Toast { level, message } => self.show_toast(level, message),
                     PluginAction::ClearRegisterCache => self.register_data.clear_results(),
@@ -111,8 +109,7 @@ impl MemRW3App {
                     request_id,
                     requests,
                 } => {
-                    if requests.is_empty() || self.session.connection != ConnectionState::Connected
-                    {
+                    if requests.is_empty() || *self.service.phase() != ConnectionState::Connected {
                         self.register_data.mark_completed(request_id);
                         continue;
                     }
@@ -146,7 +143,7 @@ impl MemRW3App {
                     request_id,
                     command,
                 } => {
-                    if self.session.connection.is_flashing() {
+                    if self.service.phase().is_flashing() {
                         let message = tr!(
                             "固件烧录期间不能执行调试命令",
                             "Cannot run debug commands while flashing"
@@ -163,16 +160,14 @@ impl MemRW3App {
             }
         }
         if rebuild_slots {
-            if let ConnectionState::Flashing { rebuild_slots, .. } = &mut self.session.connection {
-                *rebuild_slots = true;
-            } else {
+            if !self.service.defer_plan() {
                 self.rebuild_slots();
             }
         }
     }
 
     fn require_write_access(&self) -> Result<(), String> {
-        match self.session.connection {
+        match self.service.phase() {
             ConnectionState::Connected => Ok(()),
             ConnectionState::Flashing { .. } => {
                 Err(tr!("固件烧录期间不能写入", "Cannot write while flashing").to_owned())
@@ -288,7 +283,7 @@ mod tests {
                 rebuild_slots: false,
             },
         ] {
-            app.session.connection = state;
+            app.service.set_for_test(state);
             app.handle_plugin_actions(vec![PluginAction::Debug {
                 request_id: 10,
                 command: crate::model::DebugCommand::Halt,

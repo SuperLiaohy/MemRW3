@@ -9,6 +9,7 @@ mod mcp;
 mod mcp_board;
 mod probe;
 mod program;
+mod service;
 mod shell;
 
 pub use fonts::setup_fonts;
@@ -27,6 +28,8 @@ use eframe::egui;
 pub struct MemRW3App {
     dock: DockLayoutState,
     session: AppSession,
+    service: service::SessionService,
+    handoff: Option<crate::automation::Handoff>,
     control_bar: ui::ControlBar,
     variable_tree: VariableTreePanel,
     plugins: Vec<Box<dyn MemRWPlugin>>,
@@ -73,6 +76,8 @@ impl MemRW3App {
         Self {
             dock: DockLayoutState::default(),
             session,
+            service: Default::default(),
+            handoff: None,
             control_bar: ui::ControlBar::default(),
             variable_tree: VariableTreePanel::new(Default::default()),
             plugins: Self::default_plugins(),

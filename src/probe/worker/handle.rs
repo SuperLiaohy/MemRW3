@@ -4,6 +4,7 @@ use super::{
     ProbeWorker, ProbeWorkerIo, RegisterReadRequest, StepInterruptState, WriteKind,
     interrupt_kind_for_command,
 };
+use crate::model::TransactionId;
 use crate::model::{PooledVariable, RegisterWriteRequest, VariablePool};
 use std::path::PathBuf;
 use std::sync::{
@@ -53,33 +54,52 @@ impl ProbeWorkerHandle {
             let _ = tx.send(ProbeCommand::Automate(job, Box::new(work)));
         })
     }
+    pub fn start_acquisition(
+        &self,
+        id: TransactionId,
+        pool: &VariablePool,
+        reset_timer: bool,
+    ) -> Result<usize, String> {
+        let plan = AcqPlan::from_pool(pool)?;
+        let count = plan.slot_count();
+        self.send(ProbeCommand::StartAcquisition {
+            id,
+            plan,
+            reset_timer,
+        })?;
+        Ok(count)
+    }
     pub fn stop_acquisition(
         &self,
-        handoff: Option<crate::automation::Handoff>,
+        id: TransactionId,
+        handoff: Option<&crate::automation::Handoff>,
     ) -> Result<(), String> {
-        self.send(ProbeCommand::StopAcquisition { handoff })
+        self.send(ProbeCommand::StopAcquisition {
+            id,
+            observer: handoff.map(|h| h.observer()),
+        })
     }
 
     pub fn list_probes(&self) -> Result<(), String> {
         self.send(ProbeCommand::ListProbes)
     }
 
-    pub fn connect(&self, settings: &ProbeSettings) -> Result<(), String> {
-        self.send(ProbeCommand::Connect(settings.clone()))
+    pub fn connect(&self, id: TransactionId, settings: &ProbeSettings) -> Result<(), String> {
+        self.send(ProbeCommand::Connect(settings.clone(), id))
     }
 
-    pub fn disconnect(&self) -> Result<(), String> {
-        self.send(ProbeCommand::Disconnect)
+    pub fn disconnect(&self, id: TransactionId) -> Result<(), String> {
+        self.send(ProbeCommand::Disconnect(id))
     }
 
-    pub fn reset(&self) -> Result<(), String> {
-        self.send(ProbeCommand::Reset)
+    pub fn reset(&self, id: TransactionId) -> Result<(), String> {
+        self.send(ProbeCommand::Reset(id))
     }
 
-    pub fn flash(&self, path: PathBuf) -> Result<(), String> {
+    pub fn flash(&self, id: TransactionId, path: PathBuf) -> Result<(), String> {
         // Reject invalid formats before enqueueing work or clearing UI data.
         FirmwareImageKind::from_path(&path)?;
-        self.send(ProbeCommand::Flash { path })
+        self.send(ProbeCommand::Flash { id, path })
     }
 
     pub fn configure_sampling(&self, pool: &VariablePool) -> Result<usize, String> {
@@ -240,7 +260,7 @@ mod tests {
             assert!(result.is_err());
         }
         assert_eq!(calls.load(Ordering::Relaxed), 2);
-        assert!(worker.reset().is_err());
+        assert!(worker.reset(Default::default()).is_err());
     }
 
     #[test]
