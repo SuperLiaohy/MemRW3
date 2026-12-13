@@ -2,7 +2,7 @@
 name = "MemRW3"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.92"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }

@@ -49,52 +49,25 @@ brew install cmake pkg-config libusb
 
 ### Rust 工具链
 
-Rust 1.85+ (edition 2024):
+使用 Rust 2024 edition。当前锁定的 eframe 和 egui 依赖要求 Rust 1.92 或更新的稳定版。
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-### Crate 依赖
+### 依赖与构建
 
-| Crate | 版本 | 用途 |
-|-------|------|------|
-| eframe | 0.34 | GUI 框架 (egui + 平台后端) |
-| egui_plot | 0.35 | 时域/频域图表绘制 |
-| egui_ltreeview | 0.7 | DWARF 变量树视图 |
-| egui-notify | 0.22 | Toast 通知 |
-| fontdb / ttf-parser | 0.24 / 0.25 | 系统字体发现、TTC face 选择与中文字形校验 |
-| probe-rs | 0.31 | MCU 调试探针连接与采集 |
-| probe-rs-debug | 0.31 + [本地补丁](vendor/probe-rs-debug/README.md) | 源码断点、源码级步进、调用栈和局部变量求值 |
-| capstone | 0.14 | ARM/Thumb/AArch64/RISC-V 反汇编 |
-| crossbeam-queue | 0.3 | 有界 lock-free 采集环形队列 |
-| gimli | 0.31 | DWARF 调试信息解析 |
-| object | 0.36 | ELF 文件解析 |
-| rfd | 0.15 | 系统文件对话框 |
-| serde / serde_json | 1 | 配置序列化 |
-| svd-parser | 0.14 | CMSIS-SVD 解析、数组与 derivedFrom 展开 |
-| anyhow | 1.0 | 错误处理 |
-| rmcp / axum / tokio | 3.13 / 0.8 / 1 | 本机 MCP 服务 |
-| sha2 / csv | 0.10 / 1.4 | 固件及录制文件的摘要、CSV 编解码 |
+依赖版本以 [Cargo.toml](Cargo.toml) 和 [Cargo.lock](Cargo.lock) 为准。项目使用仓库内的 [probe-rs-debug 补丁](vendor/probe-rs-debug/README.md)，构建时请保留 `vendor/` 目录。
 
-## 编译
+在仓库根目录运行以下命令。
 
 ```bash
-# 克隆仓库
-git clone <repo-url>
-cd MemRW3
-
-# Debug 编译
-cargo build
-
-# Release 编译 (推荐)
 cargo build --release
-
-# 运行
-cargo run --release
+cargo test --release
+cargo fmt --all -- --check
 ```
 
-Release 模式下生成的二进制在 `target/release/MemRW3`。
+Windows 可执行文件位于 `target/release/MemRW3.exe`，Linux 可执行文件位于 `target/release/MemRW3`。完整测试需要本机回环网络。实机测试和需要特定固件的测试默认跳过。
 
 ## 使用方法
 
@@ -211,7 +184,7 @@ cargo run --release
 - 连接目标后可在运行状态下添加源码行断点或指令地址断点；双击源码或汇编行可添加/移除断点
 - 断点面板只显示硬件容量和已有断点；新增断点统一通过源码/汇编双击或 `F9`
 - 源码断点支持规范化路径、构建路径后缀匹配，并会从空行/注释行向后查找最近的可执行行；断点列表显示最终解析行和硬件地址
-- 命中断点或点击“暂停”后，Chart 高频流自动停止，Debug 面板刷新 PC、CPU 寄存器、汇编、调用栈、原始栈内存和当前栈帧局部变量
+- 命中断点或点击“暂停”后，Chart 和 Statistics 暂停接收高频流，Debug 面板刷新 PC、CPU 寄存器、汇编、调用栈、原始栈内存和当前栈帧局部变量
 - 支持 DWARF 4 和 Clang 常用的 DWARF 5 索引名称、作用域和位置列表。编译器已删除或未提供有效位置的变量仍可能不可用
 - Cortex-M 到达已知栈顶后正常结束展开。调用栈不完整时仍可检查已恢复的帧，但会暂停依赖栈深的源码步过和步出。没有调用者时无法步出
 - 支持单指令、源码级步入、步过和步出；源码步过遇到已验证的直接调用时使用临时硬件断点跨过函数，源码步出优先运行到 unwind 得到的调用者地址，无法可靠加速时自动回退到硬件 single-step。每一步只按 DWARF 规范化文件路径和行号判断源码是否前进，不把同一行的列号变化误判为完成；Fault、watchpoint、软件断点和外部暂停会立即结束步进
@@ -232,8 +205,8 @@ cargo run --release
 - DebugBar 在调试命令等待期间提供手动打断按钮；源码 single-step 循环逐指令检查独立中断标志，可退出因屏蔽中断而无法完成的 Delay/等待循环。全局 Reset 使用更高优先级中断标志，先终止步进再执行复位
 - DebugBar 状态行显示最近一次实际采用的步进方式：硬件断点加速或 `SingleStep`；临时硬件断点不可用并回退时显示 `SingleStep`
 - Step、运行到光标或断点暂停产生新 stop 时，汇编视图会自动选中真实 PC 并滚动到中央；尚未打开汇编视图时会保留滚动目标，切换后再定位
-- 保留采集请求的 Halt 期间，Table 左侧变量以约 1 Hz 更新且不写入 Chart/CSV/FFT 数据流；Table 写入和 SVD 读写仍通过同一 ProbeWorker 正常执行
-- 点击“继续”后，如果进入断点前正在采集，Chart 高频采集会自动恢复
+- 若仍有采集请求，MCU 暂停期间 Table 左侧变量以约 1 Hz 更新，图表、统计、CSV 和 FFT 暂停接收新数据。Table 写入和 SVD 读写仍由同一 ProbeWorker 执行
+- 点击“继续”后，如果进入断点前正在采集，全速采集会自动恢复
 
 当前仅使用 core 0。断点为目标硬件断点，数量由 MCU 决定；优化构建中的局部变量可能显示为不可用或已优化掉。Xtensa 暂不支持汇编显示。
 
@@ -257,104 +230,12 @@ Agent 使用自己的构建工具，按绝对路径提交 ELF/AXF 和 SHA-256，
 
 关闭独立窗口后服务继续运行。可在顶栏接管调试，或在 MCP 窗口关闭服务。详见 [MCP 使用指南](docs/mcp/README.md) 和 [工具定义](docs/mcp/tools.json)。
 
-## 项目结构
+## 开发文档
 
-```
-src/
-├── main.rs              # 入口
-├── mcp/                 # MCP Streamable HTTP、认证与工具注册
-├── automation/          # 调试会话、作业、映像预检、停机查询和 CSV
-├── app/                 # 主 App 编排
-│   ├── mod.rs           # MemRW3App 结构与构造
-│   ├── service.rs       # 会话事务、权限与回执校验
-│   ├── probe.rs         # 连接/复位、Worker 事件
-│   ├── control.rs       # 控制栏视图和动作处理
-│   ├── program.rs       # ELF 加载和批量变量追踪
-│   ├── acquisition.rs   # 采集启停、缓冲与采集计划提交
-│   ├── actions.rs       # PluginAction 处理与 toast
-│   ├── flash.rs         # 固件烧录
-│   ├── shell.rs         # eframe::App 根视图
-│   ├── config.rs        # 配置保存/加载
-│   └── fonts.rs         # 系统中文字体加载
-├── i18n.rs              # 中英双语切换与 tr! 宏
-├── dwarf/
-│   ├── mod.rs           # DWARF 模块入口
-│   ├── model.rs         # DwarfModel、SymbolPath 和地址解析
-│   └── extract/
-│       ├── mod.rs       # ELF 加载与源码行表
-│       ├── cus.rs       # 编译单元扫描
-│       ├── variables.rs # 变量/字段节点构建
-│       ├── resolve.rs   # 类型解析
-│       ├── fields.rs    # 属性取值、成员偏移、基础类型映射
-│       └── tests.rs
-├── model/
-│   ├── debug.rs         # 调试命令、目标状态、断点/栈/局部变量/汇编快照 DTO
-│   ├── mod.rs           # Model 模块入口
-│   ├── register_io.rs   # SVD 寄存器批量读请求/结果 DTO
-│   ├── state.rs         # AppSession、采集与连接状态
-│   ├── types.rs         # ScalarType、VariableSpec、协议和探针选择器
-│   ├── variable_pool.rs # VariablePool (Vec + HashMap)
-│   └── ring_buffer.rs   # 有界 lock-free 环形队列
-├── probe/
-│   ├── mod.rs
-│   ├── adapter.rs       # probe-rs 类型转换
-│   ├── acquisition.rs   # 槽位去重、读取与组装
-│   ├── session.rs       # 连接、读写与烧录
-│   └── worker/          # 唯一 Session owner；运行/暂停双调度策略和调试引擎
-│       ├── mod.rs       # 命令/事件类型与主循环
-│       ├── handle.rs    # ProbeWorkerHandle 对外接口
-│       ├── scheduler.rs # 事务边界与 Debug 优先调度
-│       ├── debug.rs     # 调试命令、步进
-│       ├── snapshot.rs  # 目标状态与 Halt 快照
-│       ├── breakpoints.rs # 断点安装/解析
-│       ├── source_step.rs # 源码步进与路径解析
-│       ├── code.rs      # ELF 代码段与反汇编
-│       ├── variables.rs # 变量展开/C++ 局部变量/栈内存
-│       └── tests.rs
-└── ui/
-    ├── mod.rs           # UI 模块入口
-    ├── control_bar.rs   # 控制栏
-    ├── dock.rs          # VS Code 风格左侧插件栏 + 原生 OS 窗口 pop-out/pop-in
-    ├── builtins.rs     # 内置插件注册和服务授权
-    ├── plugin.rs       # 面板、可选能力、类型化请求与只读数据
-    ├── host.rs         # 实例、绑定、帧分发与回执
-    ├── statistics_plugin/ # 实时统计
-    ├── debug_plugin/    # IDE 风格调试插件
-    │   ├── mod.rs       # 插件状态与调试接口
-    │   ├── toolbar.rs   # 工具栏、调试图标与通用选择控件
-    │   ├── navigator.rs # 导航器、断点面板、调用栈、工程树
-    │   ├── code.rs      # 源码/汇编视图、语法高亮与行布局
-    │   ├── inspector.rs # 寄存器、栈内存、局部变量
-    │   ├── navigation.rs # 源码导航与快捷键
-    │   ├── source_paths.rs # 源码路径规范化与工程树构建
-    │   ├── workspace.rs # 分栏布局
-    │   └── tests.rs
-    ├── theme.rs         # 统一 palette + egui Visuals/WidgetVisuals 配置
-    ├── vari_tree.rs     # DWARF 变量树
-    ├── vari_properties.rs # 属性面板
-    ├── variable_tree_panel.rs # 按 viewport 路由的变量树覆盖层
-    ├── chart_plugin/
-    │   ├── legend.rs    # ChartLegend
-    │   ├── fft.rs        # FFT 频谱计算 (自包含)
-    │   ├── line_dialog.rs # 曲线属性 Dialog
-    │   └── panel/
-    │       ├── mod.rs     # 插件状态、配置与 Plugin 实现
-    │       ├── render.rs  # 工具栏、图表面板与配色
-    │       ├── td_view.rs # 时域曲线与图例叠加
-    │       ├── fft_view.rs # 频谱视图与缩放按钮
-    │       ├── data.rs    # 采样入库、CSV 日志、缩放/游标计算
-    │       └── tests.rs
-    └── table_plugin/
-        ├── panel.rs     # 左侧树形变量表 + 双面板布局
-        ├── tree.rs      # 结构体/数组节点、勾选和持久化
-        ├── svd_panel/
-        │   ├── mod.rs      # 面板状态、SVD 加载任务与读取节流
-        │   ├── render.rs   # 外设/寄存器树与写入 UI
-        │   ├── register.rs # 读取调度、数值解析与访问校验
-        │   └── tests.rs
-        └── svd/
-            └── mod.rs   # CMSIS-SVD 解析与轻量寄存器树
-```
+- [模块职责和调用边界](ARCHITECTURE.md#模块依赖与接口) 与 [架构图](docs/target_arch.drawio)
+- [插件接入](ARCHITECTURE.md#增加一个插件) 与 [Statistics 示例](src/ui/statistics_plugin/mod.rs)
+- [采样与控制权交接](ARCHITECTURE.md#停止与控制权交接)
+- [MCP 使用与接口](docs/mcp/README.md)
 
 ## 许可证
 

@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-MemRW3 is a single Rust 2024 desktop binary. `src/main.rs` starts the eframe application, while `src/app/` coordinates UI state, configuration, probe access, and the acquisition thread. Keep domain code in its existing modules: `src/dwarf/` parses ELF/DWARF data, `src/ui/table_plugin/svd/` normalizes CMSIS-SVD register trees, `src/model/` owns session and buffering types, `src/probe/` wraps `probe-rs`, and `src/ui/` contains egui views plus the Chart and Table plugins. Consult `ARCHITECTURE.md` before changing data flow or plugin boundaries; `README.md` documents setup and user workflows. Build output belongs in `target/` and must not be committed.
+MemRW3 is a single Rust 2024 desktop binary. `src/main.rs` starts the eframe application, while `src/app/` coordinates UI state, configuration, and session transactions through `SessionService`. A single `ProbeWorker` owns the hardware session. Keep domain code in its existing modules: `src/dwarf/` parses ELF/DWARF data, `src/ui/table_plugin/svd/` normalizes CMSIS-SVD register trees, `src/model/` owns session and buffering types, `src/probe/` wraps `probe-rs`, and `src/ui/` contains egui views and the Chart, Table, Statistics, and Debug plugins registered in `src/ui/builtins.rs`. Consult `ARCHITECTURE.md` before changing data flow or plugin boundaries; `README.md` documents setup and user workflows. Build output belongs in `target/` and must not be committed.
 
 ## Build, Test, and Development Commands
 
@@ -12,7 +12,7 @@ MemRW3 is a single Rust 2024 desktop binary. `src/main.rs` starts the eframe app
 - `cargo test --release --verbose` — run the same test command used by CI.
 - `cargo fmt --all` — apply standard Rust formatting; use `cargo fmt --all -- --check` for a non-mutating check.
 
-Use a stable toolchain supporting edition 2024 (Rust 1.85 or newer). Linux system packages are listed in `README.md`.
+Use a stable toolchain supporting edition 2024. The locked GUI dependencies require Rust 1.92 or newer. Linux system packages are listed in `README.md`.
 
 ## Coding Style & Naming Conventions
 
@@ -20,7 +20,7 @@ Follow rustfmt defaults and four-space indentation. Name files, modules, functio
 
 ## Testing Guidelines
 
-The repository currently has no dedicated test suite or coverage threshold. Add focused unit tests beside implementation code in `#[cfg(test)] mod tests`; place cross-module scenarios in `tests/<feature>.rs`. Use descriptive names such as `decodes_signed_16_bit_value`. Prefer deterministic tests that do not require a physical probe. For hardware or UI changes, record manual test steps, target MCU/probe, and observed results in the pull request.
+The release test suite includes module-level tests and dependency checks in `tests/module_boundaries.rs`. No coverage threshold is configured. Add focused unit tests beside implementation code in `#[cfg(test)] mod tests`; place cross-module scenarios in `tests/<feature>.rs`. Use descriptive names such as `decodes_signed_16_bit_value`. Prefer deterministic tests that do not require a physical probe. For hardware or UI changes, record manual test steps, target MCU/probe, and observed results in the pull request.
 
 ## Commit & Pull Request Guidelines
 
