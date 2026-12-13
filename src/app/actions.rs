@@ -222,7 +222,10 @@ impl WritePort for Dispatch<'_> {
             .binding_var_id(r.binding_id)
             .and_then(|id| pool.get(id))
         {
-            let result = self.app.probe_worker.write_variable(var, r.value);
+            let result = self
+                .app
+                .probe_worker
+                .write_variable(key.lane(), var, r.value);
             self.track_write(key, result);
         }
     }
@@ -240,7 +243,11 @@ impl RegisterPort for Dispatch<'_> {
     fn read_registers(&mut self, key: PluginKey, r: ReadRegisters) {
         if !r.requests.is_empty() && self.registers(key) {
             let id = self.app.requests.issue(key, r.request_id);
-            match self.app.probe_worker.read_registers(id, r.requests) {
+            match self
+                .app
+                .probe_worker
+                .read_registers(key.lane(), id, r.requests)
+            {
                 Ok(()) => return,
                 Err(e) => {
                     self.app.requests.reads.remove(&id);
@@ -254,7 +261,7 @@ impl RegisterPort for Dispatch<'_> {
     }
     fn write_register(&mut self, key: PluginKey, r: WriteRegister) {
         if self.registers(key) && self.slot(key).is_some_and(|s| s.grants().write) {
-            let result = self.app.probe_worker.write_register(r.request);
+            let result = self.app.probe_worker.write_register(key.lane(), r.request);
             self.track_write(key, result);
         }
     }

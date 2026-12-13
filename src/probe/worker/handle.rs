@@ -18,6 +18,7 @@ pub struct ProbeWorkerHandle {
     event_receiver: Receiver<ProbeEvent>,
     step_interrupt: Arc<StepInterruptState>,
     join_handle: Option<JoinHandle<()>>,
+    closed: std::cell::Cell<bool>,
     next_write_id: u64,
 }
 
@@ -44,6 +45,7 @@ impl ProbeWorkerHandle {
             event_receiver,
             step_interrupt,
             join_handle: Some(join_handle),
+            closed: Default::default(),
             next_write_id: 1,
         }
     }
@@ -113,15 +115,31 @@ impl ProbeWorkerHandle {
         self.send(ProbeCommand::ResetTimer)
     }
 
-    pub fn write_variable(&mut self, variable: &PooledVariable, value: u64) -> Result<u64, String> {
+    pub fn write_variable(
+        &mut self,
+        owner: usize,
+        variable: &PooledVariable,
+        value: u64,
+    ) -> Result<u64, String> {
         if variable.unresolved {
             return Err("Unresolved variable".into());
         }
-        self.write_value(variable.address, variable.size, value, WriteKind::Variable)
+        self.write_value(
+            owner,
+            variable.address,
+            variable.size,
+            value,
+            WriteKind::Variable,
+        )
     }
 
-    pub fn write_register(&mut self, request: RegisterWriteRequest) -> Result<u64, String> {
+    pub fn write_register(
+        &mut self,
+        owner: usize,
+        request: RegisterWriteRequest,
+    ) -> Result<u64, String> {
         self.write_value(
+            owner,
             request.address,
             request.width.bytes_u32(),
             request.value,
@@ -131,6 +149,7 @@ impl ProbeWorkerHandle {
 
     fn write_value(
         &mut self,
+        owner: usize,
         address: u64,
         size: u32,
         value: u64,
@@ -138,6 +157,7 @@ impl ProbeWorkerHandle {
     ) -> Result<u64, String> {
         let request_id = self.next_write_id;
         self.send(ProbeCommand::WriteValue {
+            owner,
             request_id,
             address,
             size,
@@ -150,10 +170,13 @@ impl ProbeWorkerHandle {
 
     pub fn read_registers(
         &self,
+        owner: usize,
         request_id: u64,
         requests: Vec<RegisterReadRequest>,
     ) -> Result<(), String> {
         self.send(ProbeCommand::ReadRegisters {
+            owner,
+            results: vec![],
             request_id,
             requests,
         })
@@ -195,7 +218,13 @@ impl ProbeWorkerHandle {
     }
 
     pub fn try_event(&self) -> Option<ProbeEvent> {
-        self.event_receiver.try_recv().ok()
+        match self.event_receiver.try_recv() {
+            Ok(event) => Some(event),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) if !self.closed.replace(true) => {
+                Some(ProbeEvent::WorkerUnavailable)
+            }
+            Err(_) => None,
+        }
     }
 
     fn shutdown(&mut self) {
@@ -235,13 +264,16 @@ mod tests {
             scalar_type: ScalarType::U32,
             size: 4,
         });
-        let first = worker.write_variable(pool.get(id).unwrap(), 42).unwrap();
+        let first = worker.write_variable(1, pool.get(id).unwrap(), 42).unwrap();
         let second = worker
-            .write_register(RegisterWriteRequest {
-                address: 0,
-                width: RegisterWidth::B4,
-                value: 17,
-            })
+            .write_register(
+                1,
+                RegisterWriteRequest {
+                    address: 0,
+                    width: RegisterWidth::B4,
+                    value: 17,
+                },
+            )
             .unwrap();
         assert_ne!(first, second);
         worker.shutdown();
@@ -261,6 +293,11 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!(worker.reset(Default::default()).is_err());
+        assert!(matches!(
+            worker.try_event(),
+            Some(ProbeEvent::WorkerUnavailable)
+        ));
+        assert!(worker.try_event().is_none());
     }
 
     #[test]

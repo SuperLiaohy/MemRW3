@@ -4,6 +4,8 @@ use crate::automation::{Controller, Job, Work};
 mod code;
 mod debug;
 mod handle;
+mod scheduler;
+use scheduler::{Scheduler, Selection};
 mod inspect_memory;
 pub use handle::ProbeWorkerHandle;
 mod snapshot;
@@ -65,7 +67,7 @@ pub(super) enum StepInterruptKind {
 /// and `ProbeWorker`.
 ///
 /// Each queued interrupting command increments its own counter on send and
-/// decrements that exact counter immediately on dequeue (even if the command
+/// decrements that exact counter on dispatch or cancellation (even if the command
 /// is later rejected). That prevents rejected commands from leaving interrupts
 /// permanently stuck and prevents an earlier `Interrupt` from wiping a higher-
 /// priority `Reset` or `Shutdown` already queued behind it.
@@ -163,6 +165,7 @@ enum ProbeCommand {
     ConfigureSlots(AcqPlan),
     ResetTimer,
     WriteValue {
+        owner: usize,
         request_id: u64,
         address: u64,
         size: u32,
@@ -170,6 +173,8 @@ enum ProbeCommand {
         kind: WriteKind,
     },
     ReadRegisters {
+        owner: usize,
+        results: Vec<(u64, Result<u64, String>)>,
         request_id: u64,
         requests: Vec<RegisterReadRequest>,
     },
@@ -192,6 +197,8 @@ pub enum WriteKind {
 }
 
 pub enum ProbeEvent {
+    WorkerUnavailable,
+    DebugCancelled(u64),
     AcquisitionStarted(TransactionId, Result<(), String>),
     AcquisitionStopped {
         id: TransactionId,
@@ -266,7 +273,7 @@ struct ProbeWorker {
     verified_digest: Option<String>,
     probe: ProbeSession,
     acquisition: Arc<Acquisition>,
-    command_receiver: Receiver<ProbeCommand>,
+    command_receiver: Scheduler,
     event_sender: Sender<ProbeEvent>,
     notify: Box<dyn Fn() + Send>,
     step_interrupt: Arc<StepInterruptState>,
@@ -320,7 +327,7 @@ impl ProbeWorker {
             verified_digest: None,
             probe: ProbeSession::default(),
             acquisition,
-            command_receiver,
+            command_receiver: Scheduler::new(command_receiver),
             event_sender,
             notify,
             step_interrupt,
@@ -439,27 +446,50 @@ impl ProbeWorker {
         }
     }
 
+    fn cancel(&mut self, command: ProbeCommand) {
+        if let Some(kind) = interrupt_kind_for_command(&command) {
+            self.step_interrupt.ack(kind);
+        }
+        match command {
+            ProbeCommand::Debug { request_id, .. } => {
+                self.emit(ProbeEvent::DebugCancelled(request_id))
+            }
+            ProbeCommand::WriteValue {
+                request_id, kind, ..
+            } => self.emit(ProbeEvent::WriteFinished {
+                request_id,
+                kind,
+                result: Err("Write cancelled before execution".into()),
+            }),
+            ProbeCommand::ReadRegisters { request_id, .. } => {
+                self.emit(ProbeEvent::RegistersRead {
+                    request_id,
+                    results: Vec::new(),
+                })
+            }
+            ProbeCommand::ListProbes => self.emit(ProbeEvent::ProbesListed(vec![])),
+            ProbeCommand::ConfigureSlots(_) => {}
+            _ => unreachable!("a transaction fence cannot be cancelled"),
+        }
+    }
+
     fn run_disconnected(&mut self, session: &mut Option<Session>) -> DisconnectedExit {
         loop {
-            for _ in 0..64 {
-                match self.command_receiver.try_recv() {
-                    Ok(command) => {
-                        if let Some(exit) = self.handle_disconnected_command(session, command) {
-                            return exit;
-                        }
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return DisconnectedExit::Shutdown,
-                }
-            }
-            match self.command_receiver.recv_timeout(Self::IDLE_WAIT) {
-                Ok(command) => {
-                    if let Some(exit) = self.handle_disconnected_command(session, command) {
+            match self.command_receiver.next(true) {
+                Ok(Selection::Cancel(c)) => self.cancel(c),
+                Ok(Selection::Run(c)) => {
+                    if let Some(exit) = self.handle_disconnected_command(session, c) {
                         return exit;
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return DisconnectedExit::Shutdown,
+                Err(TryRecvError::Disconnected) => return DisconnectedExit::Shutdown,
+                Err(TryRecvError::Empty) => {
+                    if let Err(RecvTimeoutError::Disconnected) =
+                        self.command_receiver.wait(Self::IDLE_WAIT)
+                    {
+                        return DisconnectedExit::Shutdown;
+                    }
+                }
             }
         }
     }
@@ -524,6 +554,7 @@ impl ProbeWorker {
             ProbeCommand::ReadRegisters {
                 request_id,
                 requests,
+                ..
             } => {
                 let results = requests
                     .into_iter()
@@ -555,18 +586,33 @@ impl ProbeWorker {
     }
 
     fn run_connected(&mut self, core: &mut probe_rs::Core<'_>) -> ConnectedExit {
+        let mut sampled_turn = false;
         loop {
-            for _ in 0..64 {
-                match self.command_receiver.try_recv() {
-                    Ok(command) => match self.handle_connected_command(core, command) {
-                        ConnectedCommandControl::Continue => {}
-                        ConnectedCommandControl::Exit(exit) => return exit,
-                    },
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return ConnectedExit::Shutdown,
+            // One ordinary operation between sampling turns. Recheck ready Debug
+            // work after each operation, including a wakeup or a partial SVD read.
+            let poll_due = self.debug.mode() != DebugMode::Off
+                && self.last_status_poll.elapsed() >= Duration::from_millis(50);
+            match self.command_receiver.next(!sampled_turn && !poll_due) {
+                Ok(Selection::Cancel(c)) => {
+                    self.cancel(c);
+                    continue;
                 }
+                Ok(Selection::Run(c)) => {
+                    sampled_turn |= matches!(
+                        c,
+                        ProbeCommand::ReadRegisters { .. }
+                            | ProbeCommand::WriteValue { .. }
+                            | ProbeCommand::ConfigureSlots(_)
+                            | ProbeCommand::ListProbes
+                    );
+                    match self.handle_connected_command(core, c) {
+                        ConnectedCommandControl::Continue => continue,
+                        ConnectedCommandControl::Exit(exit) => return exit,
+                    }
+                }
+                Err(TryRecvError::Disconnected) => return ConnectedExit::Shutdown,
+                Err(TryRecvError::Empty) => {}
             }
-
             self.finish_returned_debug(Some(core));
             if self.debug.mode() != DebugMode::Off
                 && self.last_status_poll.elapsed() >= Duration::from_millis(50)
@@ -580,6 +626,10 @@ impl ProbeWorker {
                 }
             }
 
+            if poll_due {
+                continue;
+            }
+            sampled_turn = false;
             let acquisition_running = self.acquisition.is_running()
                 && matches!(
                     self.target_state,
@@ -663,13 +713,8 @@ impl ProbeWorker {
             }
             wait =
                 wait.min(Self::LINK_CHECK_INTERVAL.saturating_sub(self.last_link_check.elapsed()));
-            match self.command_receiver.recv_timeout(wait) {
-                Ok(command) => match self.handle_connected_command(core, command) {
-                    ConnectedCommandControl::Continue => {}
-                    ConnectedCommandControl::Exit(exit) => return exit,
-                },
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return ConnectedExit::Shutdown,
+            if let Err(RecvTimeoutError::Disconnected) = self.command_receiver.wait(wait) {
+                return ConnectedExit::Shutdown;
             }
         }
     }
@@ -768,6 +813,7 @@ impl ProbeWorker {
                 size,
                 value,
                 kind,
+                ..
             } => {
                 let result = ProbeSession::write_value(core, address, size, value)
                     .map_err(|error| format!("写入 0x{address:08X} 失败: {error}"));
@@ -778,10 +824,27 @@ impl ProbeWorker {
                 });
             }
             ProbeCommand::ReadRegisters {
+                owner,
                 request_id,
-                requests,
+                mut requests,
+                mut results,
             } => {
-                let results = ProbeSession::read_registers(core, &requests);
+                const BATCH: usize = 16;
+                let end = requests.len().min(BATCH);
+                results.extend(ProbeSession::read_registers(core, &requests[..end]));
+                if end < requests.len() {
+                    requests.drain(..end);
+                    self.command_receiver.resume_read(
+                        owner,
+                        ProbeCommand::ReadRegisters {
+                            owner,
+                            request_id,
+                            requests,
+                            results,
+                        },
+                    );
+                    return ConnectedCommandControl::Continue;
+                }
                 self.emit(ProbeEvent::RegistersRead {
                     request_id,
                     results,

@@ -102,6 +102,10 @@ pub struct Slot {
 }
 
 impl PluginKey {
+    /// Zero is reserved for application work. No plugin type crosses the port.
+    pub(crate) fn lane(self) -> usize {
+        self.index + 1
+    }
     pub(crate) const TREE: Self = Self {
         generation: 0,
         index: 0,

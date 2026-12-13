@@ -55,6 +55,7 @@ impl MemRW3App {
             transfer.disconnected();
         }
         self.target_memory = Default::default();
+        self.requests.clear();
         self.finish_acquisition();
         self.session.timer_was_started = false;
         self.clear_registers();
@@ -92,6 +93,19 @@ impl MemRW3App {
 
     pub(super) fn handle_probe_event(&mut self, event: ProbeEvent) {
         match event {
+            ProbeEvent::WorkerUnavailable => {
+                self.service.worker_unavailable();
+                self.finish_connection();
+                self.show_toast(
+                    ToastLevel::Error,
+                    tr!(
+                        "探针线程已退出，请重启应用。",
+                        "Probe worker exited. Restart the application."
+                    )
+                    .into(),
+                );
+            }
+            ProbeEvent::DebugCancelled(id) => self.plugins.reject(id),
             ProbeEvent::AcquisitionStarted(id, result) => {
                 if !self.service.complete(id, ConnectionState::Starting) {
                     return;

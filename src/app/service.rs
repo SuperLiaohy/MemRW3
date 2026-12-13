@@ -113,6 +113,9 @@ impl SessionService {
         self.lost(id.epoch)
     }
 
+    pub fn worker_unavailable(&mut self) {
+        self.phase = Phase::Disconnected;
+    }
     pub fn lost(&mut self, epoch: u64) -> bool {
         if self.current.epoch != epoch || self.phase == Phase::Disconnected {
             return false;
