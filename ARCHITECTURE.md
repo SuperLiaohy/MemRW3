@@ -266,6 +266,8 @@ enum TargetState {
 
 `worker/unwind.rs` 为 GUI、MCP 和源码步进提供同一套展开策略，最多保留 64 帧。Cortex-M 按当前 RAM 区和主栈符号限制 CFA，校验保存寄存器的实际读区间。异常切换栈后重新判断范围。仅最内层物理帧可以在缺少 LR 保存规则时尝试使用现场 LR，Thumb 调用点需要通过映像检查。内联帧按原顺序保留，递归检测比较物理 PC 和 SP。
 
+现场 LR 指向的直接调用若进入另一函数，调试库只接受该函数中的一跳 DWARF 5 或 GNU 尾调用记录。Worker 用映像中的无条件 Thumb `B` 或 `B.W` 核对目标入口和当前 PC 所在范围。通过后沿实际保存的返回地址继续，不合成被优化掉的帧。缺少证据或现场 LR 来自间接调用时停止展开。
+
 展开结果将合法帧、结束原因、首个普通调用位置分别返回。到达栈顶正常结束，遇到无效地址、循环或读失败时保留可用帧并报告诊断。步过和步出只使用完整栈深，步出加速目标来自本次停机的同一次展开，跨异常或内联帧时不使用硬件返回断点。
 
 源码步进由 Worker 自己控制，不使用 `probe-rs-debug::SteppingMode` 的运行等待：
@@ -289,8 +291,7 @@ ELF 加载时同时缓存可执行代码段并生成离线反汇编，因此目�
 浏览汇编。Halt 快照优先使用匹配 PC 的 ELF 内容，只有 PC 不属于 ELF 代码段时才按
 目标内存区域边界读取实时代码，避免不必要的 ARM 总线访问。
 
-`probe-rs-debug 0.31` 会把 C++ 标记为未知语言，但仍能解析变量作用域、类型和
-DWARF 位置。Worker 对 `DW_LANG_C_plus_plus*`（含 C++17 / C++20）变量做第二阶段求值与直接标量/位域写入，补充基础整数、浮点、布尔、字符、枚举、指针和位域值；结构体/数组继续使用其变量树懒加载，并按帧维护 `local_value_overrides` 保证同帧连续展开与修改一致。
+调试库按 DWARF 类型树还原 C/C++ 限定词、指针、引用和枚举，分别处理内存、寄存器和字节对齐的复合片段。Worker 对 C++ 标量和位域做第二阶段求值。两阶段共用 `Inspection`，Agent 读取受 RAM 分区限制。每帧的 `local_value_overrides` 同时保存求值结果和失败状态。Worker 汇总为 `VariableAvailability`，GUI 负责本地化，MCP 仅传递稳定的状态码和可用值。
 
 ### Halt 快照
 
@@ -312,10 +313,7 @@ DebugSnapshot
 碎片位置，仅对当前 `stop_id` 有效。复合变量首次只展开有限深度，用户展开节点
 时再发送 `ExpandVariable`。
 
-可写局部变量只限 `VariableLocation::Address` 的标量。UI 发送的新值同时携带
-`stop_id`、frame index 和 variable reference；Worker 拒绝过期请求，并通过
-`Variable::update_value` 编码写入后刷新变量缓存。probe-rs-debug 将 C++ 标记为未知语言，
-因此 Worker 写入 C++ 基础类型时临时按 C ABI 解析，完成后恢复原 DWARF 语言和类型元数据。
+GUI 只允许写入已成功求值、非只读且具有内存地址的标量或位域。UI 同时发送 `stop_id`、帧索引和变量引用。Worker 拒绝过期请求及 Agent 快照写入，提交前复用展示时的可写性检查。C++ 使用 `encode_cpp_scalar_write` 编码，其他语言通过 `Variable::update_value` 写入。写入后刷新变量缓存。
 
 Debug 工作区底部拆分为局部变量和 CPU 寄存器两个可调整面板；右侧检查器只保留调用栈
 和栈内存。中央编辑区支持源码、汇编以及二者并排模式。源码行内汇编通过独立的
