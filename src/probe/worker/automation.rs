@@ -409,7 +409,7 @@ impl ProbeWorker {
             thread::sleep(Duration::from_millis(1));
         };
         self.publish_stop(core)?;
-        let mut stop = json!({"ref":job.stop_ref().ok_or("no_stop")?,"reason":format!("{:?}",self.target_state),"checkpoint_hit":false});
+        let mut stop = json!({"ref":job.stop_ref()?.ok_or("no_stop")?,"reason":format!("{:?}",self.target_state),"checkpoint_hit":false});
         if let Some(pc) = self.latest_pc {
             stop["pc"] = json!(format!("{pc:#x}"))
         }
@@ -490,7 +490,7 @@ impl ProbeWorker {
             .collect::<Outcome<Vec<_>>>()?;
         let mut reads = Reads::new(&signals);
         let mut core = session.core(0).map_err(|_| "core_unavailable")?;
-        req.validate(job.stop_ref())?;
+        req.validate(job.stop_ref()?)?;
         let resume = req.start_mode == "resume";
         let status = core.status().map_err(|_| "target_unknown")?;
         if resume {

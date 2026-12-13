@@ -13,7 +13,7 @@
     },
     {
       "name": "memrw_inspect",
-      "description": "Inspect a captured stop without live memory reads. Only the selected frame has cached local variables. Request frames to get unwind_incomplete. If true, use the available frames but do not assume the oldest caller is present. next_cursor only describes pagination.",
+      "description": "Inspect a stop captured under current Agent control without live memory reads. A GUI stop is private after handoff. Only the selected frame has cached local variables. Request frames to get unwind_incomplete. If true, use the available frames but do not assume the oldest caller is present. next_cursor only describes pagination.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

@@ -146,6 +146,7 @@ fn inspect_never_exposes_a_previous_stop_or_an_absolute_path() {
             reason: HaltReason::HardwareBreakpoint,
         },
         stop_id: 1,
+        mode: DebugMode::Agent,
         pc: Some(4),
         unwind_incomplete: true,
         warnings: vec!["private diagnostic".into()],
@@ -500,6 +501,7 @@ fn two_builds_keep_exact_bytes_and_independent_results() {
         c.observe(DebugSnapshot {
             program_generation: generation,
             stop_id: generation,
+            mode: DebugMode::Agent,
             pc: Some(image.address),
             target_state: TargetState::Halted {
                 reason: HaltReason::HardwareBreakpoint,
@@ -791,6 +793,7 @@ fn gui_must_apply_the_final_worker_snapshot_before_sampling_after_release() {
         ..Default::default()
     });
     assert!(c.blocks_gui(10));
+    assert_eq!(job.stop_ref(), Err("cancelled"));
     job.finish(Err("cancelled"));
     assert!(c.blocks_gui(10));
     assert_eq!(c.status().state, AgentState::Returning);
@@ -833,4 +836,38 @@ fn cleanup_errors_and_disconnects_end_the_pending_return() {
         assert!(!c.return_pending());
         assert!(c.prepare_control().is_err());
     }
+}
+
+#[test]
+fn manual_stops_are_private_after_agent_control_ends() {
+    let (c, _) = fixture();
+    let mut snapshot = DebugSnapshot {
+        revision: 1,
+        mode: DebugMode::Agent,
+        pc: Some(8),
+        target_state: TargetState::Halted {
+            reason: HaltReason::HardwareBreakpoint,
+        },
+        ..Default::default()
+    };
+    c.observe(snapshot.clone());
+    let old_ref = c.describe()["stop_ref"].clone();
+    assert!(old_ref.is_string());
+    c.revoke();
+    c.observe(DebugSnapshot {
+        revision: 2,
+        ..Default::default()
+    });
+    // Even the same PC, generation and frame must not expose the GUI session.
+    snapshot.revision = 3;
+    snapshot.mode = DebugMode::Acquisition;
+    c.observe(snapshot);
+    assert!(c.describe()["stop_ref"].is_null());
+    assert_eq!(
+        c.call(
+            "memrw_inspect",
+            json!({"session_id":c.id,"stop_ref":old_ref,"sections":["pc"]})
+        ),
+        Err("stale_stop")
+    );
 }
