@@ -680,10 +680,10 @@ impl ProbeWorker {
                 // Re-acquire Core on the next loop iteration after observing health.
                 let health = ProbeSession::check_link(core);
                 self.last_link_check = Instant::now();
-                if let Err(error) = health {
-                    if self.record_link_failure(&error) {
-                        return ConnectedExit::LinkLost(error);
-                    }
+                if let Err(error) = health
+                    && self.record_link_failure(&error)
+                {
+                    return ConnectedExit::LinkLost(error);
                 }
                 return ConnectedExit::ReacquireCore;
             }

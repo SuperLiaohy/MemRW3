@@ -168,7 +168,8 @@ fn elf_stack_top_within_a_larger_bank_and_invalid_live_link() {
     let (debug, mut code) = fixture(4);
     let mut memory = dump(0xfc2, TOP - 8, 0xf5d);
     code.stack_top = Some(TOP.into());
-    let stack = trace(&debug, &code, &mut memory, &[0x2000_0000..0x2004_0000]);
+    let bank = 0x2000_0000..0x2004_0000;
+    let stack = trace(&debug, &code, &mut memory, std::slice::from_ref(&bank));
     assert_eq!(stack.depth(), Ok(1));
     code.stack_top = None;
     // BL at 0xf58 calls HAL_GetTick, not the currently executing main.

@@ -61,7 +61,7 @@ fn resolve_type_uncached(
         // Typedef: bottom-up resolution ensures the outermost typedef name wins.
         gimli::DW_TAG_typedef => {
             let typedef_name = match entry.attr_value(gimli::DW_AT_name)? {
-                Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
+                Some(attr) => attr_to_string(ctx.dwarf, unit, attr),
                 None => None,
             };
             let next_key = entry
@@ -240,7 +240,7 @@ fn resolve_type_uncached(
             let def_tag = TypeDefTag::from_dw_tag(tag).expect("composite tag");
             let composite_kind = def_tag.to_composite_kind().expect("composite kind");
             let name = match entry.attr_value(gimli::DW_AT_name)? {
-                Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
+                Some(attr) => attr_to_string(ctx.dwarf, unit, attr),
                 None => None,
             };
             if is_declaration(&entry)?
@@ -282,7 +282,7 @@ fn resolve_type_uncached(
         // Enumeration: resolves forward decls, underlying DW_AT_type, DW_AT_encoding, or signed enumerators.
         gimli::DW_TAG_enumeration_type => {
             let name = match entry.attr_value(gimli::DW_AT_name)? {
-                Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
+                Some(attr) => attr_to_string(ctx.dwarf, unit, attr),
                 None => None,
             };
             if is_declaration(&entry)?
@@ -372,7 +372,7 @@ fn resolve_type_uncached(
         // Base type: driven strictly by DW_AT_encoding + DW_AT_byte_size (zero string heuristics).
         gimli::DW_TAG_base_type => {
             let name = match entry.attr_value(gimli::DW_AT_name)? {
-                Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
+                Some(attr) => attr_to_string(ctx.dwarf, unit, attr),
                 None => None,
             };
             let size = entry
@@ -402,7 +402,7 @@ fn resolve_type_uncached(
                 .attr_value(gimli::DW_AT_name)
                 .ok()
                 .flatten()
-                .and_then(|attr| attr_to_string(ctx.dwarf, unit, attr).ok().flatten());
+                .and_then(|attr| attr_to_string(ctx.dwarf, unit, attr));
             let size = entry
                 .attr_value(gimli::DW_AT_byte_size)
                 .ok()

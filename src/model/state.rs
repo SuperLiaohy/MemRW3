@@ -191,19 +191,6 @@ impl ConnectionState {
     pub fn is_flashing(&self) -> bool {
         matches!(self, Self::Flashing { .. })
     }
-
-    pub fn finish_flash(&mut self) -> Option<(String, bool)> {
-        let Self::Flashing {
-            file_name,
-            rebuild_slots,
-        } = self
-        else {
-            return None;
-        };
-        let result = (std::mem::take(file_name), *rebuild_slots);
-        *self = Self::Connected;
-        Some(result)
-    }
 }
 
 pub struct AppSession {
@@ -256,22 +243,7 @@ impl AppSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{Acquisition, ConnectionState};
-
-    #[test]
-    fn late_flash_completion_cannot_restore_a_lost_connection() {
-        let mut state = ConnectionState::Disconnected;
-        assert_eq!(state.finish_flash(), None);
-        assert!(!state.is_connected());
-        let mut state = ConnectionState::Flashing {
-            file_name: "app.axf".into(),
-            rebuild_slots: true,
-        };
-        assert!(state.is_busy());
-        assert_eq!(state.finish_flash(), Some(("app.axf".into(), true)));
-        assert_eq!(state, ConnectionState::Connected);
-        assert_eq!(state.finish_flash(), None);
-    }
+    use super::Acquisition;
 
     #[test]
     fn halted_stream_can_resume_but_stopped_stream_cannot() {

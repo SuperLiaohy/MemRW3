@@ -366,7 +366,7 @@ pub(crate) fn source_index_from_bytes(data: &[u8]) -> Result<DebugSourceIndex, S
         if let Ok(mut tree) = unit.entries_tree(None)
             && let Ok(root) = tree.root()
             && let Ok(Some(name_attr)) = root.entry().attr_value(gimli::DW_AT_name)
-            && let Ok(Some(name)) = attr_to_string(&dwarf, &unit, name_attr)
+            && let Some(name) = attr_to_string(&dwarf, &unit, name_attr)
         {
             let joined = join_dwarf_path(compilation_dir.as_deref(), None, &name);
             if !joined.is_empty() {

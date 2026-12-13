@@ -117,16 +117,10 @@ impl MemRW3App {
         }
     }
 
-    pub(super) fn rebuild_slots(&mut self) -> bool {
+    pub(super) fn rebuild_slots(&mut self) {
         match self.probe_worker.configure_sampling(&self.session.pool) {
-            Ok(count) => {
-                self.session.slot_count = count;
-                true
-            }
-            Err(error) => {
-                self.show_toast(ToastLevel::Error, error);
-                false
-            }
+            Ok(count) => self.session.slot_count = count,
+            Err(error) => self.show_toast(ToastLevel::Error, error),
         }
     }
 }

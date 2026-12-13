@@ -65,7 +65,7 @@ pub(super) fn index_types_and_scopes(ctx: &mut DwarfContext<'_>) -> Result<()> {
                 match tag {
                     gimli::DW_TAG_namespace => {
                         let name = match entry.attr_value(gimli::DW_AT_name)? {
-                            Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
+                            Some(attr) => attr_to_string(ctx.dwarf, unit, attr),
                             None => None,
                         }
                         .unwrap_or_else(|| "(anonymous)".to_owned());
@@ -78,7 +78,7 @@ pub(super) fn index_types_and_scopes(ctx: &mut DwarfContext<'_>) -> Result<()> {
                         let def_tag = TypeDefTag::from_dw_tag(tag).expect("indexed tag");
                         let scope = format_scope(&scope_stack);
                         let name = match entry.attr_value(gimli::DW_AT_name)? {
-                            Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
+                            Some(attr) => attr_to_string(ctx.dwarf, unit, attr),
                             None => None,
                         };
                         let key = (uho, entry.offset());
@@ -110,7 +110,7 @@ pub(super) fn index_types_and_scopes(ctx: &mut DwarfContext<'_>) -> Result<()> {
                     }
                     gimli::DW_TAG_subprogram => {
                         if let Some(attr) = entry.attr_value(gimli::DW_AT_name)?
-                            && let Some(fn_name) = attr_to_string(ctx.dwarf, unit, attr)?
+                            && let Some(fn_name) = attr_to_string(ctx.dwarf, unit, attr)
                         {
                             scope_stack.push((current_depth, ScopeSegment::Subprogram(fn_name)));
                         }
@@ -171,7 +171,7 @@ fn resolve_variable_spec(
         if name.is_none()
             && let Some(attr) = entry.attr_value(gimli::DW_AT_name)?
         {
-            name = attr_to_string(ctx.dwarf, unit, attr)?;
+            name = attr_to_string(ctx.dwarf, unit, attr);
         }
         if type_key.is_none()
             && let Some(attr) = entry.attr_value(gimli::DW_AT_type)?
@@ -246,7 +246,7 @@ fn discover_unit_variables(
         let root = tree.root()?;
         match root.entry().attr_value(gimli::DW_AT_name)? {
             Some(attr) => {
-                attr_to_string(ctx.dwarf, unit, attr)?.unwrap_or_else(|| "<unnamed-cu>".to_owned())
+                attr_to_string(ctx.dwarf, unit, attr).unwrap_or_else(|| "<unnamed-cu>".to_owned())
             }
             None => "<unnamed-cu>".to_owned(),
         }
@@ -281,7 +281,7 @@ fn discover_unit_variables(
             }
             gimli::DW_TAG_namespace => {
                 let name = match entry.attr_value(gimli::DW_AT_name)? {
-                    Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
+                    Some(attr) => attr_to_string(ctx.dwarf, unit, attr),
                     None => None,
                 }
                 .unwrap_or_else(|| "(anonymous)".to_owned());
@@ -289,14 +289,14 @@ fn discover_unit_variables(
             }
             gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type | gimli::DW_TAG_class_type => {
                 if let Some(attr) = entry.attr_value(gimli::DW_AT_name)?
-                    && let Some(type_name) = attr_to_string(ctx.dwarf, unit, attr)?
+                    && let Some(type_name) = attr_to_string(ctx.dwarf, unit, attr)
                 {
                     scope_stack.push((current_depth, ScopeSegment::Type(type_name)));
                 }
             }
             gimli::DW_TAG_subprogram => {
                 if let Some(attr) = entry.attr_value(gimli::DW_AT_name)?
-                    && let Some(fn_name) = attr_to_string(ctx.dwarf, unit, attr)?
+                    && let Some(fn_name) = attr_to_string(ctx.dwarf, unit, attr)
                 {
                     scope_stack.push((current_depth, ScopeSegment::Subprogram(fn_name)));
                 }

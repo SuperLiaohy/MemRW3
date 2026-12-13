@@ -83,8 +83,7 @@ pub(super) fn single_step_source(
     if kind == StepKind::Out
         && let Some(target) = step_out_target.filter(|target| *target != previous_pc)
         && let Some(expected_origin_depth) = origin_depth
-    {
-        if let Some((status, pc, reached_target)) = run_to_step_target(
+        && let Some((status, pc, reached_target)) = run_to_step_target(
             core,
             target,
             target_isa,
@@ -92,23 +91,23 @@ pub(super) fn single_step_source(
             step_method,
             step_breakpoint,
             started,
-        )? {
-            if !reached_target {
-                return Ok((status, pc));
-            }
-            // Guard against recursive functions: only stop if stack depth actually
-            // shrank below the originating frame.
-            let depth = stack_depth(core)?;
-            if depth < expected_origin_depth {
-                return Ok((CoreStatus::Halted(HaltReason::Request), pc));
-            }
-            previous_pc = normalize_code_address_for_isa(pc, target_isa);
-            last_location = debug_info
-                .get_source_location(previous_pc)
-                .as_ref()
-                .map(source_location_view)
-                .filter(valid_source_location);
+        )?
+    {
+        if !reached_target {
+            return Ok((status, pc));
         }
+        // Guard against recursive functions: only stop if stack depth actually
+        // shrank below the originating frame.
+        let depth = stack_depth(core)?;
+        if depth < expected_origin_depth {
+            return Ok((CoreStatus::Halted(HaltReason::Request), pc));
+        }
+        previous_pc = normalize_code_address_for_isa(pc, target_isa);
+        last_location = debug_info
+            .get_source_location(previous_pc)
+            .as_ref()
+            .map(source_location_view)
+            .filter(valid_source_location);
     }
 
     let mut interrupt_mask = if force_mask_primask {

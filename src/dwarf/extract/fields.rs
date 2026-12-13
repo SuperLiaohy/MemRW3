@@ -181,7 +181,7 @@ fn collect_fields_uncached(
                         continue;
                     }
                     let name = match entry.attr_value(gimli::DW_AT_name)? {
-                        Some(attr) => attr_to_string(ctx.dwarf, unit, attr)?,
+                        Some(attr) => attr_to_string(ctx.dwarf, unit, attr),
                         None => None,
                     };
                     let Some((offset, bitfield)) = member_layout(unit, entry, container_tag)?
@@ -385,10 +385,9 @@ pub(super) fn attr_to_string(
     dwarf: &Dwarf<EndianSlice<RunTimeEndian>>,
     unit: &Unit<EndianSlice<RunTimeEndian>>,
     attr: AttributeValue<EndianSlice<RunTimeEndian>>,
-) -> Result<Option<String>> {
-    // dwarf.attr_string() handles all DWARF versions: DW_FORM_strp, DW_FORM_strx*, DW_FORM_string
-    match dwarf.attr_string(unit, attr) {
-        Ok(s) => Ok(Some(s.to_string_lossy().into_owned())),
-        Err(_) => Ok(None),
-    }
+) -> Option<String> {
+    dwarf
+        .attr_string(unit, attr)
+        .ok()
+        .map(|s| s.to_string_lossy().into_owned())
 }

@@ -110,8 +110,9 @@ fn release_and_takeover_detach_agent_before_the_gui_can_sample() {
         worker.end_sampling(None).unwrap();
         assert_eq!(c.describe()["control"], false);
         transfer.complete(worker.build_snapshot(), worker.verified_digest.clone());
-        worker.deployed_image = Some((Default::default(), vec![0x20000000..0x20010000]));
-        worker.activate_debug(super::DebugOwner::Agent(vec![0x20000000..0x20010000]), None);
+        let banks: Vec<_> = std::iter::once(0x20000000..0x20010000).collect();
+        worker.deployed_image = Some((Default::default(), banks.clone()));
+        worker.activate_debug(super::DebugOwner::Agent(banks), None);
         assert!(worker.debug.inspection_ram().is_some());
         worker.latest_pc = Some(8);
         worker.temporary_breakpoint = Some(8);

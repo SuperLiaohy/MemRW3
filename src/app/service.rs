@@ -70,7 +70,7 @@ impl SessionService {
         Ok(receipt)
     }
 
-    pub fn pending(&self, id: TransactionId, phase: Phase) -> bool {
+    fn pending(&self, id: TransactionId, phase: Phase) -> bool {
         id == self.current && self.phase == phase
     }
 
@@ -173,7 +173,16 @@ impl SessionService {
         if id != self.current {
             return None;
         }
-        self.phase.finish_flash()
+        let Phase::Flashing {
+            file_name,
+            rebuild_slots,
+        } = &mut self.phase
+        else {
+            return None;
+        };
+        let receipt = (std::mem::take(file_name), *rebuild_slots);
+        self.phase = Phase::Connected;
+        Some(receipt)
     }
 
     pub fn disconnected(&mut self, id: TransactionId) -> bool {
@@ -220,6 +229,34 @@ impl SessionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flash_completion_requires_the_current_connection_and_operation() {
+        let mut s = SessionService::default();
+        let begin = |s: &mut SessionService| {
+            let id = s.submit(Phase::Connecting, Ok).unwrap();
+            assert!(s.connected(id, true));
+            s.submit(
+                Phase::Flashing {
+                    file_name: "app.axf".into(),
+                    rebuild_slots: false,
+                },
+                Ok,
+            )
+            .unwrap()
+        };
+        let stale = begin(&mut s);
+        assert!(s.lost(stale.epoch));
+        assert_eq!(s.flashed(stale), None);
+        assert!(!s.phase().is_connected());
+        let id = begin(&mut s);
+        assert!(s.defer_plan());
+        assert_eq!(s.flashed(stale), None);
+        assert!(s.phase().is_busy());
+        assert_eq!(s.flashed(id), Some(("app.axf".into(), true)));
+        assert!(s.ready());
+        assert_eq!(s.flashed(id), None);
+    }
+
     #[test]
     fn old_stop_cannot_unlock_another_stop_after_reconnect() {
         let mut s = SessionService::default();
