@@ -1,4 +1,8 @@
 use super::*;
+use probe_rs_debug::{DebugError, VariableValue};
+
+pub(super) type LocalResult = Result<LocalValueOverride, VariableAvailability>;
+pub(super) type LocalValues = HashMap<(usize, i64), LocalResult>;
 
 #[derive(Debug, Clone)]
 pub(super) struct LocalValueOverride {
@@ -9,12 +13,12 @@ pub(super) struct LocalValueOverride {
 pub(super) fn flatten_variables(
     cache: &VariableCache,
     frame_index: usize,
-    value_overrides: &std::collections::HashMap<(usize, i64), LocalValueOverride>,
+    value_overrides: &LocalValues,
 ) -> Vec<VariableView> {
     fn visit(
         cache: &VariableCache,
         frame_index: usize,
-        value_overrides: &std::collections::HashMap<(usize, i64), LocalValueOverride>,
+        value_overrides: &LocalValues,
         parent: ObjectRef,
         display_parent: i64,
         out: &mut Vec<VariableView>,
@@ -26,22 +30,18 @@ pub(super) fn flatten_variables(
                 cache.has_children(&variable) || variable.variable_node_type.is_deferred();
             let type_name = variable.type_name();
             let override_value = value_overrides.get(&(frame_index, reference));
-            let writable = is_variable_writable(&variable, has_children)
-                && (!variable.is_cpp() || override_value.is_some());
-            let (value, editable_value) = if let Some(override_entry) = override_value {
+            let availability = variable_availability(&variable, has_children, override_value);
+            let writable = is_variable_writable(&variable, has_children, override_value);
+            let (value, editable_value) = if availability != VariableAvailability::Available {
+                (String::new(), None)
+            } else if let Some(Ok(override_entry)) = override_value {
                 (
                     override_entry.display.clone(),
                     writable.then(|| override_entry.editable.clone()).flatten(),
                 )
-            } else if variable.is_cpp()
-                && (!variable.is_valid() || (!has_children && !variable.has_value()))
-            {
-                let display = if has_children {
-                    format!("<{type_name}>")
-                } else {
-                    "<当前值不可用>".to_owned()
-                };
-                (display, None)
+            } else if !variable.has_value() && has_children {
+                // Children have individual availability. Do not embed their diagnostics in the parent.
+                (format!("<{type_name}>"), None)
             } else {
                 let display = variable.to_string(cache);
                 let editable = writable.then(|| default_editable_value(&display));
@@ -52,6 +52,7 @@ pub(super) fn flatten_variables(
                 parent_reference: display_parent,
                 name: variable.name.to_string(),
                 type_name,
+                availability,
                 value,
                 editable_value,
                 has_children,
@@ -80,10 +81,42 @@ pub(super) fn flatten_variables(
     variables
 }
 
-pub(super) fn is_variable_writable(variable: &Variable, has_children: bool) -> bool {
+fn variable_availability(
+    variable: &Variable,
+    has_children: bool,
+    result: Option<&LocalResult>,
+) -> VariableAvailability {
+    use VariableAvailability as A;
+    if let Some(result) = result {
+        return result
+            .as_ref()
+            .map_or_else(|status| *status, |_| A::Available);
+    }
+    match variable.value() {
+        VariableValue::OptimizedOut => A::OptimizedOut,
+        VariableValue::ReadError(_) => A::ReadError,
+        VariableValue::Unsupported(_) => A::Unsupported,
+        _ if matches!(variable.memory_location, VariableLocation::Unsupported(_)) => A::Unsupported,
+        VariableValue::Error(_) => A::Unavailable,
+        VariableValue::Valid(_) => A::Available,
+        VariableValue::Empty => match variable.memory_location {
+            VariableLocation::Unknown
+            | VariableLocation::Unavailable
+            | VariableLocation::Error(_) => A::Unavailable,
+            _ if has_children => A::Available,
+            _ => A::Unsupported,
+        },
+    }
+}
+
+pub(super) fn is_variable_writable(
+    variable: &Variable,
+    has_children: bool,
+    result: Option<&LocalResult>,
+) -> bool {
     !has_children
-        && variable.is_valid()
-        && (variable.is_cpp() || variable.has_value())
+        && variable_availability(variable, has_children, result) == VariableAvailability::Available
+        && (!variable.is_cpp() || matches!(result, Some(Ok(_))))
         && !variable.read_only
         && variable.byte_size.is_some_and(|n| (1..=16).contains(&n))
         && !has_const_modifier(&variable.type_name)
@@ -117,7 +150,7 @@ pub(super) fn refresh_cpp_values(
     cache: &VariableCache,
     frame_index: usize,
     memory: &mut super::inspect_memory::Inspection<'_, impl MemoryInterface>,
-    overrides: &mut HashMap<(usize, i64), LocalValueOverride>,
+    overrides: &mut LocalValues,
 ) {
     overrides.retain(|(index, _), _| *index != frame_index);
     let mut pending = vec![cache.root_variable().variable_key()];
@@ -154,7 +187,7 @@ pub(super) fn read_cpp_variable_value(
     memory: &mut impl MemoryInterface,
     variable: &Variable,
     endian: gimli::RunTimeEndian,
-) -> Option<LocalValueOverride> {
+) -> Option<LocalResult> {
     // Preserve symbolic enums, constants, pointer addresses and diagnostics.
     if !variable.is_cpp()
         || !variable.is_valid()
@@ -166,12 +199,24 @@ pub(super) fn read_cpp_variable_value(
     {
         return None;
     }
+    if !matches!(
+        variable.memory_location,
+        VariableLocation::Address(_)
+            | VariableLocation::RegisterValue(_)
+            | VariableLocation::Pieces { .. }
+    ) {
+        return None;
+    }
     let size = usize::try_from(variable.byte_size?).ok()?;
-    let raw = variable
-        .memory_location
-        .read_raw(memory, size, endian)
-        .ok()?;
-    format_cpp_raw_value(&cpp_scalar_type(variable), size, raw)
+    let raw = match variable.memory_location.read_raw(memory, size, endian) {
+        Ok(raw) => raw,
+        Err(DebugError::Probe(_)) => return Some(Err(VariableAvailability::ReadError)),
+        Err(_) => return Some(Err(VariableAvailability::Unsupported)),
+    };
+    Some(
+        format_cpp_raw_value(&cpp_scalar_type(variable), size, raw)
+            .ok_or(VariableAvailability::Unsupported),
+    )
 }
 
 pub(super) fn format_cpp_raw_value(

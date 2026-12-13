@@ -10,9 +10,7 @@ pub(super) fn assemble(
     memory: &mut dyn MemoryInterface,
     endian: RunTimeEndian,
 ) -> Result<VariableLocation, DebugError> {
-    let invalid = || DebugError::WarnAndContinue {
-        message: "Incomplete or unsupported DWARF piece".into(),
-    };
+    let invalid = || DebugError::NotImplemented("Incomplete or unsupported DWARF piece");
     let mut bytes = Vec::new();
     for piece in pieces {
         let bits = piece.size_in_bits.ok_or_else(invalid)?;

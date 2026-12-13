@@ -338,18 +338,16 @@ impl SignedInt {
 
 impl From<Result<UnsignedInt, DebugError>> for VariableValue {
     fn from(val: Result<UnsignedInt, DebugError>) -> Self {
-        val.map_or_else(
-            |err| VariableValue::Error(format!("{err:?}")),
-            |value| VariableValue::Valid(value.to_string()),
-        )
+        val.map_or_else(VariableValue::from_read_error, |value| {
+            VariableValue::Valid(value.to_string())
+        })
     }
 }
 
 impl From<Result<SignedInt, DebugError>> for VariableValue {
     fn from(val: Result<SignedInt, DebugError>) -> Self {
-        val.map_or_else(
-            |err| VariableValue::Error(format!("{err:?}")),
-            |value| VariableValue::Valid(value.to_string()),
-        )
+        val.map_or_else(VariableValue::from_read_error, |value| {
+            VariableValue::Valid(value.to_string())
+        })
     }
 }

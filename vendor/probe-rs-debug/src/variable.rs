@@ -33,6 +33,12 @@ pub enum VariableValue {
     /// - The contained warning message will be displayed to the user.
     /// - The debugger will not attempt to resolve additional fields or children of this variable.
     Error(String),
+    /// The compiler explicitly described an empty location or fragment.
+    OptimizedOut,
+    /// Reading the target failed, including a denied memory access.
+    ReadError(String),
+    /// A type or location expression is not supported by this debugger.
+    Unsupported(String),
     /// The value has not been set. This could be because ...
     /// - It is too early in the process to have discovered its value, or ...
     /// - The variable cannot have a stored value, e.g. a `struct`. In this case, please use
@@ -45,7 +51,10 @@ impl std::fmt::Display for VariableValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             VariableValue::Valid(value) => value.fmt(f),
-            VariableValue::Error(error) => write!(f, "< {error} >"),
+            VariableValue::Error(error)
+            | VariableValue::ReadError(error)
+            | VariableValue::Unsupported(error) => write!(f, "< {error} >"),
+            VariableValue::OptimizedOut => f.write_str("<optimized out>"),
             VariableValue::Empty => write!(
                 f,
                 "Value not set. Please use Variable::get_value() to infer a human readable variable value"
@@ -57,7 +66,15 @@ impl std::fmt::Display for VariableValue {
 impl VariableValue {
     /// Returns `true` if the variable resolver did not encounter an error, `false` otherwise.
     pub fn is_valid(&self) -> bool {
-        !matches!(self, VariableValue::Error(_))
+        matches!(self, VariableValue::Valid(_) | VariableValue::Empty)
+    }
+
+    pub(crate) fn from_read_error(error: DebugError) -> Self {
+        match error {
+            DebugError::Probe(error) => Self::ReadError(error.to_string()),
+            DebugError::NotImplemented(reason) => Self::Unsupported(reason.into()),
+            other => Self::Error(other.to_string()),
+        }
     }
 
     /// Returns `true` if no value or error is present, `false` otherwise.
@@ -617,6 +634,11 @@ impl Variable {
         matches!(self.value, VariableValue::Valid(_))
     }
 
+    /// Return the typed result before any display formatting.
+    pub fn value(&self) -> &VariableValue {
+        &self.value
+    }
+
     /// Determine signedness using the base DIE first. Old producers may
     /// omit the encoding or spell the same C integer type in different orders.
     pub fn integer_signedness(&self) -> Option<bool> {
@@ -815,7 +837,7 @@ impl Variable {
         memory: &mut dyn MemoryInterface,
         variable_cache: &VariableCache,
     ) {
-        if let VariableValue::Error(_) = self.value {
+        if !self.value.is_valid() {
             // Nothing more to do ...
             return;
         }

@@ -16,7 +16,7 @@ use breakpoints::HwBreakpointTable;
 use code::ProgramCode;
 use debug::DebugOwner;
 use source_index::SourceIndex;
-use variables::LocalValueOverride;
+use variables::LocalValues;
 
 #[cfg(test)]
 mod tests;
@@ -44,8 +44,8 @@ use crate::model::{
     CodeLocation, DebugCommand, DebugMode, DebugSettings, DebugSnapshot, DebugStartMode,
     HaltReason as ModelHaltReason, InlineDisassemblyResponse, InstructionView, ProbeDescriptor,
     ProbeSettings, RegisterReadRequest, RegisterView, SourceLocationView, StackFrameView,
-    StackMemoryWord, StepExecutionMethod, StepKind, TargetIsa, TargetState, VariableView,
-    canonical_source_path,
+    StackMemoryWord, StepExecutionMethod, StepKind, TargetIsa, TargetState, VariableAvailability,
+    VariableView, canonical_source_path,
 };
 
 use super::{AcqPlan, FirmwareImageKind, ProbeSession};
@@ -283,7 +283,7 @@ struct ProbeWorker {
     latest_debug_warnings: Vec<String>,
     last_latest_acquisition: Instant,
     temporary_breakpoint: Option<u64>,
-    local_value_overrides: HashMap<(usize, i64), LocalValueOverride>,
+    local_value_overrides: LocalValues,
     program_code: Option<ProgramCode>,
 }
 

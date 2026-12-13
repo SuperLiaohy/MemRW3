@@ -33,10 +33,9 @@ where
     V: Value + ToString,
 {
     fn from(val: Result<V, DebugError>) -> Self {
-        val.map_or_else(
-            |err| VariableValue::Error(format!("{err:?}")),
-            |value| VariableValue::Valid(value.to_string()),
-        )
+        val.map_or_else(VariableValue::from_read_error, |value| {
+            VariableValue::Valid(value.to_string())
+        })
     }
 }
 

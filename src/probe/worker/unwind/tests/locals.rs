@@ -1,6 +1,7 @@
 use super::*;
 use crate::automation::artifact::{Checkpoint, exact_line, signal};
 use crate::dwarf::extract;
+use crate::model::VariableAvailability as Availability;
 use crate::probe::worker::variables::refresh_cpp_values;
 use gimli::write::{AttributeValue as Attr, DwarfUnit, EndianVec, Expression, Sections};
 
@@ -38,6 +39,11 @@ fn find<'a>(vars: &'a [VariableView], name: &str) -> &'a VariableView {
 
 fn check(vars: &[VariableView], name: &str, value: &str) {
     let actual = find(vars, name);
+    assert_eq!(
+        actual.availability,
+        Availability::Available,
+        "{name}: {actual:?}"
+    );
     assert_eq!(actual.value, value, "{name}: {actual:?}");
 }
 
@@ -105,6 +111,14 @@ fn synthetic(version: u16, lang: gimli::DwLang) -> DebugInfo {
     gap.op_piece(2);
     gap.op_piece(2);
     add("gap", long, gap);
+    let mut unaligned = reg(0);
+    unaligned.op_bit_piece(5, 0);
+    add("unaligned", long, unaligned);
+    let missing = u.add(root, gimli::DW_TAG_variable);
+    u.get_mut(missing)
+        .set(gimli::DW_AT_name, Attr::String(b"missing".to_vec()));
+    u.get_mut(missing)
+        .set(gimli::DW_AT_type, Attr::UnitRef(long));
     let mut elf = write::Object::new(BinaryFormat::Elf, Architecture::Arm, Endianness::Little);
     let mut sections = Sections::new(EndianVec::new(gimli::LittleEndian));
     dwarf.write(&mut sections).unwrap();
@@ -159,8 +173,15 @@ fn pointer_and_split_scalar_locations_preserve_values_and_access_boundaries() {
                     },
                 );
                 assert!(!find(&vars, "split").writable);
-                assert!(!find(&vars, "gap").writable);
-                assert_ne!(find(&vars, "gap").value, "255");
+                for (name, expected) in [
+                    ("gap", Availability::OptimizedOut),
+                    ("unaligned", Availability::Unsupported),
+                    ("missing", Availability::Unavailable),
+                ] {
+                    let v = find(&vars, name);
+                    assert_eq!(v.availability, expected, "{v:?}");
+                    assert!(v.value.is_empty() && !v.writable && v.editable_value.is_none());
+                }
             }
             let vars = inspect(
                 &debug,
@@ -168,9 +189,11 @@ fn pointer_and_split_scalar_locations_preserve_values_and_access_boundaries() {
                 &mut debug.create_static_scope_cache(),
                 Some(&[]),
             );
-            assert_ne!(find(&vars, "*ptr").value, "-111");
-            assert!(!find(&vars, "*ptr").writable);
-            assert!(!find(&vars, "split").writable);
+            for name in ["*ptr", "split"] {
+                let v = find(&vars, name);
+                assert_eq!(v.availability, Availability::ReadError, "{v:?}");
+                assert!(v.value.is_empty() && !v.writable && v.editable_value.is_none());
+            }
         }
     }
 }

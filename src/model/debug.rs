@@ -318,12 +318,24 @@ pub struct StackFrameView {
     pub is_inline: bool,
 }
 
+/// A value is present only when the current stop supplied a usable result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VariableAvailability {
+    Available,
+    OptimizedOut,
+    Unavailable,
+    Unsupported,
+    ReadError,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariableView {
     pub reference: i64,
     pub parent_reference: i64,
     pub name: String,
     pub type_name: String,
+    pub availability: VariableAvailability,
     pub value: String,
     pub editable_value: Option<String>,
     pub has_children: bool,

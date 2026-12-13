@@ -1154,7 +1154,7 @@ impl UnitInfo {
 
             // Do not expand this type.
             other => {
-                child_variable.set_value(VariableValue::Error(format!(
+                child_variable.set_value(VariableValue::Unsupported(format!(
                     "<unimplemented: type: {other}>"
                 )));
                 child_variable.type_name = VariableType::Other("unimplemented".to_string());
@@ -1213,9 +1213,7 @@ impl UnitInfo {
         let address = match address {
             Ok(value) => value as u64,
             Err(error) => {
-                var.set_value(VariableValue::Error(format!(
-                    "Cannot read pointer: {error}"
-                )));
+                var.set_value(VariableValue::from_read_error(error));
                 return Ok(());
             }
         };
@@ -1497,7 +1495,7 @@ impl UnitInfo {
                         })
                         .unwrap_or_else(|| VariableValue::Valid(raw.to_string()))
                 }
-                Err(error) => VariableValue::Error(format!("Cannot read enum: {error}")),
+                Err(error) => VariableValue::from_read_error(error),
             };
         child_variable.set_value(value);
 
@@ -1697,6 +1695,11 @@ impl UnitInfo {
                 frame_info,
             ) {
                 Ok(expr) => expr,
+                Err(err @ (DebugError::Probe(_) | DebugError::NotImplemented(_))) => {
+                    child_variable.memory_location = VariableLocation::Unavailable;
+                    child_variable.set_value(VariableValue::from_read_error(err));
+                    return Ok(());
+                }
                 Err(debug_error) => {
                     // An Err() result indicates something happened that we have not accounted for. Currently, we support all known location expressions for non-optimized code.
                     child_variable.memory_location = VariableLocation::Error(
@@ -1717,12 +1720,13 @@ impl UnitInfo {
                     child_variable.set_value(value_from_expression);
                 }
                 ExpressionResult::Value(value_from_expression) => {
+                    child_variable.memory_location = VariableLocation::Unavailable;
                     child_variable.set_value(value_from_expression);
                 }
                 ExpressionResult::Location(VariableLocation::Unavailable) => {
                     child_variable.memory_location = VariableLocation::Unavailable;
                     child_variable.set_value(VariableValue::Error(
-                        "<value optimized away by compiler, out of scope, or dropped>".to_string(),
+                        "No location available at this instruction".to_string(),
                     ));
                 }
                 ExpressionResult::Location(
@@ -1928,6 +1932,9 @@ impl UnitInfo {
                 "Error: expr_to_piece() returned 0 results".to_string(),
             )));
         }
+        if pieces.iter().any(|piece| piece.location.is_empty()) {
+            return Ok(ExpressionResult::Value(VariableValue::OptimizedOut));
+        }
         if pieces.len() > 1 || pieces[0].size_in_bits.is_some() {
             return crate::pieces::assemble(
                 &pieces,
@@ -1939,10 +1946,6 @@ impl UnitInfo {
         }
 
         let result = match &pieces[0].location {
-            Location::Empty => {
-                // This means the value was optimized away.
-                ExpressionResult::Location(VariableLocation::Unavailable)
-            }
             Location::Address { address: 0 } => {
                 let error = "The value of this variable may have been optimized out of the debug info, by the compiler.".to_string();
                 ExpressionResult::Location(VariableLocation::Error(error))
@@ -1978,7 +1981,7 @@ impl UnitInfo {
                     )))
                 }
             }
-            l => ExpressionResult::Location(VariableLocation::Error(format!(
+            l => ExpressionResult::Location(VariableLocation::Unsupported(format!(
                 "Unimplemented: extract_location() found a location type: {:.100}",
                 format!("{l:?}")
             ))),
@@ -2024,13 +2027,7 @@ impl UnitInfo {
                 EvaluationResult::RequiresCallFrameCfa => {
                     provide_cfa(frame_info.canonical_frame_address, &mut evaluation)?
                 }
-                unimplemented_expression => {
-                    return Err(DebugError::WarnAndContinue {
-                        message: format!(
-                            "Unimplemented: Expressions that include {unimplemented_expression:?} are not currently supported."
-                        ),
-                    });
-                }
+                _ => return Err(DebugError::NotImplemented("Unsupported DWARF expression")),
             }
         }
     }
@@ -2313,11 +2310,7 @@ fn read_memory(
         address: u64,
     ) -> Result<[u8; SIZE], DebugError> {
         let mut buff = [0u8; SIZE];
-        memory.read(address, &mut buff).map_err(|error| {
-            DebugError::WarnAndContinue {
-                message: format!("Unexpected error while reading debug expressions from target memory: {error:?}. Please report this as a bug.")
-            }
-        })?;
+        memory.read(address, &mut buff)?;
         Ok(buff)
     }
 

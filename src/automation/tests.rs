@@ -168,10 +168,18 @@ fn inspect_never_exposes_a_previous_stop_or_an_absolute_path() {
         parent_reference: 11,
         name: "*[0]".into(),
         type_name: "int".into(),
+        availability: crate::model::VariableAvailability::Available,
         value: "-111".into(),
         editable_value: None,
         has_children: false,
         writable: false,
+    });
+    snapshot.variables.push(crate::model::VariableView {
+        reference: 13,
+        name: "missing".into(),
+        availability: crate::model::VariableAvailability::ReadError,
+        value: "private diagnostic".into(),
+        ..snapshot.variables[0].clone()
     });
     c.observe(snapshot.clone());
     let a = json!({"session_id":c.id,"stop_ref":c.describe()["stop_ref"],"sections":["pc","frames","variables"]});
@@ -182,6 +190,9 @@ fn inspect_never_exposes_a_previous_stop_or_an_absolute_path() {
     assert_eq!(out["variables"][0]["parent_reference"], 11);
     assert_eq!(out["variables"][0]["reference"], 12);
     assert_eq!(out["variables"][0]["value"], "-111");
+    assert_eq!(out["variables"][0]["availability"], "available");
+    assert_eq!(out["variables"][1]["availability"], "read_error");
+    assert_eq!(out["variables"][1]["value"], Value::Null);
     assert!(out["next_cursor"].is_null());
     assert!(!out.to_string().contains("private"));
     let mut pc_only = a.clone();

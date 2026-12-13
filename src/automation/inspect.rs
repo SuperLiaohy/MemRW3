@@ -50,7 +50,9 @@ pub(super) fn page(s: &DebugSnapshot, args: &Value) -> Result<Value> {
             ),
             "variables" if frame == s.selected_frame => page!(
                 s.variables,
-                |v| json!({"name":bounded(&v.name),"type":bounded(&v.type_name),"value":bounded(&v.value),
+                |v| json!({"name":bounded(&v.name),"type":bounded(&v.type_name),
+                    "availability":v.availability,
+                    "value":(v.availability == crate::model::VariableAvailability::Available).then(|| bounded(&v.value)),
                     "reference":v.reference,"parent_reference":v.parent_reference,"has_children":v.has_children})
             ),
             "variables" => return Err("frame_not_captured"),

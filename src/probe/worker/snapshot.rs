@@ -264,12 +264,11 @@ impl ProbeWorker {
             .ok_or_else(|| "局部变量不存在或已失效".to_owned())?;
         let has_children =
             cache.has_children(&variable) || variable.variable_node_type.is_deferred();
-        if !is_variable_writable(&variable, has_children)
-            || (variable.is_cpp()
-                && !self
-                    .local_value_overrides
-                    .contains_key(&(frame_index, variable_ref)))
-        {
+        if !is_variable_writable(
+            &variable,
+            has_children,
+            self.local_value_overrides.get(&(frame_index, variable_ref)),
+        ) {
             return Err(format!(
                 "局部变量 {} 当前不可写（仅支持非 const 内存标量/位域）",
                 variable.name

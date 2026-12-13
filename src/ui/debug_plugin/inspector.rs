@@ -259,7 +259,24 @@ pub(super) fn render_variable_children(
                         commit_value = Some(edit.clone());
                     }
                 } else {
-                    let value = single_line_variable_value(&variable.value);
+                    use crate::model::VariableAvailability;
+                    let value = match variable.availability {
+                        VariableAvailability::Available => {
+                            single_line_variable_value(&variable.value)
+                        }
+                        VariableAvailability::OptimizedOut => {
+                            tr!("<已被优化>", "<optimized out>").to_owned()
+                        }
+                        VariableAvailability::Unavailable => {
+                            tr!("<当前值不可用>", "<unavailable>").to_owned()
+                        }
+                        VariableAvailability::Unsupported => {
+                            tr!("<暂不支持>", "<unsupported>").to_owned()
+                        }
+                        VariableAvailability::ReadError => {
+                            tr!("<读取失败>", "<read error>").to_owned()
+                        }
+                    };
                     ui.monospace(value);
                 }
             });
