@@ -24,7 +24,7 @@ impl PluginAction {
             self.request.deliver(source, ports);
         }
     }
-    pub(crate) fn from_tree(mut self) -> Self {
+    pub(crate) fn with_tree_source(mut self) -> Self {
         self.source = Some(PluginKey::TREE);
         self
     }

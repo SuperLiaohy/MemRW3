@@ -304,7 +304,9 @@ impl VariableTreePanel {
                     .pick_file()
             {
                 self.elf_path = path.display().to_string();
-                actions.push(PluginAction::load_program(self.elf_path.clone(), false).from_tree());
+                actions.push(
+                    PluginAction::load_program(self.elf_path.clone(), false).with_tree_source(),
+                );
             }
             if ui
                 .add(
@@ -313,7 +315,9 @@ impl VariableTreePanel {
                 )
                 .clicked()
             {
-                actions.push(PluginAction::load_program(self.elf_path.clone(), false).from_tree());
+                actions.push(
+                    PluginAction::load_program(self.elf_path.clone(), false).with_tree_source(),
+                );
             }
             if ui
                 .add(
@@ -326,7 +330,9 @@ impl VariableTreePanel {
                 ))
                 .clicked()
             {
-                actions.push(PluginAction::load_program(self.elf_path.clone(), true).from_tree());
+                actions.push(
+                    PluginAction::load_program(self.elf_path.clone(), true).with_tree_source(),
+                );
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -424,7 +430,7 @@ impl VariableTreePanel {
         let Some(node) = self.tree.model.node(node_id) else {
             return;
         };
-        if !node.children.is_empty() {
+        if !plugin.variable_targets().scalar || !node.children.is_empty() {
             return;
         }
         let model = &self.tree.model;
@@ -440,7 +446,7 @@ impl VariableTreePanel {
         let candidate = match variable_candidate(model, node_id, config) {
             Ok(c) => c,
             Err(message) => {
-                actions.push(PluginAction::toast(ToastLevel::Error, message).from_tree());
+                actions.push(PluginAction::toast(ToastLevel::Error, message).with_tree_source());
                 return;
             }
         };
@@ -457,12 +463,12 @@ impl VariableTreePanel {
                             sym_name
                         ),
                     )
-                    .from_tree(),
+                    .with_tree_source(),
                 );
             }
             Ok(false) => {}
             Err(message) => {
-                actions.push(PluginAction::toast(ToastLevel::Error, message).from_tree());
+                actions.push(PluginAction::toast(ToastLevel::Error, message).with_tree_source());
             }
         }
     }
@@ -535,10 +541,10 @@ impl VariableTreePanel {
             node_id,
             config,
             selected_array_indices,
-            plugin.supports_composite_variables(),
+            plugin.variable_targets(),
             |ui, default_name, current_config| {
                 let use_composite_modal = current_config.ext_type == ScalarType::Other
-                    && plugin.supports_composite_variables()
+                    && plugin.variable_targets().composite
                     && model.is_expandable_composite(node_id);
                 if use_composite_modal {
                     if ui
@@ -864,6 +870,59 @@ mod tests {
         assert!(target.popped);
         assert_eq!(target.plugin_id, "table");
         assert_eq!(target.viewport_id, table_viewport);
+    }
+
+    #[test]
+    fn browsing_symbols_without_a_variable_target_hides_the_add_controls() {
+        use crate::ui::{builtins::registry, host::Bindings};
+        let model = DwarfModel::new(
+            vec![ModelCuInfo {
+                cu_name: "test.c".into(),
+                variables: vec![NodeId(0)],
+            }],
+            vec![DwarfNode {
+                parent: None,
+                name: "speed".into(),
+                type_name: "uint32_t".into(),
+                kind: NodeKind::Scalar {
+                    scalar_type: ScalarType::U32,
+                },
+                location: NodeLocation::Absolute(0x20000010),
+                size: 4,
+                children: vec![],
+            }],
+        );
+        let mut panel = VariableTreePanel::new(model);
+        panel.tree.selected_node = Some(NodeId(0));
+        let mut host = registry().instantiate().unwrap();
+        let mut pool = crate::model::VariablePool::default();
+        for slot in host.iter_mut() {
+            let ctx = egui::Context::default();
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    panel.show_selected_properties(ui, slot, &mut Bindings::new(&mut pool));
+                });
+            });
+            let text = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                text.iter().any(|s| matches!(*s, "Basic" | "基本信息")),
+                "{text:?}"
+            );
+            assert_eq!(
+                text.iter()
+                    .any(|s| matches!(*s, "Add to Plugin" | "添加到当前插件")),
+                slot.variable_targets().scalar,
+                "{} {text:?}",
+                slot.id()
+            );
+        }
     }
 
     #[test]

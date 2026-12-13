@@ -197,11 +197,7 @@ impl Panel for TablePluginState {
                 .drain(..)
                 .map(|(binding_id, enabled)| PluginAction::set_enabled(binding_id, enabled)),
         );
-        actions.extend(
-            self.pending_removals
-                .drain(..)
-                .map(|binding_id| PluginAction::remove(binding_id)),
-        );
+        actions.extend(self.pending_removals.drain(..).map(PluginAction::remove));
         actions.append(&mut self.pending_variable_actions);
         actions.extend(
             self.errors
@@ -1040,7 +1036,7 @@ mod tests {
         assert!(
             pause_actions[0]
                 .request::<crate::ui::plugin::SetVariableEnabled>()
-                .is_some_and(|a| a.binding_id == binding_a && a.enabled == false)
+                .is_some_and(|a| a.binding_id == binding_a && !a.enabled)
         );
 
         let resume_actions = state.on_enabled_changed(true);
@@ -1048,7 +1044,7 @@ mod tests {
         assert!(
             resume_actions[0]
                 .request::<crate::ui::plugin::SetVariableEnabled>()
-                .is_some_and(|a| a.binding_id == binding_a && a.enabled == true)
+                .is_some_and(|a| a.binding_id == binding_a && a.enabled)
         );
     }
 

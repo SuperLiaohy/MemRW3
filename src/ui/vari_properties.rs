@@ -15,7 +15,7 @@ pub fn vari_properties_ui(
     node_id: NodeId,
     config: &mut NodeEditConfig,
     selected_array_indices: &mut HashMap<NodeId, u64>,
-    allow_composite: bool,
+    targets: crate::ui::host::VariableTargets,
     add_config_ui: impl FnOnce(&mut Ui, &str, &NodeEditConfig) -> bool,
 ) -> bool {
     let Some(node) = model.node(node_id) else {
@@ -248,6 +248,9 @@ pub fn vari_properties_ui(
                 );
             }
 
+            if !(targets.scalar || targets.composite && model.is_expandable_composite(node_id)){
+                return;
+            }
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(4.0);
@@ -261,7 +264,11 @@ pub fn vari_properties_ui(
             );
             ui.add_space(2.0);
 
-            let composite = model.is_expandable_composite(node_id);
+            let supported = if config.ext_type == ScalarType::Other {
+                targets.composite && model.is_expandable_composite(node_id)
+            } else {
+                targets.scalar
+            };
             if !config.address_valid {
                 ui.label(
                     RichText::new(tr!(
@@ -271,7 +278,7 @@ pub fn vari_properties_ui(
                     .color(theme::danger_text(ui))
                     .size(11.5),
                 );
-            } else if config.ext_type == ScalarType::Other && !(allow_composite && composite) {
+            } else if !supported {
                 ui.label(
                     RichText::new(tr!(
                         "当前类型不可添加到该插件",

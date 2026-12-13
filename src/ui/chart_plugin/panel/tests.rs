@@ -649,7 +649,7 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
     assert!(pause_actions.iter().any(|action| {
         action
             .request::<crate::ui::plugin::SetVariableEnabled>()
-            .is_some_and(|a| a.binding_id == binding_id && a.enabled == false)
+            .is_some_and(|a| a.binding_id == binding_id && !a.enabled)
     }));
     let report = await_log(&mut state, false);
     assert!(!report.failed);
@@ -668,7 +668,7 @@ fn pause_disables_bindings_flushes_csv_and_resets_history_if_timer_restarts() {
     assert!(resume_actions.iter().any(|action| {
         action
             .request::<crate::ui::plugin::SetVariableEnabled>()
-            .is_some_and(|a| a.binding_id == binding_id && a.enabled == true)
+            .is_some_and(|a| a.binding_id == binding_id && a.enabled)
     }));
 
     let mut restarted_frame = HashMap::new();

@@ -92,6 +92,12 @@ impl Interfaces {
         }
     }
 }
+#[derive(Clone, Copy)]
+pub struct VariableTargets {
+    pub scalar: bool,
+    pub composite: bool,
+}
+
 pub struct Slot {
     interfaces: Interfaces,
     key: PluginKey,
@@ -347,8 +353,11 @@ impl Slot {
     pub fn unbind(&mut self, b: BindingId) {
         self.subscriptions.remove(b)
     }
-    pub fn supports_composite_variables(&self) -> bool {
-        self.interfaces.composite
+    pub fn variable_targets(&self) -> VariableTargets {
+        VariableTargets {
+            scalar: self.interfaces.scalar,
+            composite: self.interfaces.composite,
+        }
     }
     pub fn set_enabled(&mut self, enabled: bool) -> Vec<PluginAction> {
         if self.paused != enabled {
