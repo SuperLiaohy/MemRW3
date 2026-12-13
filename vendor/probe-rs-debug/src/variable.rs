@@ -286,7 +286,7 @@ pub enum VariableType {
     Namespace,
     /// A Pointer is a variable that contains a reference to another variable, and the type of the
     /// referenced variable may not be known until the reference has been resolved.
-    Pointer(Option<String>),
+    Pointer(Option<Box<VariableType>>),
     /// A Rust array.
     Array {
         /// The type name of the variable.
@@ -389,8 +389,8 @@ impl VariableType {
             VariableType::Unknown => None,
 
             VariableType::Pointer(pointee) => {
-                // TODO: we should also carry the constness
-                return language.format_pointer_type(pointee.as_deref());
+                let name = pointee.as_ref().map(|ty| ty.display_name(language));
+                return language.format_pointer_type(name.as_deref());
             }
 
             VariableType::Array {
@@ -675,6 +675,18 @@ impl Variable {
 
     /// Returns the readable name of the variable type.
     pub fn type_name(&self) -> String {
+        if self.is_cpp()
+            || matches!(
+                self.language,
+                gimli::DW_LANG_C
+                    | gimli::DW_LANG_C89
+                    | gimli::DW_LANG_C99
+                    | gimli::DW_LANG_C11
+                    | gimli::DW_LANG_C17
+            )
+        {
+            return self.type_name.c_type_name();
+        }
         self.type_name
             .display_name(language::from_dwarf(self.language).as_ref())
     }

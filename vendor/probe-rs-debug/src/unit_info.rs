@@ -1183,7 +1183,7 @@ impl UnitInfo {
     ) -> Result<(), DebugError> {
         let width = extract_byte_size(node).unwrap_or(u64::from(self.unit.encoding().address_size));
         var.byte_size = Some(width);
-        var.type_name = VariableType::Pointer(name);
+        var.type_name = VariableType::Pointer(name.map(|name| Box::new(VariableType::Other(name))));
         self.process_memory_location(debug, node, parent, var, memory, frame)?;
         let target = match node.attr(gimli::DW_AT_type)? {
             Some(attr) => Some(debug.resolve_die_reference_with_unit(&attr, self)?),
@@ -1201,6 +1201,15 @@ impl UnitInfo {
         } else {
             Err(DebugError::Other("Unsupported pointer width".into()))
         };
+        if matches!(address, Ok(0) | Err(_))
+            && !function
+            && var.language != gimli::DW_LANG_Rust
+            && let Some((unit, die)) = &target
+        {
+            // No dereference is possible, but the declared qualifiers still matter.
+            var.type_name =
+                VariableType::Pointer(Some(Box::new(unit.declared_type(debug, die, 0)?)));
+        }
         let address = match address {
             Ok(value) => value as u64,
             Err(error) => {
@@ -1255,9 +1264,52 @@ impl UnitInfo {
         if matches!(pointee.type_name.inner(), VariableType::Base(name) if name == "()") {
             cache.remove_cache_entry(pointee.variable_key)?;
         } else if var.language != gimli::DW_LANG_Rust {
-            var.type_name = VariableType::Pointer(Some(pointee.type_name()));
+            var.type_name = VariableType::Pointer(Some(Box::new(pointee.type_name)));
         }
         Ok(())
+    }
+
+    /// Recover the declarator for a null or unreadable pointer without
+    /// evaluating locations, walking object members or reading the target.
+    fn declared_type(
+        &self,
+        debug: &DebugInfo,
+        die: &DebuggingInformationEntry<GimliReader>,
+        depth: usize,
+    ) -> Result<VariableType, DebugError> {
+        if depth >= 32 {
+            return Ok(VariableType::Unknown);
+        }
+        if let Some(name) = extract_name(debug, &self.unit, die)? {
+            return Ok(VariableType::Other(name));
+        }
+        let nested = match die.attr(gimli::DW_AT_type)? {
+            Some(attr) => {
+                let (unit, inner) = debug.resolve_die_reference_with_unit(&attr, self)?;
+                unit.declared_type(debug, &inner, depth + 1)?
+            }
+            None => VariableType::Other("void".into()),
+        };
+        Ok(match die.tag() {
+            gimli::DW_TAG_pointer_type => VariableType::Pointer(Some(Box::new(nested))),
+            gimli::DW_TAG_const_type => VariableType::Modified(Modifier::Const, Box::new(nested)),
+            gimli::DW_TAG_volatile_type => {
+                VariableType::Modified(Modifier::Volatile, Box::new(nested))
+            }
+            gimli::DW_TAG_restrict_type => {
+                VariableType::Modified(Modifier::Restrict, Box::new(nested))
+            }
+            gimli::DW_TAG_atomic_type => VariableType::Modified(Modifier::Atomic, Box::new(nested)),
+            gimli::DW_TAG_array_type => self
+                .extract_array_range(die.offset())?
+                .into_iter()
+                .rev()
+                .fold(nested, |item, range| VariableType::Array {
+                    item_type_name: Box::new(item),
+                    count: range.count(),
+                }),
+            _ => VariableType::Unknown,
+        })
     }
 
     #[expect(clippy::too_many_arguments)]

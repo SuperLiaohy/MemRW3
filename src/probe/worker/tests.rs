@@ -13,8 +13,7 @@ use super::source_step::{
     source_step_was_interrupted, target_state, unwind_caller_resume_address, valid_source_location,
 };
 use super::variables::{
-    cpp_type_name, encode_cpp_scalar_write, format_cpp_raw_value, is_signed_cpp_integer,
-    sign_extend_bits,
+    encode_cpp_scalar_write, format_cpp_raw_value, is_signed_cpp_integer, sign_extend_bits,
 };
 use super::{DebugStartMode, ProbeSettings, ProbeWorker, StepInterruptKind, StepInterruptState};
 use crate::dwarf::extract::{DebugSourceIndex, SourceLineRecord};
@@ -520,16 +519,52 @@ fn recognizes_cpp_languages_signed_integers_and_direct_scalar_writes() {
     assert_eq!(char_val.editable.as_deref(), Some("10"));
 
     assert_eq!(
-        cpp_type_name(&VariableType::Pointer(Some("Widget".to_owned()))),
+        VariableType::Pointer(Some(Box::new(VariableType::Struct("Widget".to_owned()))))
+            .c_type_name(),
         "Widget*"
     );
     assert_eq!(
-        cpp_type_name(&VariableType::Array {
+        VariableType::Array {
             item_type_name: Box::new(VariableType::Base("int".to_owned())),
             count: 4,
-        }),
+        }
+        .c_type_name(),
         "int[4]"
     );
+}
+
+#[test]
+fn c_and_cpp_preserve_qualifiers_on_each_pointer_level() {
+    use probe_rs_debug::{Modifier, Variable, VariableType as Ty};
+    let cv = |modifier, inner| Ty::Modified(modifier, Box::new(inner));
+    let ptr = |inner| Ty::Pointer(Some(Box::new(inner)));
+    let int = Ty::Base("int32_t".into());
+    let constant = cv(Modifier::Const, int.clone());
+    for lang in [gimli::DW_LANG_C11, gimli::DW_LANG_C_plus_plus_14] {
+        let mut v = Variable::new(None);
+        v.language = lang;
+        for (first, second) in [
+            (Modifier::Const, Modifier::Volatile),
+            (Modifier::Volatile, Modifier::Const),
+        ] {
+            v.type_name = cv(first, cv(second, ptr(constant.clone())));
+            assert_eq!(v.type_name(), "const int32_t *const volatile");
+        }
+        v.type_name = cv(Modifier::Volatile, ptr(cv(Modifier::Volatile, int.clone())));
+        assert_eq!(v.type_name(), "volatile int32_t *volatile");
+        v.type_name = ptr(Ty::Array {
+            item_type_name: Box::new(int.clone()),
+            count: 4,
+        });
+        assert_eq!(v.type_name(), "int32_t (*)[4]");
+        v.type_name = Ty::Array {
+            item_type_name: Box::new(ptr(int.clone())),
+            count: 4,
+        };
+        assert_eq!(v.type_name(), "int32_t*[4]");
+        v.type_name = cv(Modifier::Reference, ptr(int.clone()));
+        assert_eq!(v.type_name(), "int32_t*&");
+    }
 }
 
 #[test]

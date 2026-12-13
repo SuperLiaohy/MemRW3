@@ -24,11 +24,7 @@ pub(super) fn flatten_variables(
             let reference = i64::from(variable.variable_key());
             let has_children =
                 cache.has_children(&variable) || variable.variable_node_type.is_deferred();
-            let type_name = if variable.is_cpp() {
-                cpp_type_name(&variable.type_name)
-            } else {
-                variable.type_name()
-            };
+            let type_name = variable.type_name();
             let override_value = value_overrides.get(&(frame_index, reference));
             let writable = is_variable_writable(&variable, has_children)
                 && (!variable.is_cpp() || override_value.is_some());
@@ -132,34 +128,6 @@ pub(super) fn refresh_cpp_values(
                 overrides.insert((frame_index, i64::from(variable.variable_key())), value);
             }
         }
-    }
-}
-
-pub(super) fn cpp_type_name(variable_type: &VariableType) -> String {
-    match variable_type {
-        VariableType::Base(name)
-        | VariableType::Struct(name)
-        | VariableType::Enum(name)
-        | VariableType::Other(name) => name.clone(),
-        VariableType::Namespace => "namespace".to_owned(),
-        VariableType::Pointer(pointee) => format!("{}*", pointee.as_deref().unwrap_or("void")),
-        VariableType::Array {
-            item_type_name,
-            count,
-        } => format!("{}[{count}]", cpp_type_name(item_type_name)),
-        VariableType::Modified(modifier, inner) => match modifier {
-            Modifier::Typedef(name) => name.clone(),
-            Modifier::Const => format!("const {}", cpp_type_name(inner)),
-            Modifier::Reference => format!("{}&", cpp_type_name(inner)),
-            Modifier::RvalueReference => format!("{}&&", cpp_type_name(inner)),
-            Modifier::Volatile => format!("volatile {}", cpp_type_name(inner)),
-            Modifier::Restrict => format!("restrict {}", cpp_type_name(inner)),
-            Modifier::Atomic => format!("_Atomic {}", cpp_type_name(inner)),
-        },
-        VariableType::Bitfield(bitfield, inner) => {
-            format!("{} {{{} bits}}", cpp_type_name(inner), bitfield.length)
-        }
-        VariableType::Unknown => "<unknown>".to_owned(),
     }
 }
 
@@ -409,10 +377,7 @@ pub(super) fn encode_cpp_scalar_write(
             (existing & !field_mask) | ((field_bits << offset) & field_mask)
         }
         other => {
-            return Err(format!(
-                "暂不支持直接写入 C++ 类型 {}",
-                cpp_type_name(other)
-            ));
+            return Err(format!("暂不支持直接写入 C++ 类型 {}", other.c_type_name()));
         }
     };
 

@@ -299,6 +299,7 @@ fn replay_h723_c_and_cpp_matrix() {
                 ("mcp_test_suite.c", 89),
                 ("mcp_test_suite.c", 126),
                 ("mcp_cpp_suite.cpp", 117),
+                ("mcp_extended_c.c", 61),
             ] {
                 let pc = exact_line(
                     &index,
@@ -319,6 +320,7 @@ fn replay_h723_c_and_cpp_matrix() {
                 };
                 let at = |gcc, llvm| if clang { llvm } else { gcc };
                 match line {
+                    61 => {} // Zeroed pointer slots must retain their declared types.
                     89 => {
                         reg(1, DATA);
                         put(-72, &DATA.to_le_bytes());
@@ -392,7 +394,18 @@ fn replay_h723_c_and_cpp_matrix() {
                 let cache = stack.frames[0].local_variables.as_mut().unwrap();
                 let vars = inspect(&debug, &mut mem, cache, Some(&[BANK]));
                 match line {
+                    61 => {
+                        check(&vars, "p_const_const", "NULL");
+                        assert_eq!(
+                            find(&vars, "p_const_const").type_name,
+                            "const int32_t *const volatile"
+                        );
+                    }
                     89 => {
+                        assert_eq!(
+                            find(&vars, "local_ptr").type_name,
+                            "const volatile mcp_nested_t *volatile"
+                        );
                         check(&vars, "local_u16", "48879");
                         check(&vars, "pair_ptr", &format!("0x{DATA:08X}"));
                         assert!(
@@ -452,6 +465,10 @@ fn replay_h723_c_and_cpp_matrix() {
                         assert!(!find(&vars, "cpp_const_ref").writable);
                         assert!(find(&vars, "out_ref").type_name.ends_with('&'));
                         assert!(find(&vars, "this").has_children);
+                        assert_eq!(
+                            find(&vars, "cpp_ptr").type_name,
+                            "volatile int32_t *volatile"
+                        );
                     }
                     _ => unreachable!(),
                 }

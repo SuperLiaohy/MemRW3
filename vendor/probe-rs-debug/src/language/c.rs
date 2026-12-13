@@ -10,6 +10,8 @@ use crate::{
 };
 use std::fmt::{Display, Write};
 
+mod declarator;
+
 #[derive(Debug, Clone)]
 pub struct C;
 
