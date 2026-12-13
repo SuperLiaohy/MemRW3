@@ -514,12 +514,13 @@ fn parses_real_stm32_firmware_elf_types_accurately() {
     assert_eq!(b.len(), 1, "expected unique s_abc.b in {elf_path}");
     assert_eq!(b[0].scalar_type, ScalarType::Float);
 
-    let c = model.trace_exact(&SymbolPath::parse("s_abc.c").unwrap());
-    assert_eq!(c.len(), 1, "expected unique s_abc.c in {elf_path}");
+    let c = model.trace_exact(&SymbolPath::parse("s_abc.c[0]").unwrap());
+    assert_eq!(c.len(), 1, "expected unique s_abc.c[0] in {elf_path}");
+    assert_eq!(c[0].size, 1);
     assert!(matches!(c[0].scalar_type, ScalarType::U8 | ScalarType::I8));
 
     eprintln!(
-        "Parsed {} ({} CUs, {} nodes) in {:?}: s_abc.a={:?} @ 0x{:08X}, s_abc.b={:?} @ 0x{:08X}, s_abc.c={:?} @ 0x{:08X}",
+        "Parsed {} ({} CUs, {} nodes) in {:?}: s_abc.a={:?} @ 0x{:08X}, s_abc.b={:?} @ 0x{:08X}, s_abc.c[0]={:?} @ 0x{:08X}",
         elf_path,
         model.cus.len(),
         model.node_count(),

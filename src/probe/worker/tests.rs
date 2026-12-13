@@ -873,7 +873,7 @@ fn hardware_acquires_live_stream_latest_and_registers() {
         _ => WireProtocol::Swd,
     };
 
-    // 1. Parse real ELF via DwarfModel and trace s_abc.{a, b, c}.
+    // 1. Parse real ELF via DwarfModel and trace s_abc.{a, b, c[0]}.
     let model = crate::dwarf::extract::load_elf_model(elf_path).expect("load real ELF model");
     let trace_one = |sym: &str| {
         let path = crate::dwarf::model::SymbolPath::parse(sym).unwrap();
@@ -883,7 +883,7 @@ fn hardware_acquires_live_stream_latest_and_registers() {
     };
     let var_a = trace_one("s_abc.a");
     let var_b = trace_one("s_abc.b");
-    let var_c = trace_one("s_abc.c");
+    let var_c = trace_one("s_abc.c[0]");
 
     let mut pool = crate::model::VariablePool::default();
     let (id_a, _bind_a_stream) = pool.intern_and_bind(
@@ -915,7 +915,7 @@ fn hardware_acquires_live_stream_latest_and_registers() {
     );
     let (id_c, bind_c) = pool.intern_and_bind(
         &crate::model::VariableSpec {
-            name: "s_abc.c".into(),
+            name: "s_abc.c[0]".into(),
             address: var_c.address,
             scalar_type: var_c.scalar_type,
             size: var_c.size,
@@ -1014,7 +1014,7 @@ fn hardware_acquires_live_stream_latest_and_registers() {
         .unwrap()
         .load()
         .unwrap();
-    assert_eq!(latest_c.bytes[0], 2, "expected s_abc.c == 2");
+    assert_eq!(latest_c.bytes[0], 2, "expected s_abc.c[0] == 2");
 
     // 4. Read Cortex-M CPUID register (0xE000_ED00) via ProbeSession::read_registers.
     let reg_results = crate::probe::ProbeSession::read_registers(
@@ -1038,7 +1038,7 @@ fn hardware_acquires_live_stream_latest_and_registers() {
         "expected ARM implementer 0x41 in CPUID 0x{cpuid:08X}"
     );
     println!(
-        "Live STM32 acquisition OK: {cycles} cycles, s_abc.a range [{min_a}..{max_a}] (latest={val_a}), s_abc.b={val_b}, s_abc.c={}, CPUID=0x{cpuid:08X}",
+        "Live STM32 acquisition OK: {cycles} cycles, s_abc.a range [{min_a}..{max_a}] (latest={val_a}), s_abc.b={val_b}, s_abc.c[0]={}, CPUID=0x{cpuid:08X}",
         latest_c.bytes[0]
     );
 }
