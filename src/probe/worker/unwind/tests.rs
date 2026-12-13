@@ -5,6 +5,8 @@ use crate::probe::worker::variables::flatten_variables;
 use object::{Architecture, BinaryFormat, Endianness, SectionKind, write};
 use probe_rs::CoreDump;
 
+mod locals;
+
 const TOP: u32 = 0x2002_0000;
 const MAIN: u32 = 0xf68;
 const HAL: u32 = 0xf38;
