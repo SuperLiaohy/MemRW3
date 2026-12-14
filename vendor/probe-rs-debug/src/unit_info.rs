@@ -1,4 +1,6 @@
-use std::{collections::HashMap, ops::Range};
+mod array;
+
+use std::collections::HashMap;
 
 use super::{
     DebugError, DebugRegisters, EndianReader, SourceLocation, VariableCache, debug_info::*,
@@ -828,110 +830,6 @@ impl UnitInfo {
         Ok(())
     }
 
-    /// Extract the range information for an array.
-    ///
-    /// This is expected to be contained in an entry with type `DW_TAG_subrange_type`,
-    /// looking like this:
-    ///
-    /// ```text
-    /// 0x00000133:     DW_TAG_subrange_type
-    ///                   DW_AT_type    (0x00000024 "unsigned int")
-    ///                   DW_AT_upper_bound (0x44)
-    /// ```
-    /// Note that there might be multiple ranges, so this function returns a vector of ranges.
-    fn extract_array_range(
-        &self,
-        array_parent_node: UnitOffset,
-    ) -> Result<Vec<Range<u64>>, DebugError> {
-        let mut tree = self.unit.entries_tree(Some(array_parent_node))?;
-
-        let root = tree.root()?;
-
-        let mut children = root.children();
-
-        let mut ranges = vec![];
-        while let Some(child) = children.next()? {
-            match child.entry().tag() {
-                gimli::DW_TAG_subrange_type => {
-                    if let Some(range) = self.extract_array_range_attribute(child.entry())? {
-                        ranges.push(range);
-                    }
-                }
-                other => tracing::debug!(
-                    "Ignoring unexpected child tag {} while extracting array range",
-                    other
-                ),
-            }
-        }
-
-        Ok(ranges)
-    }
-
-    /// Extract the array range values
-    ///
-    /// See [`extract_array_range()`](Self::extract_array_range()) for more information.
-    fn extract_array_range_attribute(
-        &self,
-        entry: &gimli::DebuggingInformationEntry<GimliReader>,
-    ) -> Result<Option<Range<u64>>, DebugError> {
-        let mut variable_attributes = entry.attrs();
-
-        let mut lower_bound = None;
-        let mut upper_bound = None;
-
-        // Now loop through all the unit attributes to extract the remainder of the `Variable` definition.
-        while let Ok(Some(attr)) = variable_attributes.next() {
-            match attr.name() {
-                // Property of variables that are of DW_TAG_subrange_type.
-                gimli::DW_AT_lower_bound => match attr.value().udata_value() {
-                    Some(bound) => lower_bound = Some(bound),
-                    None => {
-                        return Err(DebugError::Other(format!(
-                            "Unimplemented: Attribute Value for DW_AT_lower_bound: {:?}",
-                            attr.value()
-                        )));
-                    }
-                },
-                gimli::DW_AT_count => match attr.value().udata_value() {
-                    Some(count) => upper_bound = Some(count),
-                    None => {
-                        return Err(DebugError::Other(format!(
-                            "Unimplemented: Attribute Value for DW_AT_count: {:?}",
-                            attr.value()
-                        )));
-                    }
-                },
-                gimli::DW_AT_upper_bound => {
-                    match attr.value().udata_value() {
-                        // Rust ranges are exclusive, but the DWARF upper bound is inclusive.
-                        Some(bound) => upper_bound = Some(bound + 1),
-                        None => {
-                            return Err(DebugError::Other(format!(
-                                "Unimplemented: Attribute Value for DW_AT_upper_bound: {:?}",
-                                attr.value()
-                            )));
-                        }
-                    }
-                }
-                // Some compilers specify the type of the array size, but we don't use this information
-                // currently.
-                gimli::DW_AT_type => (),
-                other_attribute => {
-                    tracing::debug!(
-                        "Unimplemented: Ignoring attribute {} while extracting array range",
-                        other_attribute,
-                    );
-                }
-            }
-        }
-
-        if let Some(upper_bound) = upper_bound {
-            Ok(Some(lower_bound.unwrap_or_default()..upper_bound))
-        } else {
-            Ok(None)
-        }
-    }
-
     /// Compute the discriminant value of a DW_TAG_variant variable. If it is not explicitly captured in the DWARF,
     /// then it is the default value.
     pub(crate) fn extract_variant_discriminant(
@@ -1085,6 +983,10 @@ impl UnitInfo {
             | gimli::DW_TAG_restrict_type
             | gimli::DW_TAG_atomic_type) => match node.attr(gimli::DW_AT_type) {
                 Ok(Some(attr)) => {
+                    // Propagate const before building children, including array elements.
+                    if other == gimli::DW_TAG_const_type {
+                        child_variable.read_only = true;
+                    }
                     self.process_type_attribute(
                         &attr,
                         debug_info,
@@ -1107,10 +1009,7 @@ impl UnitInfo {
                                 type_name.unwrap_or_else(|| "<unnamed typedef>".to_string()),
                             )
                         }
-                        gimli::DW_TAG_const_type => {
-                            child_variable.read_only = true;
-                            Modifier::Const
-                        }
+                        gimli::DW_TAG_const_type => Modifier::Const,
                         gimli::DW_TAG_volatile_type => Modifier::Volatile,
                         gimli::DW_TAG_restrict_type => Modifier::Restrict,
                         gimli::DW_TAG_atomic_type => Modifier::Atomic,
@@ -1282,14 +1181,7 @@ impl UnitInfo {
                 VariableType::Modified(Modifier::Restrict, Box::new(nested))
             }
             gimli::DW_TAG_atomic_type => VariableType::Modified(Modifier::Atomic, Box::new(nested)),
-            gimli::DW_TAG_array_type => self
-                .extract_array_range(die.offset())?
-                .into_iter()
-                .rev()
-                .fold(nested, |item, range| VariableType::Array {
-                    item_type_name: Box::new(item),
-                    count: range.count(),
-                }),
+            gimli::DW_TAG_array_type => self.array_type_name(die, nested),
             _ => VariableType::Unknown,
         })
     }
@@ -1367,76 +1259,6 @@ impl UnitInfo {
             cache,
             frame_info,
         )
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn extract_array_type(
-        &self,
-        node: &DebuggingInformationEntry<GimliReader>,
-        debug_info: &DebugInfo,
-        parent_variable: &Variable,
-        child_variable: &mut Variable,
-        memory: &mut dyn MemoryInterface,
-        frame_info: StackFrameInfo,
-        cache: &mut VariableCache,
-    ) -> Result<(), DebugError> {
-        let subranges = match self.extract_array_range(node.offset()) {
-            Ok(subranges) => subranges,
-            Err(error) => {
-                child_variable.set_value(VariableValue::Error(format!(
-                    "Error: Failed to extract array range: {error:?}"
-                )));
-                return Ok(());
-            }
-        };
-
-        match node.attr_value(gimli::DW_AT_type) {
-            Ok(Some(gimli::AttributeValue::UnitRef(unit_ref))) => {
-                // The memory location of array members build on top of the memory location of the child_variable.
-                self.process_memory_location(
-                    debug_info,
-                    node,
-                    parent_variable,
-                    child_variable,
-                    memory,
-                    frame_info,
-                )?;
-
-                // Now we can explode the array members.
-                if let Ok(array_member_type_node) = self.unit.entry(unit_ref) {
-                    // - Next, process this DW_TAG_array_type's DW_AT_type full tree.
-                    // - We have to do this repeatedly, for every array member in the range.
-                    // - We have to do this recursively because some compilers encode nested arrays as multiple subranges on the same node.
-                    self.expand_array_members(
-                        debug_info,
-                        &array_member_type_node,
-                        cache,
-                        child_variable,
-                        memory,
-                        &subranges,
-                        frame_info,
-                    )?;
-                };
-            }
-            Ok(Some(other_attribute_value)) => {
-                child_variable.set_value(VariableValue::Error(format!(
-                    "Unimplemented: Attribute Value for DW_AT_type {other_attribute_value:?}"
-                )));
-            }
-            Ok(None) => {
-                child_variable.set_value(
-                    self.language
-                        .process_tag_with_no_type(child_variable, gimli::DW_TAG_array_type),
-                );
-            }
-            Err(error) => {
-                child_variable.set_value(VariableValue::Error(format!(
-                    "Error: Failed to decode pointer reference: {error:?}"
-                )));
-            }
-        }
-
-        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1553,104 +1375,6 @@ impl UnitInfo {
         Ok(enumerator_values)
     }
 
-    /// Create child variable entries to represent array members and their values.
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn expand_array_members(
-        &self,
-        debug_info: &DebugInfo,
-        array_member_type_node: &DebuggingInformationEntry<GimliReader>,
-        cache: &mut VariableCache,
-        array_variable: &mut Variable,
-        memory: &mut dyn MemoryInterface,
-        subranges: &[Range<u64>],
-        frame_info: StackFrameInfo<'_>,
-    ) -> Result<(), DebugError> {
-        let Some((current_range, remaining_ranges)) = subranges.split_first() else {
-            array_variable.set_value(VariableValue::Error(
-                "Error processing range for array, unexpected empty range. \
-                    This is a known issue, see https://github.com/probe-rs/probe-rs/issues/2687"
-                    .to_string(),
-            ));
-            return Ok(());
-        };
-
-        // We need to process at least one element to get the array's type right.
-        let explode_range = if current_range.is_empty() {
-            0..1
-        } else {
-            current_range.clone()
-        };
-
-        for member_index in explode_range.clone() {
-            let mut array_member_variable =
-                cache.create_variable(array_variable.variable_key, Some(self))?;
-            array_member_variable.name = VariableName::Indexed(member_index);
-            array_member_variable.source_location = array_variable.source_location.clone();
-
-            // Set the byte size and push the element to its correct location.
-            // This call only sets size if:
-            //  - The parent array's size is known (after processing its first index)
-            //  - Or the member is a leaf member (i.e. not an array)
-            // The first index of the parent array will receive its binary size after processing
-            // its children.
-            self.process_memory_location(
-                debug_info,
-                array_member_type_node,
-                array_variable,
-                &mut array_member_variable,
-                memory,
-                frame_info,
-            )?;
-
-            if !remaining_ranges.is_empty() {
-                // Recursively process the nested array and place
-                // its items under the current variable.
-                self.expand_array_members(
-                    debug_info,
-                    array_member_type_node,
-                    cache,
-                    &mut array_member_variable,
-                    memory,
-                    remaining_ranges,
-                    frame_info,
-                )?;
-            } else {
-                self.extract_type(
-                    debug_info,
-                    array_member_type_node,
-                    array_variable,
-                    &mut array_member_variable,
-                    memory,
-                    cache,
-                    frame_info,
-                )?;
-            }
-
-            if member_index == explode_range.start {
-                let item_count = current_range.clone().count();
-
-                array_variable.type_name = VariableType::Array {
-                    count: item_count,
-                    item_type_name: Box::new(array_member_variable.type_name.clone()),
-                };
-                if let Some(item_byte_size) = array_member_variable.byte_size {
-                    array_variable.byte_size = Some(item_byte_size * item_count as u64);
-                }
-            }
-
-            array_member_variable.extract_value(memory, cache);
-            cache.update_variable(&array_member_variable)?;
-        }
-
-        // We want to remove the child entry if the array is empty. It was needed to process the
-        // array type, but it doesn't actually exist.
-        if current_range.is_empty() {
-            cache.remove_cache_entry_children(array_variable.variable_key)?;
-        }
-
-        Ok(())
-    }
-
     /// Process a memory location for a variable, by first evaluating the `byte_size`, and then calling the `self.extract_location`.
     pub(crate) fn process_memory_location(
         &self,
@@ -1661,25 +1385,9 @@ impl UnitInfo {
         memory: &mut dyn MemoryInterface,
         frame_info: StackFrameInfo<'_>,
     ) -> Result<(), DebugError> {
-        // The `byte_size` is used for arrays, etc. to offset the memory location of the next element.
-        // For nested arrays, the `byte_size` may need to be calculated as the product of the `byte_size` and array upper bound.
         child_variable.byte_size = child_variable
             .byte_size
-            .or_else(|| extract_byte_size(node_die))
-            .or_else(|| {
-                if let VariableType::Array { count, .. } = parent_variable.type_name {
-                    parent_variable.byte_size.map(|byte_size| {
-                        let array_member_count = count as u64;
-                        if array_member_count > 0 {
-                            byte_size / array_member_count
-                        } else {
-                            byte_size
-                        }
-                    })
-                } else {
-                    None
-                }
-            });
+            .or_else(|| extract_byte_size(node_die));
 
         if child_variable.memory_location == VariableLocation::Unknown {
             // Any expected errors should be handled by one of the variants in the Ok() result.
@@ -1739,16 +1447,7 @@ impl UnitInfo {
         }
 
         child_variable.endian = debug_info.endianness();
-        if let VariableName::Indexed(index) = child_variable.name {
-            // The stride may be unknown until we encounter the underlying
-            // pointer or base type beneath a typedef or volatile qualifier.
-            if let Some(stride) = child_variable.byte_size {
-                child_variable.memory_location = index
-                    .checked_mul(stride)
-                    .map(|offset| parent_variable.memory_location.offset_by(offset))
-                    .unwrap_or_else(|| VariableLocation::Error("Array offset overflow".into()));
-            }
-        } else if child_variable.memory_location == VariableLocation::Unknown {
+        if child_variable.memory_location == VariableLocation::Unknown {
             child_variable.memory_location = parent_variable.memory_location.clone();
         }
         child_variable.read_only |= parent_variable.read_only

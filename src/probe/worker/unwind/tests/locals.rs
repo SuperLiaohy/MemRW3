@@ -5,6 +5,7 @@ use crate::model::VariableAvailability as Availability;
 use crate::probe::worker::variables::refresh_cpp_values;
 use gimli::write::{AttributeValue as Attr, DwarfUnit, EndianVec, Expression, Sections};
 
+mod arrays;
 mod edge;
 
 const BASE: u32 = TOP - 512;
@@ -158,6 +159,10 @@ fn synthetic(version: u16, lang: gimli::DwLang) -> DebugInfo {
         .set(gimli::DW_AT_name, Attr::String(b"missing".to_vec()));
     u.get_mut(missing)
         .set(gimli::DW_AT_type, Attr::UnitRef(long));
+    finish_dwarf(dwarf)
+}
+
+fn finish_dwarf(mut dwarf: DwarfUnit) -> DebugInfo {
     let mut elf = write::Object::new(BinaryFormat::Elf, Architecture::Arm, Endianness::Little);
     let mut sections = Sections::new(EndianVec::new(gimli::LittleEndian));
     dwarf.write(&mut sections).unwrap();

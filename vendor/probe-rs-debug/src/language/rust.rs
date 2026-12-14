@@ -97,14 +97,13 @@ impl Rust {
             .entry(type_node_offset)
             .expect("Failed to get array member type node. This is a bug, please report it!");
 
-        let member_range = 0..length;
-        unit_info.expand_array_members(
+        unit_info.expand_slice_members(
             debug_info,
             &array_member_type_node,
             cache,
             &mut pointee,
             memory,
-            &[member_range],
+            length,
             frame_info,
         )?;
 
