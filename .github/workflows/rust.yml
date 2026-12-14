@@ -34,11 +34,37 @@ jobs:
       id: bundle
       shell: pwsh
       run: |
-        $bundle = & ./scripts/stage-release.ps1
-        "directory=$bundle" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        # Stage only release files, keeping local configs and logs out of the artifact.
+        $binary = if ($IsWindows) { 'MemRW3.exe' } else { 'MemRW3' }
+        $bundle = Join-Path $env:GITHUB_WORKSPACE "target/bundles/$([guid]::NewGuid())"
+        New-Item -ItemType Directory -Path $bundle -Force | Out-Null
+        Copy-Item -LiteralPath "target/release/$binary" -Destination $bundle
+        $files = @(
+          'README.md'
+          'LICENSE'
+          'docs/USAGE.md'
+          'docs/mcp/README.md'
+          'docs/mcp/tools.json'
+          'vendor/probe-rs-debug/LICENSE-MIT'
+        )
+        foreach ($file in $files) {
+          $destination = Join-Path $bundle $file
+          New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+          Copy-Item -LiteralPath $file -Destination $destination
+        }
+        $artifact = $bundle
+        if ($IsLinux) {
+          # Preserve executable permissions inside the Actions artifact.
+          chmod --reference="target/release/$binary" "$bundle/$binary"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $artifact = Join-Path $env:GITHUB_WORKSPACE 'target/MemRW3-linux-x86_64.tar.gz'
+          tar -czf $artifact -C $bundle .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        "path=$artifact" >> $env:GITHUB_OUTPUT
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
         name: MemRW3-${{ matrix.os }}
-        path: ${{ steps.bundle.outputs.directory }}
+        path: ${{ steps.bundle.outputs.path }}
         if-no-files-found: error

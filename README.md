@@ -6,7 +6,7 @@
 
 ## 第一次使用
 
-准备调试探针、已供电的目标板，以及与板上程序一致、带 DWARF 的 ELF 或 AXF。Windows 启动 `MemRW3.exe`。Linux 解压后在程序目录执行 `chmod +x MemRW3` 和 `./MemRW3`。
+准备调试探针、已供电的目标板，以及与板上程序一致、带 DWARF 的 ELF 或 AXF。Windows 启动 `MemRW3.exe`。Linux 在空目录中执行 `tar -xzf MemRW3-linux-x86_64.tar.gz` 解压并保留执行权限，然后运行 `./MemRW3`。从 GitHub Actions 下载时，先解开外层 ZIP。
 
 1. 在顶栏点 **选择 MCU**，选芯片型号、探针、通信协议和速度，再点 **连接**。首次启动时芯片型号为空。
 2. 点 **Chart → + 添加变量**，在变量树中浏览并加载 ELF 或 AXF。选一个运行中会变化的全局变量，点 **添加到 Chart**。
