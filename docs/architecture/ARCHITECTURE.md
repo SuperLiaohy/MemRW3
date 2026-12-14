@@ -15,7 +15,7 @@ PluginHost ── PluginAction ────┴─> app 适配器 ──> Session
                              ProbeWorker ──> Session
 ```
 
-[V2 架构图](docs/target_arch.drawio) 分为总览、生命周期与调度、插件接口三页。
+[V2 架构图](target_arch.drawio) 分为总览、生命周期与调度、插件接口三页。
 
 ### 模块依赖与接口
 
@@ -122,7 +122,7 @@ ui.label(tr!("已采集 {} 个变量", "Collected {} variables", count));
 
 ## 插件边界
 
-[内置注册表](src/ui/builtins.rs) 在启动和配置恢复时创建同一组插件。每个工厂生成一个 `Box<dyn Plugin>`。具体插件模块仅在 `builtins.rs` 内可见，`PluginHost` 保存每个插件的唯一实例，按稳定 ID 恢复配置，按带代次的 `PluginKey` 路由运行期请求。重复 ID、缺少或重复 Debug 席位、接口和授权不匹配会阻止安装。
+[内置注册表](../../src/ui/builtins.rs) 在启动和配置恢复时创建同一组插件。每个工厂生成一个 `Box<dyn Plugin>`。具体插件模块仅在 `builtins.rs` 内可见，`PluginHost` 保存每个插件的唯一实例，按稳定 ID 恢复配置，按带代次的 `PluginKey` 路由运行期请求。重复 ID、缺少或重复 Debug 席位、接口和授权不匹配会阻止安装。
 
 | 接口 | 谁调用 | 契约 |
 | --- | --- | --- |
@@ -130,7 +130,7 @@ ui.label(tr!("已采集 {} 个变量", "Collected {} variables", count));
 | `ScalarTarget`、`CompositeTarget` | Host 转发变量树选择 | 仅支持的操作可见。`VariableBinder` 记录归属，添加失败时回滚本次绑定 |
 | `StreamSink`、`LatestSink` | Host | `StreamUpdate` 只提供采集状态、已绑定变量和只读帧。Latest 按绑定读取最近的样本及版本 |
 | `RegisterSink`、`DebugSink` | Host | 寄存器结果按实例投递。只有调试席位接收快照，`DebugUpdate` 只携带连接、采集意图和忙碌状态 |
-| [类型化端口](src/ui/plugin/actions.rs) | app 适配器 | `PluginAction` 封装具体请求，宿主补齐来源。应用层校验权限、所属绑定与实时状态，在一批动作结束时至多重建一次计划 |
+| [类型化端口](../../src/ui/plugin/actions.rs) | app 适配器 | `PluginAction` 封装具体请求，宿主补齐来源。应用层校验权限、所属绑定与实时状态，在一批动作结束时至多重建一次计划 |
 
 宿主从实例发现其能力，另由注册处授予写入、寄存器、计时器、录制和映像加载等权限。普通插件不能取得 Debug 席位。`RegisterPort` 把本地请求号映射到全局请求号，回执只更新发起实例。换代后丢弃旧结果。调试请求被拒或取消时通过 `on_debug_rejected` 解除等待，只有 Worker 修改快照中的 `last_handled_request_id`。
 
@@ -144,7 +144,7 @@ ui.label(tr!("已采集 {} 个变量", "Collected {} variables", count));
 
 ### 增加一个插件
 
-以 [Chart](src/ui/chart_plugin/mod.rs) 的流式订阅或 [Table](src/ui/table_plugin/mod.rs) 的周期订阅为例，实现所需接口并在 `builtins.rs` 注册和授权。宿主在运行时发现能力。插件通过 `RestoreBindings` 访问临时配置，不能获得活动变量池。所有插件按原始索引恢复完毕后，宿主移除没有任何绑定的变量，避免已删除的插件阻塞地址追踪。运行 `cargo test --release --test module_boundaries` 检查层次依赖。
+以 [Chart](../../src/ui/chart_plugin/mod.rs) 的流式订阅或 [Table](../../src/ui/table_plugin/mod.rs) 的周期订阅为例，实现所需接口并在 `builtins.rs` 注册和授权。宿主在运行时发现能力。插件通过 `RestoreBindings` 访问临时配置，不能获得活动变量池。所有插件按原始索引恢复完毕后，宿主移除没有任何绑定的变量，避免已删除的插件阻塞地址追踪。运行 `cargo test --release --test module_boundaries` 检查层次依赖。
 
 ## 程序映像生命周期
 
@@ -179,7 +179,7 @@ StackFrame + VariableCache
 Acquisition slots
 ```
 
-[调度器](src/probe/worker/scheduler.rs) 在每个安全点选择工作。等待唤醒仅接收命令，所有路径共用相同的选择逻辑。
+[调度器](../../src/probe/worker/scheduler.rs) 在每个安全点选择工作。等待唤醒仅接收命令，所有路径共用相同的选择逻辑。
 
 1. 连接、断开、启停、复位、烧录、映像切换、计时器复位、Agent 独占作业和退出划分不可跨越的区间。停止、断开与退出会取消当前区间尚未执行的普通请求。写入只执行一次，已开始的硬件调用须先返回。
 2. 区间内就绪 Debug 严格优先，连续刷新合并并逐一结算被替代的请求。调试启用期间约每 50 ms 检查目标状态。持续的调试请求可能推迟普通工作。
@@ -206,7 +206,7 @@ enum TargetState {
 }
 ```
 
-[SessionService](src/app/service.rs) 是应用会话阶段的唯一写入者。连接、开始、停止、复位、断开和烧录入队成功后进入过渡阶段。`TransactionId` 包含连接代次和操作序号。仅当前操作且阶段匹配的回执可以提交，当前连接的断链事件可终止任何在途操作。服务复用 Controller 的控制权状态，不持有插件或硬件。
+[SessionService](../../src/app/service.rs) 是应用会话阶段的唯一写入者。连接、开始、停止、复位、断开和烧录入队成功后进入过渡阶段。`TransactionId` 包含连接代次和操作序号。仅当前操作且阶段匹配的回执可以提交，当前连接的断链事件可终止任何在途操作。服务复用 Controller 的控制权状态，不持有插件或硬件。
 
 `AppSession.acquisition` 用一个原子状态表达采集意图与实际运行状态。
 
@@ -269,7 +269,7 @@ enum TargetState {
 - `set_hw_breakpoint/clear_hw_breakpoint`
 - MemoryInterface 代码和栈读取
 
-高层调试使用 [probe-rs-debug 0.31 本地补丁](vendor/probe-rs-debug/README.md)。
+高层调试使用 [probe-rs-debug 0.31 本地补丁](../../vendor/probe-rs-debug/README.md)。
 
 - `DebugInfo::get_source_location/get_breakpoint_location`
 - `DebugRegisters::from_core`
@@ -390,11 +390,11 @@ Agent 调试期间，读取停机数据受目标 RAM 分区约束。GUI 接管�
 
 ## MCP 共享调试
 
-[使用指南](docs/mcp/README.md)说明客户端接入和硬件边界。主窗口管理芯片和连接。`src/app/mcp.rs` 使用已连接的芯片名和内存分区创建会话。`src/ui/mcp.rs` 在独立的原生 viewport 中显示状态、服务地址、认证方式和操作日志。默认与最小窗口尺寸均为 400 × 450。服务启动前可修改本机端口，默认 8765。绑定失败时保留原采集和调试状态。关闭子窗口后服务继续运行。各窗口独立控制置顶。`src/linux_window.rs` 在混合桌面上探测 XWayland，使用原生 Wayland 时禁用应用内图钉。
+[使用指南](../mcp/README.md)说明客户端接入和硬件边界。主窗口管理芯片和连接。`src/app/mcp.rs` 使用已连接的芯片名和内存分区创建会话。`src/ui/mcp.rs` 在独立的原生 viewport 中显示状态、服务地址、认证方式和操作日志。默认与最小窗口尺寸均为 400 × 450。服务启动前可修改本机端口，默认 8765。绑定失败时保留原采集和调试状态。关闭子窗口后服务继续运行。各窗口独立控制置顶。`src/linux_window.rs` 在混合桌面上探测 XWayland，使用原生 Wayland 时禁用应用内图钉。
 
 MCP 窗口在服务启动前编辑端口和 Bearer Token，服务运行时锁定。`src/app/mcp.rs` 将验证过的配置交给 HTTP 服务，复制时优先读取运行中的令牌。配置以 `mcp.port` 和 `mcp.bearer_token` 明文保存。缺少整个 `mcp` 节时采用默认值，存在但无效时拒绝加载。服务关闭后，加载配置在插件和 ELF 恢复成功时一并应用 MCP 设置，不会自动启动服务。作业的 `state_token` 独立轮换。
 
-1. `src/mcp/` 在独立 Tokio 运行时监听本机 HTTP，用 rmcp 发布 [tools.json](docs/mcp/tools.json)。请求通过 Host、Origin、Bearer、大小和并发检查后进入 `automation::Controller`。传输层不持有 GUI 或探针。
+1. `src/mcp/` 在独立 Tokio 运行时监听本机 HTTP，用 rmcp 发布 [tools.json](../mcp/tools.json)。请求通过 Host、Origin、Bearer、大小和并发检查后进入 `automation::Controller`。传输层不持有 GUI 或探针。
 2. `src/automation/` 管理作业和取消信号，同时只执行一个硬件作业。保留最近 512 项结果，同 ID 同参数返回已有受理记录。提交和结束时都轮换状态令牌，已淘汰的原始请求无法再次执行。`files.rs` 校验 Agent 提供的绝对路径和文件类型。后台预检核对固件摘要、映像和符号，再通过 `ProbeWorkerHandle` 提交作业。HTTP 查询等待条件变量，GUI 仍是 `ProbeEvent` 队列的唯一消费者。作业在移交或执行中被丢弃时发布失败终态。
 3. `src/probe/worker/automation.rs` 在已有 Session 中独占执行。从已连接目标取得 core 0 可访问的程序 Flash 和 RAM 分区，每次提交前再次检查目标、载荷和完整页及扇区。分区之间的空洞不可读写。载荷、静态符号、调试信息、源码行和反汇编来自同一份字节。通过 `ImageChanged` 更新 GUI 代次并重新追踪原绑定，未解析或类型不符时禁止采集和写入。写入结果未知时使旧映像失效。
 4. 复位停机后重装用户源码断点，禁用原绝对地址断点。临时检查点复用引用计数表。Cortex-M 仅报告断点而不区分类型时，额外检查硬件比较器、目标非 BKPT 指令和 PC。普通未知停因不能判通过。只在本次命中后直接读 RAM。清理失败会覆盖成功结论。

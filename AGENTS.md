@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-MemRW3 is a single Rust 2024 desktop binary. `src/main.rs` starts the eframe application, while `src/app/` coordinates UI state, configuration, and session transactions through `SessionService`. A single `ProbeWorker` owns the hardware session. Keep domain code in its existing modules: `src/dwarf/` parses ELF/DWARF data, `src/ui/table_plugin/svd/` normalizes CMSIS-SVD register trees, `src/model/` owns session and buffering types, `src/probe/` wraps `probe-rs`, and `src/ui/` contains egui views and the Chart, Table, and Debug plugins registered in `src/ui/builtins.rs`. Consult `ARCHITECTURE.md` before changing data flow or plugin boundaries; `README.md` documents setup and user workflows. Build output belongs in `target/` and must not be committed.
+MemRW3 is a single Rust 2024 desktop binary. `src/main.rs` starts the eframe application, while `src/app/` coordinates UI state, configuration, and session transactions through `SessionService`. A single `ProbeWorker` owns the hardware session. Keep domain code in its existing modules: `src/dwarf/` parses ELF/DWARF data, `src/ui/table_plugin/svd/` normalizes CMSIS-SVD register trees, `src/model/` owns session and buffering types, `src/probe/` wraps `probe-rs`, and `src/ui/` contains egui views and the Chart, Table, and Debug plugins registered in `src/ui/builtins.rs`. Consult `docs/architecture/ARCHITECTURE.md` before changing data flow or plugin boundaries; `README.md` documents setup and user workflows. Build output belongs in `target/` and must not be committed.
 
 ## Build, Test, and Development Commands
 

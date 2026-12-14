@@ -43,9 +43,9 @@ cargo build --release --locked
 cargo test --release --locked
 ```
 
-输出在 `target/release/`。可用 PowerShell 7 执行 `pwsh -File scripts/stage-release.ps1`，将程序、操作说明和许可文件放入单独的发布目录。脚本会打印该目录的路径。
+本地构建的程序位于 `target/release/`。[GitHub Actions](https://github.com/SuperLiaohy/MemRW3/actions/workflows/rust.yml) 在测试通过后分别为 Windows 和 Linux 打包程序、操作说明和许可文件。打开对应的工作流运行记录，在 **Artifacts** 中下载。
 
-开发者可查阅[架构说明](https://github.com/SuperLiaohy/MemRW3/blob/master/ARCHITECTURE.md)和 [probe-rs-debug 补丁及回放测试](https://github.com/SuperLiaohy/MemRW3/blob/master/vendor/probe-rs-debug/README.md)。
+开发者可查阅[架构说明](https://github.com/SuperLiaohy/MemRW3/blob/master/docs/architecture/ARCHITECTURE.md)和 [probe-rs-debug 补丁及回放测试](https://github.com/SuperLiaohy/MemRW3/blob/master/vendor/probe-rs-debug/README.md)。
 
 ## 许可
 
