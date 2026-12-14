@@ -48,6 +48,97 @@ fn addr_expr(addr: u64) -> WriteAttr {
 }
 
 #[test]
+fn anonymous_aggregates_promote_offsets_without_hiding_ambiguity() {
+    for version in [4, 5] {
+        let mut dwarf = DwarfUnit::new(Encoding {
+            version,
+            ..default_encoding()
+        });
+        let u = &mut dwarf.unit;
+        let root = u.root();
+        u.get_mut(root).set(
+            gimli::DW_AT_name,
+            WriteAttr::String(b"anonymous.c".to_vec()),
+        );
+        let scalar = u.add(root, gimli::DW_TAG_base_type);
+        u.get_mut(scalar).set(
+            gimli::DW_AT_name,
+            WriteAttr::String(b"unsigned short".to_vec()),
+        );
+        u.get_mut(scalar).set(
+            gimli::DW_AT_encoding,
+            WriteAttr::Encoding(gimli::DW_ATE_unsigned),
+        );
+        u.get_mut(scalar)
+            .set(gimli::DW_AT_byte_size, WriteAttr::Data1(2));
+        let outer = u.add(root, gimli::DW_TAG_structure_type);
+        let union = u.add(root, gimli::DW_TAG_union_type);
+        let inner = u.add(root, gimli::DW_TAG_structure_type);
+        for (id, size) in [(outer, 24), (union, 8), (inner, 8)] {
+            u.get_mut(id)
+                .set(gimli::DW_AT_byte_size, WriteAttr::Data1(size));
+        }
+        let mut member = |parent, ty, name: &str, offset| {
+            let id = u.add(parent, gimli::DW_TAG_member);
+            let node = u.get_mut(id);
+            if !name.is_empty() {
+                node.set(
+                    gimli::DW_AT_name,
+                    WriteAttr::String(name.as_bytes().to_vec()),
+                );
+            }
+            node.set(gimli::DW_AT_type, WriteAttr::UnitRef(ty));
+            if parent != union {
+                node.set(gimli::DW_AT_data_member_location, WriteAttr::Udata(offset));
+            }
+            id
+        };
+        member(outer, union, "", 4);
+        member(outer, inner, "named", 12);
+        member(union, scalar, "raw", 0);
+        member(union, inner, "", 0);
+        member(inner, scalar, "lo", 0);
+        member(inner, scalar, "hi", 2);
+        member(inner, scalar, "duplicate", 4);
+        member(outer, scalar, "duplicate", 20);
+        member(inner, outer, "", 0); // malformed recursive aggregate
+        let flags = member(inner, scalar, "flags", 6);
+        u.get_mut(flags)
+            .set(gimli::DW_AT_data_bit_offset, WriteAttr::Udata(49));
+        u.get_mut(flags)
+            .set(gimli::DW_AT_bit_size, WriteAttr::Udata(3));
+        let var = u.add(root, gimli::DW_TAG_variable);
+        u.get_mut(var)
+            .set(gimli::DW_AT_name, WriteAttr::String(b"state".to_vec()));
+        u.get_mut(var)
+            .set(gimli::DW_AT_type, WriteAttr::UnitRef(outer));
+        u.get_mut(var)
+            .set(gimli::DW_AT_location, addr_expr(0x20000000));
+        let model = build_model_from_unit(dwarf);
+        let lookup = |path| model.trace_exact(&SymbolPath::parse(path).unwrap());
+        for (path, offset) in [
+            ("state.lo", 4),
+            ("state.raw", 4),
+            ("state.hi", 6),
+            ("state.named.hi", 14),
+        ] {
+            let hits = lookup(path);
+            assert_eq!(hits.len(), 1, "{path}");
+            assert_eq!(hits[0].address, 0x20000000 + offset);
+        }
+        assert_eq!(lookup("state.duplicate").len(), 2);
+        let flags = &lookup("state.flags")[0];
+        assert!(matches!(
+            model.node(flags.node_id).unwrap().kind,
+            NodeKind::Bitfield {
+                bit_offset: 81,
+                bit_size: 3
+            }
+        ));
+    }
+}
+
+#[test]
 fn clang_static_definition_keeps_its_declaring_class_inside_a_namespace() {
     for version in [4, 5] {
         let mut dwarf = DwarfUnit::new(Encoding {

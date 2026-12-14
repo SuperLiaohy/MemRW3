@@ -8,6 +8,7 @@ use gimli::{
 
 use super::resolve::resolve_type;
 use super::{DieKey, DwarfContext, FieldInfo, ResolvedKind, ResolvedType};
+use crate::dwarf::model::CompositeKind;
 
 pub(super) fn attr_value_to_u64(attr: AttributeValue<EndianSlice<RunTimeEndian>>) -> Option<u64> {
     match attr {
@@ -129,7 +130,7 @@ pub(super) fn struct_fields(
     if let Some(cached) = ctx.fields_cache.get(&key) {
         return Ok(cached.clone());
     }
-    if !visited.insert(key) {
+    if visited.len() >= 64 || !visited.insert(key) {
         return Ok(Vec::new());
     }
 
@@ -137,9 +138,7 @@ pub(super) fn struct_fields(
     visited.remove(&key);
     let fields = result?;
     // Only cache when at top-level or non-cyclic traversal completes cleanly.
-    if !visited.contains(&key) {
-        ctx.fields_cache.insert(key, fields.clone());
-    }
+    ctx.fields_cache.insert(key, fields.clone());
     Ok(fields)
 }
 
@@ -228,7 +227,9 @@ fn collect_fields_uncached(
 
     let mut fields = Vec::new();
     for item in raw_items {
-        match item {
+        // Anonymous aggregate members and base classes both introduce the
+        // child fields in the enclosing scope. Named members keep their node.
+        let (offset, aggregate) = match item {
             RawMemberItem::Member {
                 name,
                 offset,
@@ -239,43 +240,58 @@ fn collect_fields_uncached(
                     Some(tk) => resolve_type(ctx, tk)?,
                     None => ResolvedType::opaque(None, None),
                 };
-                fields.push(FieldInfo {
-                    name,
-                    offset,
-                    bitfield,
-                    type_ref,
-                });
+                if name.as_deref().is_none_or(str::is_empty)
+                    && bitfield.is_none()
+                    && matches!(
+                        type_ref.kind,
+                        ResolvedKind::Composite {
+                            kind: CompositeKind::Struct | CompositeKind::Union,
+                            ..
+                        }
+                    )
+                {
+                    (offset, type_ref)
+                } else {
+                    fields.push(FieldInfo {
+                        name,
+                        offset,
+                        bitfield,
+                        type_ref,
+                    });
+                    continue;
+                }
             }
             RawMemberItem::Inheritance {
                 base_offset,
                 type_key,
-            } => {
-                let base_type = resolve_type(ctx, type_key)?;
-                if let ResolvedKind::Composite {
-                    def_unit_header_offset,
-                    def_unit_offset,
-                    ..
-                } = base_type.kind
-                {
-                    let base_fields =
-                        struct_fields(ctx, def_unit_header_offset, def_unit_offset, visited)?;
-                    let base_bit_offset = base_offset.checked_mul(8);
-                    for mut field in base_fields {
-                        let Some(new_offset) = field.offset.checked_add(base_offset) else {
-                            continue;
-                        };
-                        field.offset = new_offset;
-                        if let Some((bo, bs)) = field.bitfield {
-                            let Some(new_bo) = base_bit_offset.and_then(|bb| bo.checked_add(bb))
-                            else {
-                                continue;
-                            };
-                            field.bitfield = Some((new_bo, bs));
-                        }
-                        fields.push(field);
-                    }
-                }
+            } => (base_offset, resolve_type(ctx, type_key)?),
+        };
+        let ResolvedKind::Composite {
+            def_unit_header_offset,
+            def_unit_offset,
+            ..
+        } = aggregate.kind
+        else {
+            continue;
+        };
+        let nested = struct_fields(ctx, def_unit_header_offset, def_unit_offset, visited)?;
+        // Keep duplicate names visible to exact lookup so ambiguous paths
+        // cannot silently select the wrong address.
+        for mut field in nested {
+            let Some(new_offset) = field.offset.checked_add(offset) else {
+                continue;
+            };
+            field.offset = new_offset;
+            if let Some((bit_offset, size)) = field.bitfield {
+                let Some(shifted) = offset
+                    .checked_mul(8)
+                    .and_then(|bits| bits.checked_add(bit_offset))
+                else {
+                    continue;
+                };
+                field.bitfield = Some((shifted, size));
             }
+            fields.push(field);
         }
     }
 
