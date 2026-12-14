@@ -30,13 +30,14 @@ jobs:
       run: cargo build --release --locked --verbose
     - name: Run tests
       run: cargo test --release --locked --verbose
-    - name: Stage binary, documentation and licenses
+    - name: Package binary, documentation and licenses
       id: bundle
       shell: pwsh
       run: |
         # Stage only release files, keeping local configs and logs out of the artifact.
         $binary = if ($IsWindows) { 'MemRW3.exe' } else { 'MemRW3' }
-        $bundle = Join-Path $env:GITHUB_WORKSPACE "target/bundles/$([guid]::NewGuid())"
+        $outputDir = Join-Path $env:GITHUB_WORKSPACE "target/bundles/$([guid]::NewGuid())"
+        $bundle = Join-Path $outputDir 'contents'
         New-Item -ItemType Directory -Path $bundle -Force | Out-Null
         Copy-Item -LiteralPath "target/release/$binary" -Destination $bundle
         $files = @(
@@ -52,19 +53,21 @@ jobs:
           New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
           Copy-Item -LiteralPath $file -Destination $destination
         }
-        $artifact = $bundle
         if ($IsLinux) {
-          # Preserve executable permissions inside the Actions artifact.
+          # Keep the executable mode from the release build in the tar archive.
           chmod --reference="target/release/$binary" "$bundle/$binary"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $artifact = Join-Path $env:GITHUB_WORKSPACE 'target/MemRW3-linux-x86_64.tar.gz'
+          $artifact = Join-Path $outputDir 'MemRW3-linux-x86_64.tar.gz'
           tar -czf $artifact -C $bundle .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        } else {
+          $artifact = Join-Path $outputDir 'MemRW3-windows-x86_64.zip'
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($bundle, $artifact)
         }
         "path=$artifact" >> $env:GITHUB_OUTPUT
-    - name: Upload artifact
-      uses: actions/upload-artifact@v4
+    - name: Upload release package
+      uses: actions/upload-artifact@v7
       with:
-        name: MemRW3-${{ matrix.os }}
         path: ${{ steps.bundle.outputs.path }}
+        archive: false
         if-no-files-found: error
