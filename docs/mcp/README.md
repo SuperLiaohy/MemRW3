@@ -67,10 +67,13 @@ Agent 用固件项目已有的工具构建带 DWARF 的小端 ARM 可执行 ELF/
 - 所有文件路径均以运行 MemRW3 的主机为准。Windows 使用带盘符的绝对路径，Linux 使用如 `/home/dev/build/controller.axf` 的绝对路径。路径内不能含 `..` 分量或控制字符。Windows 不接受 UNC、设备名和备用数据流。读取只接受普通文件，文件本身不能是符号链接。
 - 固件最大 64 MiB。预检、调试符号和烧录使用同一份字节。摘要不匹配时返回 `digest_mismatch`，不写入目标。Worker 复核 core 0 的程序 Flash 分区、全部受影响的页和扇区，并验证 RAM 读取范围。
 - `checkpoint.path` 只用于匹配 DWARF 行表，可以是完整源码路径或唯一后缀。MemRW3 不会打开这个路径。行号必须唯一对应可执行地址。当前检查支持 Thumb-2 和静态 RAM 整数断言。
+- 预检会核对 ELF 中实际分配的存储范围。链接器裁剪后残留的零基址变量及其下标和字段返回 `symbol_not_found`，即使目标的 RAM 从零开始。要监控真实的零地址对象，ELF 需保留匹配的数据符号。
+- 匿名结构体和联合体的静态字段使用源码中的访问路径。例如 `state` 通过匿名联合体暴露 `raw` 与 `lo` 时，断言和 CSV 可直接使用 `state.raw` 与 `state.lo`。具名字段仍须逐层指定。
 - C++ 类静态成员使用包含命名空间和类名的完整符号。未找到符号会返回 `symbol_not_found`，有多个匹配时会返回 `symbol_not_unique`。断言和 CSV 只接受受支持的静态标量，不会隐式跟随指针。
 - `memrw_inspect` 的 `variables` 读取当前停机快照，支持 C++ 引用、`this` 和位域。目标内存读取始终受 RAM 范围限制。空指针和函数指针没有解引用子项。缺失的优化片段和范围外的目标不能当作零值使用。
 - 在同一快照内，使用 `reference` 和 `parent_reference` 关联父子变量，顶层变量的 `parent_reference` 为 0。`has_children` 表示节点有子项或可展开，快照只包含已捕获的节点。
-- 读取 `variables` 时先检查 `availability`。`available` 的 `value` 为显示字符串，包括空指针 `"NULL"`。其余状态的 `value` 均为 JSON `null`。`optimized_out` 表示 DWARF 明确缺失值片段，`unavailable` 表示当前停机点无法取得值，`unsupported` 表示尚不支持该类型或位置表达式，`read_error` 表示读取失败或被 RAM 范围检查拒绝。子项各自带有状态。
+- 多维局部数组按父子引用逐层展开。读取 `matrix[1][2]` 时，先找 `matrix` 的子项 `__1`，再找该行的子项 `__2`。无法确定布局或超过展开上限时返回 `unsupported`。
+- 读取 `variables` 时先检查 `availability`。`available` 的 `value` 为显示字符串，包括空指针 `"NULL"`。其余状态的 `value` 均为 JSON `null`。`optimized_out` 表示 DWARF 明确缺失值片段，`unavailable` 表示当前停机点无法取得值，`unsupported` 表示尚不支持该类型或位置表达式，`read_error` 表示读取失败或被 RAM 范围检查拒绝。父节点缺少位置时可返回 `unavailable`，子项各自带有状态。浮点局部变量的非有限值使用字符串 `inf`、`-inf`、`NaN`。
 - `passed` 和 `failed` 都表示在指定硬件断点实际读到了变量。只有值不相等才会给出 `failed`。其他断点、暂停、超时和读失败不能证明断言成立。通过结果的 `stop.ref` 和 `memrw_inspect` 查看现场后，Agent 可以修改代码、重新构建并提交下一轮。
 
 ## 录制与调参
