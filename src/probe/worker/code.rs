@@ -175,15 +175,25 @@ impl ProgramCode {
                 .ok_or_else(|| "ELF 中没有可反汇编的代码段".to_owned())?,
         };
         let alignment = u64::from(instruction_set.get_minimum_instruction_size()).max(1);
-        let requested_start = normalized
-            .unwrap_or(section.address)
-            .saturating_sub(64)
-            .max(section.address);
-        let start = requested_start & !(alignment.saturating_sub(1));
-        let offset = usize::try_from(start.saturating_sub(section.address))
-            .unwrap_or_default()
-            .min(section.bytes.len());
-        let end = offset.saturating_add(512).min(section.bytes.len());
+        let function = normalized.and_then(|pc| {
+            debug_info
+                .and_then(|info| info.physical_function_range(pc))
+                .or_else(|| {
+                    let (&start, &end) = self.functions.range(..=pc).next_back()?;
+                    (pc < end).then_some(start..end)
+                })
+        });
+        let lower = function
+            .as_ref()
+            .map_or(section.address, |r| r.start.max(section.address));
+        let requested = normalized.unwrap_or(section.address).saturating_sub(64);
+        let start = (requested / alignment * alignment).max(lower);
+        let offset = (start - section.address) as usize;
+        let section_end = section.address.saturating_add(section.bytes.len() as u64);
+        let upper = function.map_or(section_end, |r| r.end.min(section_end));
+        let end = offset
+            .saturating_add(512)
+            .min((upper - section.address) as usize);
         let mut decoded = disassemble_bytes(
             instruction_set,
             self.little_endian,
@@ -203,7 +213,7 @@ impl ProgramCode {
             && let Ok(anchor_offset) = usize::try_from(target_pc.saturating_sub(section.address))
             && anchor_offset < section.bytes.len()
         {
-            let anchor_end = anchor_offset.saturating_add(448).min(section.bytes.len());
+            let anchor_end = anchor_offset.saturating_add(448).min(end);
             if let Ok(tail) = disassemble_bytes(
                 instruction_set,
                 self.little_endian,
@@ -273,10 +283,17 @@ pub(super) fn disassemble_around_pc(
     let isa = Some(TargetIsa::from(instruction_set));
     let normalized_pc = normalize_code_address_for_isa(pc, isa);
     let alignment = u64::from(instruction_set.get_minimum_instruction_size()).max(1);
-    let region = core
+    let mut region = core
         .memory_regions()
         .find(|region| region.contains(normalized_pc))
         .map(|region| region.address_range());
+    if let Some(function) = debug_info.and_then(|info| info.physical_function_range(normalized_pc))
+    {
+        region = Some(match region {
+            Some(range) => range.start.max(function.start)..range.end.min(function.end),
+            None => function,
+        });
+    }
     let desired_start = normalized_pc.saturating_sub(32) & !(alignment.saturating_sub(1));
     let mut start = region
         .as_ref()

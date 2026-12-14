@@ -7,6 +7,7 @@ use gimli::write::{AttributeValue as Attr, DwarfUnit, EndianVec, Expression, Sec
 
 mod arrays;
 mod edge;
+mod records;
 
 const BASE: u32 = TOP - 512;
 const DATA: u32 = BASE + 128;

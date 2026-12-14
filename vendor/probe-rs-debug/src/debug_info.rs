@@ -277,6 +277,16 @@ impl DebugInfo {
                     cache,
                     frame_info,
                 )?;
+                // A successfully expanded empty class is a leaf, including empty bases.
+                if !cache.has_children(parent_variable)
+                    && matches!(
+                        parent_variable.type_name.inner(),
+                        VariableType::Struct(_) | VariableType::Union(_)
+                    )
+                {
+                    parent_variable.variable_node_type = VariableNodeType::DoNotRecurse;
+                    cache.update_variable(parent_variable)?;
+                }
             }
             VariableNodeType::UnitsLookup => {
                 if self.unit_infos.is_empty() {
@@ -610,6 +620,19 @@ impl DebugInfo {
                 "No debug information available for the instruction at {address:#010x}. Please consider using instruction level stepping."
             ),
         })
+    }
+
+    /// Return only the contiguous machine-code range containing this PC.
+    /// An inline scope may start in the middle of the enclosing function.
+    pub fn physical_function_range(&self, pc: u64) -> Option<std::ops::Range<u64>> {
+        let (_, functions) = self.get_function_dies(pc).ok()?;
+        functions
+            .iter()
+            .find(|die| !die.is_inline())?
+            .ranges
+            .iter()
+            .find(|range| range.contains(&pc))
+            .cloned()
     }
 
     /// Check a decoded branch destination when ELF function sizes are absent.

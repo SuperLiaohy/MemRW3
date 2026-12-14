@@ -427,8 +427,13 @@ impl VariableCache {
         // their own cache entries and references, but do not spend the
         // named depth budget. Bound the actual traversal independently.
         const MAX_PHYSICAL_DEPTH: usize = 32;
+        // A large array of records must not trigger unbounded eager expansion.
+        const AUTO_EXPANSION_LIMIT: usize = 4096;
         let mut pending = vec![(self.root_variable().clone(), max_recursion_depth, 0)];
         while let Some((mut parent, remaining, depth)) = pending.pop() {
+            if self.len() >= AUTO_EXPANSION_LIMIT {
+                break;
+            }
             if remaining == 0 || depth >= MAX_PHYSICAL_DEPTH {
                 continue;
             }
@@ -440,7 +445,19 @@ impl VariableCache {
             }
             let base = pending.len();
             for child in self.get_children(parent.variable_key) {
-                let cost = usize::from(child.name != VariableName::AnonymousMember);
+                // Array coordinates and base subobjects are part of the containing
+                // object. Keep the normal depth cost for pointers and named fields.
+                let transparent = match child.name {
+                    VariableName::AnonymousMember | VariableName::BaseClass(_) => true,
+                    VariableName::Indexed(_) => matches!(
+                        child.type_name.inner(),
+                        VariableType::Array { .. }
+                            | VariableType::Struct(_)
+                            | VariableType::Union(_)
+                    ),
+                    _ => false,
+                };
+                let cost = usize::from(!transparent);
                 if remaining > cost {
                     pending.push((child.clone(), remaining - cost, depth + 1));
                 }

@@ -621,7 +621,7 @@ impl UnitInfo {
                         child_variable.name = VariableName::AnonymousMember;
                         cache.update_variable(&child_variable)?;
                     } else if entry.tag() == gimli::DW_TAG_inheritance {
-                        child_variable.name = VariableName::Named(child_variable.type_name());
+                        child_variable.name = VariableName::BaseClass(child_variable.type_name());
                         cache.update_variable(&child_variable)?;
                     }
                     let is_declaration = if let Ok(Some(AttributeValue::Flag(value))) =
@@ -1040,7 +1040,7 @@ impl UnitInfo {
                 child_variable.set_value(VariableValue::Unsupported(format!(
                     "<unimplemented: type: {other}>"
                 )));
-                child_variable.type_name = VariableType::Other("unimplemented".to_string());
+                child_variable.type_name = VariableType::Unknown;
                 cache.remove_cache_entry_children(child_variable.variable_key)?;
             }
         }

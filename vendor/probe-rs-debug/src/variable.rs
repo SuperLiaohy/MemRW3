@@ -100,6 +100,8 @@ pub enum VariableName {
     AnonymousNamespace,
     /// A nameless aggregate member in a C or C++ record.
     AnonymousMember,
+    /// An inheritance edge retains its label but adds no user-selected indirection.
+    BaseClass(String),
     /// A Namespace with a specific name
     Namespace(String),
     /// Variable with a specific name
@@ -120,7 +122,7 @@ impl std::fmt::Display for VariableName {
             VariableName::Artifical => write!(f, "<artifical>"),
             VariableName::AnonymousNamespace => write!(f, "<anonymous_namespace>"),
             VariableName::Namespace(name) => name.fmt(f),
-            VariableName::Named(name) => name.fmt(f),
+            VariableName::Named(name) | VariableName::BaseClass(name) => name.fmt(f),
             VariableName::Indexed(index) => write!(f, "__{index}"),
             VariableName::AnonymousMember => write!(f, "<anonymous>"),
             VariableName::Unknown => write!(f, "<unknown>"),
@@ -905,7 +907,10 @@ impl Variable {
 
     /// Returns `true` if the variable has a name, `false` otherwise.
     pub fn is_named(&self) -> bool {
-        matches!(&self.name, VariableName::Named(_))
+        matches!(
+            &self.name,
+            VariableName::Named(_) | VariableName::BaseClass(_)
+        )
     }
 
     /// `true` if the Variable has a valid value, or an empty value.

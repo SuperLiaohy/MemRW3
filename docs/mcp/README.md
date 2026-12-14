@@ -71,7 +71,8 @@ Agent 用固件项目已有的工具构建带 DWARF 的小端 ARM 可执行 ELF/
 - 匿名结构体和联合体的静态字段使用源码中的访问路径。例如 `state` 通过匿名联合体暴露 `raw` 与 `lo` 时，断言和 CSV 可直接使用 `state.raw` 与 `state.lo`。具名字段仍须逐层指定。
 - C++ 类静态成员使用包含命名空间和类名的完整符号。未找到符号会返回 `symbol_not_found`，有多个匹配时会返回 `symbol_not_unique`。断言和 CSV 只接受受支持的静态标量，不会隐式跟随指针。
 - `memrw_inspect` 的 `variables` 读取当前停机快照，支持 C++ 引用、`this` 和位域。目标内存读取始终受 RAM 范围限制。空指针和函数指针没有解引用子项。缺失的优化片段和范围外的目标不能当作零值使用。
-- 在同一快照内，使用 `reference` 和 `parent_reference` 关联父子变量，顶层变量的 `parent_reference` 为 0。`has_children` 表示节点有子项或可展开，快照只包含已捕获的节点。
+- 在同一快照内，使用 `reference` 和 `parent_reference` 关联父子变量，顶层变量的 `parent_reference` 为 0。只有当前快照已捕获子项时，`has_children` 才为 `true`。子项可能位于后续页，请沿 `next_cursor` 读取。匿名聚合、非虚基类和数组的结构体元素可随父对象展开。空基类不再提示展开。C++ 成员指针暂不解码，类型显示为 `<unknown>`，状态为 `unsupported`。
+- `instructions` 使用当前停机现场的指令窗口。已定位 PC 时，窗口保留最多四条前序指令，默认第一页可见 PC。使用较小的 `limit` 时按 `next_cursor` 继续读取。已知函数范围时，只解码包含 PC 的连续区间。
 - 多维局部数组按父子引用逐层展开。读取 `matrix[1][2]` 时，先找 `matrix` 的子项 `__1`，再找该行的子项 `__2`。无法确定布局或超过展开上限时返回 `unsupported`。
 - 读取 `variables` 时先检查 `availability`。`available` 的 `value` 为显示字符串，包括空指针 `"NULL"`。其余状态的 `value` 均为 JSON `null`。`optimized_out` 表示 DWARF 明确缺失值片段，`unavailable` 表示当前停机点无法取得值，`unsupported` 表示尚不支持该类型或位置表达式，`read_error` 表示读取失败或被 RAM 范围检查拒绝。父节点缺少位置时可返回 `unavailable`，子项各自带有状态。浮点局部变量的非有限值使用字符串 `inf`、`-inf`、`NaN`。
 - `passed` 和 `failed` 都表示在指定硬件断点实际读到了变量。只有值不相等才会给出 `failed`。其他断点、暂停、超时和读失败不能证明断言成立。通过结果的 `stop.ref` 和 `memrw_inspect` 查看现场后，Agent 可以修改代码、重新构建并提交下一轮。
