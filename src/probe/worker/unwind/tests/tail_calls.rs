@@ -6,6 +6,7 @@ fn fixture_with_tail(
     tail: bool,
     branch: u16,
     indirect: bool,
+    via: &[(u32, u16)],
 ) -> (DebugInfo, ProgramCode) {
     let mut dwarf = DwarfUnit::new(gimli::Encoding {
         version,
@@ -27,6 +28,10 @@ fn fixture_with_tail(
     };
     let wrapper = function(TICK, "wrapper");
     let leaf = function(MAIN, "leaf");
+    let mut functions = vec![(TICK, wrapper, branch)];
+    for &(start, instruction) in via {
+        functions.push((start, function(start, "hop"), instruction));
+    }
     let (tag, flag, origin, pc, address) = if version == 5 {
         (
             gimli::DW_TAG_call_site,
@@ -44,11 +49,16 @@ fn fixture_with_tail(
             0xf2c,
         )
     };
-    let site = u.add(wrapper, tag);
-    u.get_mut(site).set(flag, Attr::Flag(tail));
-    u.get_mut(site).set(origin, Attr::UnitRef(leaf));
-    u.get_mut(site)
-        .set(pc, Attr::Address(Address::Constant(address)));
+    for (i, &(start, caller, _)) in functions.iter().enumerate() {
+        let target = functions.get(i + 1).map_or(leaf, |(_, id, _)| *id);
+        let site = u.add(caller, tag);
+        u.get_mut(site).set(flag, Attr::Flag(tail));
+        u.get_mut(site).set(origin, Attr::UnitRef(target));
+        let location = address + u64::from(start - TICK);
+        u.get_mut(site)
+            .set(pc, Attr::Address(Address::Constant(location)));
+    }
+
     let mut elf = write::Object::new(BinaryFormat::Elf, Architecture::Arm, Endianness::Little);
     let mut text = vec![0; 0x1000];
     text[0xf58..0xf5c].copy_from_slice(if indirect {
@@ -56,7 +66,10 @@ fn fixture_with_tail(
     } else {
         &[0xff, 0xf7, 0xe6, 0xff] // bl 0xf28
     });
-    text[0xf2a..0xf2c].copy_from_slice(&branch.to_le_bytes());
+    for (start, _, instruction) in functions {
+        let pc = start as usize + 2;
+        text[pc..pc + 2].copy_from_slice(&instruction.to_le_bytes());
+    }
     let section = elf.add_section(vec![], b".text".to_vec(), SectionKind::Text);
     elf.append_section_data(section, &text, 2);
     let mut sections = Sections::new(EndianVec::new(gimli::LittleEndian));
@@ -88,13 +101,44 @@ fn live_lr_needs_both_a_tail_record_and_a_matching_unconditional_branch() {
             (true, 0xd01d, false, false), // beq
             (true, 0xe01d, true, false),  // blx r3
         ] {
-            let (debug, code) = fixture_with_tail(version, tail, branch, indirect);
+            let (debug, code) = fixture_with_tail(version, tail, branch, indirect, &[]);
             assert_eq!(
                 code.valid_thumb_link(&debug, u64::from(MAIN + 4), 0xf5a),
                 expected,
                 "DWARF {version} tail={tail} branch={branch:#x} indirect={indirect}"
             );
             assert!(!code.valid_thumb_link(&debug, u64::from(HAL), 0xf5a));
+        }
+    }
+}
+
+#[test]
+fn tail_chains_require_every_branch_and_obey_the_hop_limit() {
+    let branch =
+        |from: u32, target: u32| 0xe000 | (((target as i32 - from as i32 - 6) / 2) as u16 & 0x07ff);
+    for version in [4, 5] {
+        for count in [2usize, 8, 9] {
+            let mut via: Vec<_> = (1..count)
+                .map(|i| {
+                    let start = 0xf80 + (i as u32 - 1) * 16;
+                    (
+                        start,
+                        branch(start, if i + 1 == count { MAIN } else { start + 16 }),
+                    )
+                })
+                .collect();
+            let check = |via: &[(u32, u16)], expected: bool| {
+                let (debug, code) =
+                    fixture_with_tail(version, true, branch(TICK, 0xf80), false, via);
+                assert_eq!(
+                    code.valid_thumb_link(&debug, u64::from(MAIN + 4), 0xf5a),
+                    expected,
+                    "version={version} hops={count}"
+                );
+            };
+            check(&via, count <= 8);
+            via.last_mut().unwrap().1 = 0xbf00; // No branch at the final call site.
+            check(&via, false);
         }
     }
 }

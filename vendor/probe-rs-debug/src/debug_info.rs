@@ -641,23 +641,6 @@ impl DebugInfo {
         )))
     }
 
-    /// Look up the DIE reference for the given attribute, if it exists.
-    pub(crate) fn resolve_die_reference<'debug_info, 'unit_info>(
-        &'debug_info self,
-        attribute: gimli::DwAt,
-        die: &Die,
-        unit_info: &'unit_info UnitInfo,
-    ) -> Option<Die<'debug_info, 'debug_info>>
-    where
-        'unit_info: 'debug_info,
-    {
-        let attr = die.attr(attribute).ok().flatten()?;
-
-        self.resolve_die_reference_with_unit(&attr, unit_info)
-            .ok()
-            .map(|(_, die)| die)
-    }
-
     /// The program binary's (and core's) endianness.
     pub fn endianness(&self) -> RunTimeEndian {
         self.endianness

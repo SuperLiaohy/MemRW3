@@ -1,4 +1,4 @@
-use gimli::{RunTimeEndian, UnitOffset};
+use gimli::UnitOffset;
 use std::ops::Range;
 
 use crate::{MemoryInterface, stack_frame::StackFrameInfo};
@@ -18,17 +18,9 @@ pub(crate) struct FunctionDie<'data> {
     pub(crate) unit_info: &'data UnitInfo,
     /// The DIE (Debugging Information Entry) for the function.
     pub(crate) function_die: Die<'data, 'data>,
-    /// The optional specification DIE for the function, if it has one.
-    /// - For regular functions, this applies to the `function_die`.
-    /// - For inlined functions, this applies to the `abstract_die`.
-    ///
-    /// The specification DIE will contain separately declared attributes,
-    /// e.g. for the function name.
-    /// See DWARF spec, 2.13.2.
-    pub(crate) specification_die: Option<Die<'data, 'data>>,
-    /// Only present for inlined functions, where this is a reference
-    /// to the declaration of the function.
-    pub(crate) abstract_die: Option<Die<'data, 'data>>,
+    /// Attribute sources for out-of-line definitions, inline instances and
+    /// optimizer clones. Indexed attributes belong to the unit that defined them.
+    inherited: Vec<(&'data UnitInfo, Die<'data, 'data>)>,
     /// The address ranges for which this function is valid.
     pub(crate) ranges: Vec<Range<u64>>,
 }
@@ -44,16 +36,13 @@ impl<'a> FunctionDie<'a> {
         debug_info: &'a DebugInfo,
         address: u64,
     ) -> Result<Option<Self>, DebugError> {
-        let is_inlined_function = match function_die.tag() {
-            gimli::DW_TAG_subprogram => false,
-            gimli::DW_TAG_inlined_subroutine => true,
-            _ => {
-                // We only need DIEs for functions, so we can ignore all other DIEs.
-                return Ok(None);
-            }
-        };
+        if !matches!(
+            function_die.tag(),
+            gimli::DW_TAG_subprogram | gimli::DW_TAG_inlined_subroutine
+        ) {
+            return Ok(None);
+        }
 
-        //Validate the function DIE ranges, and confirm this DIE applies to the requested address.
         let mut gimli_ranges = debug_info
             .dwarf
             .die_ranges(&unit_info.unit, &function_die)?;
@@ -70,38 +59,47 @@ impl<'a> FunctionDie<'a> {
             return Ok(None);
         }
 
-        let specification_die;
-
-        // For inlined functions, we also need to find the abstract origin.
-        let abstract_die = if is_inlined_function {
-            let Some(abstract_die) = debug_info.resolve_die_reference(
-                gimli::DW_AT_abstract_origin,
-                &function_die,
-                unit_info,
-            ) else {
-                tracing::debug!("No abstract origin found for inlined function");
-                return Ok(None);
+        // Follow only descriptive attributes. Locations and PC ranges must
+        // always come from the concrete instance, even for GCC IPA clones.
+        const MAX_SOURCES: usize = 8;
+        let mut inherited: Vec<(&UnitInfo, Die<'_, '_>)> = Vec::new();
+        for index in 0..MAX_SOURCES {
+            let (unit, die) = if index == 0 {
+                (unit_info, function_die.clone())
+            } else if let Some(source) = inherited.get(index - 1) {
+                source.clone()
+            } else {
+                break;
             };
-            specification_die = debug_info.resolve_die_reference(
-                gimli::DW_AT_specification,
-                &abstract_die,
-                unit_info,
-            );
-            Some(abstract_die)
-        } else {
-            specification_die = debug_info.resolve_die_reference(
-                gimli::DW_AT_specification,
-                &function_die,
-                unit_info,
-            );
-            None
-        };
-
+            for attr_name in [gimli::DW_AT_abstract_origin, gimli::DW_AT_specification] {
+                let Some(attr) = die.attr(attr_name)? else {
+                    continue;
+                };
+                let Ok((owner, source)) = debug_info.resolve_die_reference_with_unit(&attr, unit)
+                else {
+                    continue;
+                };
+                if source.tag() != gimli::DW_TAG_subprogram
+                    || (std::ptr::eq(owner, unit_info) && source.offset() == function_die.offset())
+                    || inherited
+                        .iter()
+                        .any(|(u, d)| std::ptr::eq(*u, owner) && d.offset() == source.offset())
+                {
+                    continue;
+                }
+                inherited.push((owner, source));
+                if inherited.len() == MAX_SOURCES {
+                    break;
+                }
+            }
+            if inherited.len() == MAX_SOURCES {
+                break;
+            }
+        }
         Ok(Some(Self {
             unit_info,
             function_die,
-            specification_die,
-            abstract_die,
+            inherited,
             ranges: die_ranges,
         }))
     }
@@ -127,18 +125,18 @@ impl<'a> FunctionDie<'a> {
 
     /// Returns whether this is an inlined function DIE reference.
     pub(crate) fn is_inline(&self) -> bool {
-        self.abstract_die.is_some()
+        self.function_die.tag() == gimli::DW_TAG_inlined_subroutine
     }
 
     /// Returns the function name described by the die.
     pub(crate) fn function_name(&self, debug_info: &super::DebugInfo) -> Option<String> {
-        let Some(fn_name_attr) = self.attribute(debug_info, gimli::DW_AT_name) else {
+        let Some((owner, fn_name_attr)) = self.attribute(gimli::DW_AT_name) else {
             tracing::debug!("DW_AT_name attribute not found, unable to retrieve function name");
             return None;
         };
         match debug_info
             .dwarf
-            .attr_string(&self.unit_info.unit, fn_name_attr.value())
+            .attr_string(&owner.unit, fn_name_attr.value())
         {
             Ok(fn_name_raw) => {
                 let function_name = String::from_utf8_lossy(&fn_name_raw);
@@ -166,19 +164,19 @@ impl<'a> FunctionDie<'a> {
             return None;
         }
 
-        let file_name_attr = self.attribute(debug_info, gimli::DW_AT_call_file)?;
+        let (owner, file_name_attr) = self.attribute(gimli::DW_AT_call_file)?;
 
-        let path = extract_file(debug_info, &self.unit_info.unit, file_name_attr.value())?;
+        let path = extract_file(debug_info, &owner.unit, file_name_attr.value())?;
         let line = self
-            .attribute(debug_info, gimli::DW_AT_call_line)
-            .and_then(|line| line.udata_value());
+            .attribute(gimli::DW_AT_call_line)
+            .and_then(|(_, line)| line.udata_value());
 
-        let column =
-            self.attribute(debug_info, gimli::DW_AT_call_column)
-                .map(|column| match column.udata_value() {
-                    None => ColumnType::LeftEdge,
-                    Some(c) => ColumnType::Column(c),
-                });
+        let column = self.attribute(gimli::DW_AT_call_column).map(|(_, column)| {
+            match column.udata_value() {
+                None => ColumnType::LeftEdge,
+                Some(c) => ColumnType::Column(c),
+            }
+        });
 
         let address = self.low_pc();
 
@@ -190,36 +188,13 @@ impl<'a> FunctionDie<'a> {
         })
     }
 
-    /// Resolve an attribute by looking through both the specification and die, or abstract specification and die, entries.
     pub(crate) fn attribute(
         &self,
-        debug_info: &super::DebugInfo,
-        attribute_name: gimli::DwAt,
-    ) -> Option<debug_info::GimliAttribute> {
-        let attribute =
-            collapsed_attribute(&self.function_die, &self.specification_die, attribute_name);
-
-        if attribute.is_some() {
-            return attribute;
-        }
-
-        // For inlined function, the *abstract instance* has to be checked if we cannot find the
-        // attribute on the *concrete instance*. The abstract instance my also be a reference to a specification.
-        if let Some(abstract_die) = &self.abstract_die {
-            let inlined_specification_die = debug_info.resolve_die_reference(
-                gimli::DW_AT_specification,
-                abstract_die,
-                self.unit_info,
-            );
-            let inline_attribute =
-                collapsed_attribute(abstract_die, &inlined_specification_die, attribute_name);
-
-            if inline_attribute.is_some() {
-                return inline_attribute;
-            }
-        }
-
-        None
+        name: gimli::DwAt,
+    ) -> Option<(&'a UnitInfo, debug_info::GimliAttribute)> {
+        std::iter::once((self.unit_info, &self.function_die))
+            .chain(self.inherited.iter().map(|(unit, die)| (*unit, die)))
+            .find_map(|(unit, die)| Some((unit, die.attr(name).ok()??)))
     }
 
     /// Try to retrieve the frame base for this function
@@ -244,34 +219,12 @@ impl<'a> FunctionDie<'a> {
         }
     }
 
-    pub(crate) fn parent_offset(&self) -> Option<UnitOffset> {
-        self.unit_info.parent_offset(self.spec_offset())
+    pub(crate) fn parent_offset(&self) -> Option<(&'a UnitInfo, UnitOffset)> {
+        let (unit, die) = self
+            .inherited
+            .last()
+            .map(|(unit, die)| (*unit, die))
+            .unwrap_or((self.unit_info, &self.function_die));
+        Some((unit, unit.parent_offset(die.offset())?))
     }
-
-    pub(crate) fn spec_offset(&self) -> UnitOffset {
-        self.specification_die
-            .as_ref()
-            .map(|d| d.offset())
-            .unwrap_or(self.function_die.offset())
-    }
-}
-
-// Try to retrieve the attribute from the specification or the function DIE.
-fn collapsed_attribute(
-    function_die: &Die,
-    specification_die: &Option<Die>,
-    attribute_name: gimli::DwAt,
-) -> Option<gimli::Attribute<gimli::EndianReader<RunTimeEndian, std::rc::Rc<[u8]>>>> {
-    specification_die
-        .as_ref()
-        .and_then(|specification_die| {
-            specification_die
-                .attr(attribute_name)
-                .map_or(None, |attribute| attribute)
-        })
-        .or_else(|| {
-            function_die
-                .attr(attribute_name)
-                .map_or(None, |attribute| attribute)
-        })
 }
