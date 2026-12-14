@@ -3,8 +3,6 @@
 mod chart_plugin;
 #[path = "debug_plugin/mod.rs"]
 mod debug_plugin;
-#[path = "statistics_plugin/mod.rs"]
-mod statistics_plugin;
 #[path = "table_plugin/mod.rs"]
 mod table_plugin;
 
@@ -22,7 +20,6 @@ pub fn registry() -> PluginRegistry {
         registers: true,
         ..Default::default()
     });
-    plugins.register::<statistics_plugin::StatisticsPlugin>(Grants::default());
     plugins.debug::<debug_plugin::DebugPluginState>();
     plugins
 }

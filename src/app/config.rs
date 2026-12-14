@@ -140,6 +140,8 @@ fn stage_config_v2(
         }
     }
 
+    // Unknown plugins must not leave stale watches that block symbol resolution.
+    new_pool.remove_unbound();
     Ok((new_pool, skipped_plugins))
 }
 
@@ -382,6 +384,53 @@ mod tests {
         assert_eq!(restored_var.name, "motor.speed");
         assert_eq!(restored_var.stream_readers(), 1);
         assert_eq!(restored_var.latest_readers(), 1);
+    }
+
+    #[test]
+    fn skipped_plugin_watches_do_not_block_restore_or_shift_saved_indices() {
+        let mut pool = VariablePool::default();
+        pool.add(&VariableSpec {
+            name: "removed".into(),
+            address: 0x2000_0000,
+            scalar_type: ScalarType::U32,
+            size: 4,
+        });
+        let mut plugins = registry().instantiate().unwrap();
+        plugins
+            .by_id("chart")
+            .unwrap()
+            .quick_add_scalar(
+                VariableCandidate {
+                    label: "live".into(),
+                    name: "live".into(),
+                    address: 0x2000_0004,
+                    ext_type: ScalarType::U32,
+                    size: 4,
+                    children: vec![],
+                },
+                &mut Bindings::new(&mut pool),
+            )
+            .unwrap();
+        let mut saved = build_config_v2(
+            String::new(),
+            &ProbeSettings::default(),
+            McpSettings::default(),
+            &pool,
+            &plugins,
+            Lang::En,
+        );
+        assert_eq!(saved.plugins.len(), 3);
+        saved.plugins.push(super::SavedPluginConfig {
+            plugin_id: "removed_plugin".into(),
+            payload: serde_json::json!({"pool_indices":[0,1]}),
+        });
+        let mut restored = registry().instantiate().unwrap();
+        let (pool, skipped) = stage_config_v2(&saved, &mut restored).unwrap();
+        assert_eq!(skipped, ["removed_plugin"]);
+        assert_eq!(pool.iter().count(), 1);
+        let live = pool.get(pool.id_at_index(0).unwrap()).unwrap();
+        assert_eq!(live.name, "live");
+        assert_eq!(live.stream_readers(), 1);
     }
 
     #[test]

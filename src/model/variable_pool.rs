@@ -328,6 +328,19 @@ impl VariablePool {
         id
     }
 
+    /// Called only after all plugins have restored their bindings by saved index.
+    pub fn remove_unbound(&mut self) {
+        let unused: Vec<_> = self
+            .variables
+            .iter()
+            .filter(|v| v.bindings.is_empty())
+            .map(|v| v.id)
+            .collect();
+        for id in unused {
+            self.remove(id);
+        }
+    }
+
     pub fn remove(&mut self, id: usize) {
         if let Some(&idx) = self.id_index.get(&id) {
             for binding in &self.variables[idx].bindings {

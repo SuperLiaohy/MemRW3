@@ -31,9 +31,6 @@
         <mxCell id="n_table" parent="c_loop" style="rounded=1;arcSize=18;fillColor=light-dark(#EEF4FF, #171C25);strokeColor=light-dark(#9DB8F2, #3B5284);strokeWidth=1.2;fontSize=12;fontColor=light-dark(#1B1F24, #CFD3D7);whiteSpace=wrap;html=1;" value="&lt;b&gt;TablePlugin&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:10px&quot;&gt;变量读写 / CMSIS-SVD&lt;/font&gt;" vertex="1">
           <mxGeometry height="48" width="140" x="355" y="384" as="geometry" />
         </mxCell>
-        <mxCell id="n_more" parent="c_loop" style="rounded=1;arcSize=18;fillColor=light-dark(#EEF4FF, #171C25);strokeColor=light-dark(#9DB8F2, #3B5284);strokeWidth=1.2;fontSize=12;fontColor=light-dark(#1B1F24, #CFD3D7);dashed=1;dashPattern=4 3;whiteSpace=wrap;html=1;" value="&lt;b&gt;StatisticsPlugin&lt;/b&gt;&lt;br&gt;最小值 / 最大值 / 均值" vertex="1">
-          <mxGeometry height="42" width="140" x="355" y="448" as="geometry" />
-        </mxCell>
         <mxCell id="n_update" parent="c_loop" style="ellipse;fillColor=light-dark(#E0F2FE, #102534);strokeColor=light-dark(#7DD3FC, #0369A1);strokeWidth=1.4;fontSize=12;fontColor=light-dark(#0C4A6E, #BAE6FD);whiteSpace=wrap;html=1;" value="&lt;b&gt;UpdateHandler&lt;/b&gt;&lt;br&gt;每帧排空一次&lt;br&gt;按订阅借出切片" vertex="1">
           <mxGeometry height="80" width="134" x="578" y="368" as="geometry" />
         </mxCell>
@@ -171,14 +168,6 @@
             </Array>
           </mxGeometry>
         </mxCell>
-        <mxCell id="e_pool_more" edge="1" parent="1" source="n_more" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=light-dark(#3B82F6, #60A5FA);strokeWidth=1.3;startArrow=blockThin;startFill=1;startSize=6;endArrow=blockThin;endFill=1;endSize=6;fontSize=10;fontColor=light-dark(#1D4ED8, #93C5FD);labelBackgroundColor=light-dark(#FFFFFF, #14171D);exitX=0;exitY=0.5;entryX=0;entryY=0.52;html=1;" target="n_pool" value="分发 / Action">
-          <mxGeometry relative="1" as="geometry">
-            <Array as="points">
-              <mxPoint x="407" y="727" />
-              <mxPoint x="407" y="502" />
-            </Array>
-          </mxGeometry>
-        </mxCell>
         <mxCell id="e_pool_vtree" edge="1" parent="1" source="n_pool" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=light-dark(#64748B, #94A3B8);strokeWidth=1.3;endArrow=blockThin;endFill=1;endSize=7;fontSize=10;fontColor=light-dark(#475569, #CBD5E1);labelBackgroundColor=light-dark(#FFFFFF, #14171D);exitX=1;exitY=0.50;entryX=0.5;entryY=0;html=1;" target="n_vtree" value="打开变量树 / 选参">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
@@ -202,14 +191,6 @@
         </mxCell>
         <mxCell id="e_upd_table" edge="1" parent="1" source="n_update" style="edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;dashPattern=4 3;strokeColor=light-dark(#059669, #34D399);strokeWidth=1.4;endArrow=blockThin;endFill=1;endSize=7;fontSize=10;fontColor=light-dark(#065F46, #6EE7B7);labelBackgroundColor=light-dark(#FFFFFF, #14171D);exitX=0;exitY=0.5;entryX=1;entryY=0.5;html=1;" target="n_table" value="Latest / SVD">
           <mxGeometry relative="1" as="geometry" />
-        </mxCell>
-        <mxCell id="e_upd_more" edge="1" parent="1" source="n_update" style="edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;dashPattern=4 3;strokeColor=light-dark(#059669, #34D399);strokeWidth=1.4;endArrow=blockThin;endFill=1;endSize=7;fontSize=10;fontColor=light-dark(#065F46, #6EE7B7);labelBackgroundColor=light-dark(#FFFFFF, #14171D);exitX=0.14;exitY=0.84;entryX=1;entryY=0.5;html=1;" target="n_more" value="Stream">
-          <mxGeometry relative="1" as="geometry">
-            <Array as="points">
-              <mxPoint x="642" y="693" />
-              <mxPoint x="642" y="727" />
-            </Array>
-          </mxGeometry>
         </mxCell>
         <mxCell id="e_pool_upd" edge="1" parent="1" source="n_pool" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=light-dark(#64748B, #94A3B8);strokeWidth=1.3;endArrow=blockThin;endFill=1;endSize=7;fontSize=10;fontColor=light-dark(#475569, #CBD5E1);labelBackgroundColor=light-dark(#FFFFFF, #14171D);entryX=0.23;entryY=0.06;html=1;exitX=0.67273;exitY=1;exitDx=0;exitDy=0;" target="n_update" value="订阅与清空水位">
           <mxGeometry relative="1" as="geometry" />
@@ -466,42 +447,33 @@
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
         <mxCell id="dbg" parent="1" style="rounded=1;arcSize=10;strokeWidth=1.2;fillColor=#FEEDEB;strokeColor=#DE8C85;fontColor=#882B27;fontSize=11;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;① Debug&lt;/b&gt;&lt;br&gt;DebugSink&lt;br&gt;调试快照与命令反馈" vertex="1">
-          <mxGeometry height="66" width="176" x="24" y="258" as="geometry" />
+          <mxGeometry height="66" width="240" x="24" y="258" as="geometry" />
         </mxCell>
-        <mxCell id="port_edge_4" edge="1" parent="1" source="api" style="edgeStyle=orthogonalEdgeStyle;exitX=0.11702127659574468;exitY=1;entryX=0.5;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=1;html=1;" target="dbg" value="单播">
+        <mxCell id="port_edge_4" edge="1" parent="1" source="api" style="edgeStyle=orthogonalEdgeStyle;exitX=0.1595744680851064;exitY=1;entryX=0.5;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=1;html=1;" target="dbg" value="单播">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
         <mxCell id="tbl" parent="1" style="rounded=1;arcSize=10;strokeWidth=1.2;fillColor=#E8F7F0;strokeColor=#67BD98;fontColor=#105A40;fontSize=11;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;② Table&lt;/b&gt;&lt;br&gt;LatestSink / RegisterSink&lt;br&gt;周期采样与寄存器批读" vertex="1">
-          <mxGeometry height="66" width="176" x="216" y="258" as="geometry" />
+          <mxGeometry height="66" width="240" x="280" y="258" as="geometry" />
         </mxCell>
-        <mxCell id="port_edge_5" edge="1" parent="1" source="api" style="edgeStyle=orthogonalEdgeStyle;exitX=0.3723404255319149;exitY=1;entryX=0.5;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=1;html=1;" target="tbl" value="最新值">
+        <mxCell id="port_edge_5" edge="1" parent="1" source="api" style="edgeStyle=orthogonalEdgeStyle;exitX=0.5;exitY=1;entryX=0.5;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=1;html=1;" target="tbl" value="最新值">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
         <mxCell id="cht" parent="1" style="rounded=1;arcSize=10;strokeWidth=1.2;fillColor=#E8F7F0;strokeColor=#67BD98;fontColor=#105A40;fontSize=11;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;② Chart&lt;/b&gt;&lt;br&gt;StreamSink&lt;br&gt;时域曲线、FFT、CSV" vertex="1">
-          <mxGeometry height="66" width="176" x="408" y="258" as="geometry" />
+          <mxGeometry height="66" width="240" x="536" y="258" as="geometry" />
         </mxCell>
-        <mxCell id="port_edge_6" edge="1" parent="1" source="api" style="edgeStyle=orthogonalEdgeStyle;exitX=0.6276595744680851;exitY=1;entryX=0.5;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=1;html=1;" target="cht" value="帧切片">
-          <mxGeometry relative="1" as="geometry" />
-        </mxCell>
-        <mxCell id="stat" parent="1" style="rounded=1;arcSize=10;strokeWidth=1.2;fillColor=#E8F7F0;strokeColor=#67BD98;fontColor=#105A40;fontSize=11;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;② Statistics&lt;/b&gt;&lt;br&gt;StreamSink&lt;br&gt;最小值、最大值、均值" vertex="1">
-          <mxGeometry height="66" width="176" x="600" y="258" as="geometry" />
-        </mxCell>
-        <mxCell id="port_edge_7" edge="1" parent="1" source="api" style="edgeStyle=orthogonalEdgeStyle;exitX=0.8829787234042553;exitY=1;entryX=0.5;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=1;html=1;" target="stat" value="同一帧">
+        <mxCell id="port_edge_6" edge="1" parent="1" source="api" style="edgeStyle=orthogonalEdgeStyle;exitX=0.8404255319148937;exitY=1;entryX=0.5;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=1;html=1;" target="cht" value="帧切片">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
         <mxCell id="ports" parent="1" style="rounded=1;arcSize=10;strokeWidth=1.2;fillColor=#FFF5DB;strokeColor=#E4B051;fontColor=#72440A;fontSize=11;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;宿主授予的接口　/　PluginAction 携带实例身份，按领域投递&lt;/b&gt;&lt;br&gt;UiPort　·　BindingPort　·　WritePort　·　RegisterPort　·　ProgramPort　·　DebugPort" vertex="1">
           <mxGeometry height="54" width="752" x="24" y="365" as="geometry" />
         </mxCell>
-        <mxCell id="port_edge_8" edge="1" parent="1" source="dbg" style="edgeStyle=orthogonalEdgeStyle;exitX=0.5;exitY=1;entryX=0.11702127659574468;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=0;html=1;" target="ports" value="调试席位">
+        <mxCell id="port_edge_8" edge="1" parent="1" source="dbg" style="edgeStyle=orthogonalEdgeStyle;exitX=0.5;exitY=1;entryX=0.1595744680851064;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=0;html=1;" target="ports" value="调试席位">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
-        <mxCell id="port_edge_9" edge="1" parent="1" source="tbl" style="edgeStyle=orthogonalEdgeStyle;exitX=0.5;exitY=1;entryX=0.3723404255319149;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=0;html=1;" target="ports" value="授权读写">
+        <mxCell id="port_edge_9" edge="1" parent="1" source="tbl" style="edgeStyle=orthogonalEdgeStyle;exitX=0.5;exitY=1;entryX=0.5;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=0;html=1;" target="ports" value="授权读写">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
-        <mxCell id="port_edge_10" edge="1" parent="1" source="cht" style="edgeStyle=orthogonalEdgeStyle;exitX=0.5;exitY=1;entryX=0.6276595744680851;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=0;html=1;" target="ports" value="本实例绑定">
-          <mxGeometry relative="1" as="geometry" />
-        </mxCell>
-        <mxCell id="port_edge_11" edge="1" parent="1" source="stat" style="edgeStyle=orthogonalEdgeStyle;exitX=0.5;exitY=1;entryX=0.8829787234042553;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=0;html=1;" target="ports" value="只读订阅">
+        <mxCell id="port_edge_10" edge="1" parent="1" source="cht" style="edgeStyle=orthogonalEdgeStyle;exitX=0.5;exitY=1;entryX=0.8404255319148937;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=0;html=1;" target="ports" value="本实例绑定">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
         <mxCell id="svc" parent="1" style="rounded=1;arcSize=10;strokeWidth=1.2;fillColor=#FEEDEB;strokeColor=#DE8C85;fontColor=#882B27;fontSize=11;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;SessionService&lt;/b&gt;&lt;br&gt;权限与事务号校验&lt;br&gt;过期回执不解锁新会话" vertex="1">
@@ -522,7 +494,7 @@
         <mxCell id="port_edge_14" edge="1" parent="1" source="ports" style="edgeStyle=orthogonalEdgeStyle;exitX=0.8550531914893617;exitY=1;entryX=0.5;entryY=0;endArrow=blockThin;strokeWidth=1.2;strokeColor=#597797;fontColor=#385576;labelBackgroundColor=#FFFFFF;fontSize=10;dashed=0;html=1;" target="updates" value="清空水位">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
-        <mxCell id="acceptance" parent="1" style="rounded=1;arcSize=10;strokeWidth=1.2;fillColor=#182D48;strokeColor=#182D48;fontColor=#FFFFFF;fontSize=11;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;验收　/　新增统计面板只需实现插件并注册一次，现有面板、配置框架、调度器和 Worker 无需修改&lt;/b&gt;" vertex="1">
+        <mxCell id="acceptance" parent="1" style="rounded=1;arcSize=10;strokeWidth=1.2;fillColor=#182D48;strokeColor=#182D48;fontColor=#FFFFFF;fontSize=11;spacing=4;whiteSpace=wrap;html=1;" value="&lt;b&gt;接入新面板　/　实现所需接口并在 builtins.rs 注册，宿主按能力分发数据并校验操作权限&lt;/b&gt;" vertex="1">
           <mxGeometry height="40" width="752" x="24" y="539" as="geometry" />
         </mxCell>
       </root>

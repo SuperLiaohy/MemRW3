@@ -87,7 +87,6 @@ src/
     ├── builtins.rs            # 内置插件工厂和授权
     ├── host.rs                # 唯一实例、能力发现、回调与身份
     ├── host/                  # 绑定、帧分发和集成验收
-    ├── statistics_plugin/     # 实时统计与共享订阅验收
     ├── dock.rs                # 停靠/独立窗口与插件暂停控制
     ├── native_dialog.rs       # RAII DialogParentGuard 原生对话框父窗口绑定
     ├── theme.rs               # 语义 Palette 与按需启停的 Linux 系统主题监听
@@ -140,13 +139,12 @@ ui.label(tr!("已采集 {} 个变量", "Collected {} variables", count));
 宿主分别记录插件暂停状态和每条绑定的选中状态。每批动作结束时，`flush_bindings` 只启用已选中且所属插件未暂停的绑定。`on_enabled_changed` 负责插件本地收尾，新增插件无需遍历绑定来暂停和恢复采集。
 
 - Chart 暂停时封口 CSV。后台线程独占新建文件、写入和刷盘。队列满时停止接收并告警，已接收的数据继续写入。每次录制独立跟踪关闭结果。
-- Statistics 按变量在线计算有限样本的数量、最小值、最大值和均值，与 Chart 共享采集和帧。暂停保留统计值，清空和移除仅影响本面板。
 - Table 暂停时清理在途请求并暂停 SVD 轮询，恢复时沿用原勾选状态。
 - Debug 暂停时停止调试轮询并清理断点。MCU 自身的暂停和继续是独立操作。
 
 ### 增加一个插件
 
-按照 [Statistics](src/ui/statistics_plugin/mod.rs) 的做法实现公共接口及需要的可选能力，在 `builtins.rs` 引入模块并注册。已有能力的消费者无需改动 Dock、变量树、配置框架、Service 或 Worker。插件通过 `RestoreBindings` 访问临时配置，不能获得活动变量池。插件按编译期注册、运行时能力发现的方式加载。可运行 `cargo test --release statistics_plugin` 和 `cargo test --release --test module_boundaries` 验证接入。
+以 [Chart](src/ui/chart_plugin/mod.rs) 的流式订阅或 [Table](src/ui/table_plugin/mod.rs) 的周期订阅为例，实现所需接口并在 `builtins.rs` 注册和授权。宿主在运行时发现能力。插件通过 `RestoreBindings` 访问临时配置，不能获得活动变量池。所有插件按原始索引恢复完毕后，宿主移除没有任何绑定的变量，避免已删除的插件阻塞地址追踪。运行 `cargo test --release --test module_boundaries` 检查层次依赖。
 
 ## 程序映像生命周期
 
@@ -234,7 +232,7 @@ enum TargetState {
 
 | 功能 | MCU Running/Sleeping | MCU Halted |
 |---|---|---|
-| Chart 与 Statistics | 高频 Stream | 停止并保留最后画面 |
+| Chart | 高频 Stream | 停止并保留最后画面 |
 | Table 左侧 | 周期到期时读取或复用同轮全速值 | 采集意图有效时约 1 Hz Latest |
 | Table 写入 | 插入采集轮次之间 | 立即排队执行 |
 | SVD | 原频率调度 | 原频率调度 |
@@ -248,7 +246,7 @@ enum TargetState {
 
 | 消费者 | 需求 | 交付方式 |
 | --- | --- | --- |
-| Chart 与 Statistics | `FullSpeed` | `Stream`，同一变量的所有消费者共享一条有界队列 |
+| Chart | `FullSpeed` | `Stream`，同一变量的所有消费者共享一条有界队列 |
 | Table 左侧 | `Periodic(hz)`，默认 10 Hz，可设 1–60 Hz | `Latest`，每个绑定独立保存最近样本、版本和单调时钟采样时间 |
 
 `VariablePool` 按名称、地址、类型和大小复用变量。启用中的需求取最高档，全速优先，其次取最高周期频率。暂停、禁用、移除或改变频率后重新计算。无有效需求的变量不进入采集计划。每个绑定保留原请求，降档无需插件互相查询。仅在存在启用的 Stream 绑定时分配历史队列，最后一个 Stream 绑定停用时解除队列关联，防止旧计划的在途样本进入新曲线。
@@ -327,7 +325,7 @@ DebugSnapshot
 
 局部变量不会进入 `VariablePool`。它们可能位于寄存器、CFA 相对内存、常量或
 碎片位置，仅对当前 `stop_id` 有效。复合变量首次只展开有限深度，用户展开节点
-时再发送 `ExpandVariable`。匿名结构体和联合体成员保留独立引用，自动展开时只计算具名层级，实际遍历上限为 32 层。父节点无有效位置时，仍可独立判断子项的可用性。
+时再发送 `ExpandVariable`。匿名聚合、基类、数组坐标及其记录元素保留独立引用，不额外消耗具名层级。指针和普通具名字段仍消耗深度预算。物理遍历上限为 32 层，缓存达到 4096 项时不再启动下一次自动展开。MCP 按完整快照中的实际父子关系计算 `has_children`。父节点无有效位置时，仍可独立判断子项的可用性。
 
 GUI 只允许写入已成功求值、非只读且具有内存地址的标量或位域。UI 同时发送 `stop_id`、帧索引和变量引用。Worker 拒绝过期请求及 Agent 快照写入，提交前复用展示时的可写性检查。C++ 使用 `encode_cpp_scalar_write` 编码，其他语言通过 `Variable::update_value` 写入。写入后刷新变量缓存。
 
@@ -379,7 +377,6 @@ Debug 工作区底部拆分为局部变量和 CPU 寄存器两个可调整面板
 
 配置文件采用 **Config Schema v2**（`schema_version: 2`），包含 Probe 设置、MCP 端口与令牌、ELF 路径、界面语言、作者态 `VariablePool` 变量表以及各插件 payload：
 
-- Statistics 用 `pool_indices` 记录订阅顺序，只持久化变量选择。
 - Chart 与 Table 的变量绑定通过 `pool_index` 指向顶层 `variables` 数组。Table 叶节点通过必填的 `sample_hz` 保存实际请求的采集频率。
 - Table 的 SVD 配置采用稀疏持久化（仅保存勾选或非默认频率的寄存器），并在加载时延迟至事务提交后才启动后台解析线程。
 - Debug payload 保存逻辑断点、多前缀源码路径映射规则、工作区布局、启动模式与 `DebugSettings`。
