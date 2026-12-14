@@ -30,7 +30,8 @@ fn build_model_from_unit(mut unit: DwarfUnit) -> DwarfModel {
     )
     .expect("load synthetic DWARF");
 
-    collect_model(&dwarf).expect("extract synthetic DwarfModel")
+    collect_model(&dwarf, &super::storage::Storage::synthetic_ram())
+        .expect("extract synthetic DwarfModel")
 }
 
 fn default_encoding() -> Encoding {
@@ -45,6 +46,56 @@ fn addr_expr(addr: u64) -> WriteAttr {
     let mut expr = WriteExpr::new();
     expr.op_addr(Address::Constant(addr));
     WriteAttr::Exprloc(expr)
+}
+
+#[test]
+fn only_live_arrays_with_verified_layouts_can_produce_element_addresses() {
+    let mut unit = DwarfUnit::new(default_encoding());
+    let u = &mut unit.unit;
+    let root = u.root();
+    u.get_mut(root)
+        .set(gimli::DW_AT_name, WriteAttr::String(b"layout.c".to_vec()));
+    let scalar = u.add(root, gimli::DW_TAG_base_type);
+    u.get_mut(scalar).set(
+        gimli::DW_AT_encoding,
+        WriteAttr::Encoding(gimli::DW_ATE_signed),
+    );
+    u.get_mut(scalar)
+        .set(gimli::DW_AT_byte_size, WriteAttr::Data1(2));
+    for (name, base, row_stride) in [
+        ("discarded", 0, 6),
+        ("tombstone", 0xffff_ffff, 6),
+        ("crosses_end", 0x2001_fff6, 6),
+        ("outside", 0x1000_0000, 6),
+        ("overlap", 0x2000_0030, 4),
+        ("live", 0x2000_0040, 8),
+    ] {
+        let ty = u.add(root, gimli::DW_TAG_array_type);
+        u.get_mut(ty)
+            .set(gimli::DW_AT_type, WriteAttr::UnitRef(scalar));
+        let row = u.add(ty, gimli::DW_TAG_subrange_type);
+        u.get_mut(row).set(gimli::DW_AT_count, WriteAttr::Udata(2));
+        u.get_mut(row)
+            .set(gimli::DW_AT_byte_stride, WriteAttr::Udata(row_stride));
+        let col = u.add(ty, gimli::DW_TAG_subrange_type);
+        u.get_mut(col).set(gimli::DW_AT_count, WriteAttr::Udata(3));
+        let var = u.add(root, gimli::DW_TAG_variable);
+        u.get_mut(var).set(
+            gimli::DW_AT_name,
+            WriteAttr::String(name.as_bytes().to_vec()),
+        );
+        u.get_mut(var)
+            .set(gimli::DW_AT_type, WriteAttr::UnitRef(ty));
+        u.get_mut(var).set(gimli::DW_AT_location, addr_expr(base));
+    }
+    let model = build_model_from_unit(unit);
+    let lookup = |path: &str| model.trace_exact(&SymbolPath::parse(path).unwrap());
+    for name in ["discarded", "tombstone", "crosses_end", "outside"] {
+        assert!(lookup(name).is_empty(), "{name}");
+        assert!(lookup(&format!("{name}[1][2]")).is_empty());
+    }
+    assert!(lookup("overlap[1][2]").is_empty());
+    assert_eq!(lookup("live[1][2]")[0].address, 0x2000_004c);
 }
 
 #[test]
@@ -99,8 +150,10 @@ fn anonymous_aggregates_promote_offsets_without_hiding_ambiguity() {
         member(union, inner, "", 0);
         member(inner, scalar, "lo", 0);
         member(inner, scalar, "hi", 2);
+        member(inner, scalar, "past_inner", 7);
         member(inner, scalar, "duplicate", 4);
         member(outer, scalar, "duplicate", 20);
+        member(outer, scalar, "past_end", 23);
         member(inner, outer, "", 0); // malformed recursive aggregate
         let flags = member(inner, scalar, "flags", 6);
         u.get_mut(flags)
@@ -127,6 +180,8 @@ fn anonymous_aggregates_promote_offsets_without_hiding_ambiguity() {
             assert_eq!(hits[0].address, 0x20000000 + offset);
         }
         assert_eq!(lookup("state.duplicate").len(), 2);
+        assert!(lookup("state.past_end").is_empty());
+        assert!(lookup("state.past_inner").is_empty());
         let flags = &lookup("state.flags")[0];
         assert!(matches!(
             model.node(flags.node_id).unwrap().kind,

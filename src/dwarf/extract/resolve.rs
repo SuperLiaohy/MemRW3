@@ -134,23 +134,41 @@ fn resolve_type_uncached(
             let next_key = entry
                 .attr_value(gimli::DW_AT_type)?
                 .and_then(|attr| ctx.follow_die_ref(uho, attr));
-            let explicit_stride = entry
-                .attr_value(gimli::DW_AT_byte_stride)?
-                .and_then(attr_value_to_u64);
-
-            // Read subrange children before recursing (borrows `unit` only locally).
-            let mut dims: Vec<Option<u64>> = Vec::new();
+            let mut dims = Vec::new();
+            let mut strides = Vec::new();
+            let mut supported = matches!(
+                entry.attr_value(gimli::DW_AT_ordering)?,
+                None | Some(AttributeValue::Ordering(gimli::DW_ORD_row_major))
+            );
             let mut tree = unit.entries_tree(Some(offset))?;
             let root = tree.root()?;
             let mut children = root.children();
             while let Some(child_node) = children.next()? {
                 let child = child_node.entry();
                 if child.tag() == gimli::DW_TAG_subrange_type {
-                    let count = subrange_count(child)?;
-                    dims.push(count);
+                    if dims.len() >= 32 {
+                        supported = false;
+                        break;
+                    }
+                    dims.push(subrange_count(child)?);
+                    strides.push(array_stride(child)?);
+                } else if matches!(
+                    child.tag(),
+                    gimli::DW_TAG_generic_subrange | gimli::DW_TAG_enumeration_type
+                ) {
+                    supported = false;
                 }
             }
 
+            if let Some(stride) = array_stride(&entry)?
+                && let Some(last) = strides.last_mut()
+            {
+                if last.is_some_and(|value| value != stride) {
+                    supported = false;
+                }
+                *last = Some(stride);
+            }
+            let declared_size = entry.attr_value(gimli::DW_AT_byte_size)?;
             let (elem_opt, cycle_hit) = if let Some(next_key) = next_key {
                 let (inner, hit) = resolve_type_impl(ctx, next_key, resolving, depth + 1)?;
                 (Some(inner), hit)
@@ -166,7 +184,7 @@ fn resolve_type_uncached(
             // Flexible (`T[]`), empty (`T[0]`), or unknown-element arrays never collapse to a scalar.
             let has_unknown_or_zero =
                 dims.is_empty() || dims.iter().any(|d| matches!(d, None | Some(0)));
-            if has_unknown_or_zero || elem_opt.is_none() {
+            if !supported || has_unknown_or_zero || elem_opt.is_none() {
                 let dim_suffix = if dims.is_empty() {
                     "[]".to_owned()
                 } else {
@@ -192,27 +210,26 @@ fn resolve_type_uncached(
             let mut current = elem_opt.unwrap();
             for i in (0..concrete_dims.len()).rev() {
                 let count = concrete_dims[i];
-                let stride = if i + 1 == concrete_dims.len() {
-                    explicit_stride.or(current.size)
-                } else {
-                    current.size
-                };
+                let stride = strides[i].or(current.size);
                 let dim_suffix: String = concrete_dims[i..]
                     .iter()
                     .map(|d| format!("[{d}]"))
                     .collect();
                 let layer_name = format!("{base_name}{dim_suffix}");
-                let Some(stride) = stride.filter(|&s| s > 0) else {
-                    return Ok((
-                        ResolvedType {
-                            name: Some(layer_name),
-                            size: None,
-                            kind: ResolvedKind::UnsizedArray,
-                        },
-                        cycle_hit,
-                    ));
-                };
-                let Some(total_size) = stride.checked_mul(count) else {
+                let checked = stride.and_then(|stride| {
+                    let bytes = current.size?;
+                    if bytes == 0 || stride < bytes {
+                        return None;
+                    }
+                    let total = stride.checked_mul(count)?;
+                    if i == 0
+                        && declared_size.is_some_and(|attr| attr_value_to_u64(attr) != Some(total))
+                    {
+                        return None;
+                    }
+                    Some((stride, total))
+                });
+                let Some((stride, total_size)) = checked else {
                     return Ok((
                         ResolvedType {
                             name: Some(layer_name),
@@ -413,44 +430,38 @@ fn resolve_type_uncached(
     }
 }
 
+/// None means contiguous. An explicitly unsupported stride must fail the
+/// minimum element width check rather than fall back to a guessed address.
+fn array_stride(
+    entry: &gimli::DebuggingInformationEntry<gimli::EndianSlice<gimli::RunTimeEndian>>,
+) -> Result<Option<u64>> {
+    let bytes = entry.attr_value(gimli::DW_AT_byte_stride)?;
+    let bits = entry.attr_value(gimli::DW_AT_bit_stride)?;
+    Ok(match (bytes, bits) {
+        (None, None) => None,
+        (Some(n), None) => Some(attr_value_to_u64(n).unwrap_or(0)),
+        (None, Some(n)) => Some(attr_value_to_u64(n).filter(|v| v % 8 == 0).unwrap_or(0) / 8),
+        _ => Some(0),
+    })
+}
+
 fn subrange_count(
     entry: &gimli::DebuggingInformationEntry<gimli::EndianSlice<gimli::RunTimeEndian>>,
 ) -> Result<Option<u64>> {
+    // Static SymbolPath indices are always zero-based.
+    if let Some(lower) = entry.attr_value(gimli::DW_AT_lower_bound)?
+        && attr_value_to_i64(lower) != Some(0)
+    {
+        return Ok(None);
+    }
     if let Some(attr) = entry.attr_value(gimli::DW_AT_count)? {
-        if let Some(v) = attr_value_to_i64(attr) {
-            return Ok(Some(if v < 0 { 0 } else { v as u64 }));
-        }
         return Ok(attr_value_to_u64(attr));
     }
-
-    let Some(upper_attr) = entry.attr_value(gimli::DW_AT_upper_bound)? else {
-        return Ok(None);
-    };
-    let lower = entry
-        .attr_value(gimli::DW_AT_lower_bound)?
-        .and_then(attr_value_to_i64)
-        .unwrap_or(0);
-
-    if let AttributeValue::Sdata(upper) = upper_attr {
-        if upper < lower {
-            return Ok(Some(0));
-        }
-        let span = (upper as i128) - (lower as i128) + 1;
-        return Ok(u64::try_from(span).ok());
-    }
-
-    let Some(upper) = attr_value_to_u64(upper_attr) else {
-        return Ok(None);
-    };
-    if lower <= 0 {
-        let shift = lower.unsigned_abs();
-        return Ok(upper.checked_add(shift).and_then(|v| v.checked_add(1)));
-    }
-    let lower_u = lower as u64;
-    if upper < lower_u {
-        return Ok(Some(0));
-    }
-    Ok(upper.checked_sub(lower_u).and_then(|v| v.checked_add(1)))
+    Ok(match entry.attr_value(gimli::DW_AT_upper_bound)? {
+        Some(AttributeValue::Sdata(-1)) => Some(0),
+        Some(upper) => attr_value_to_u64(upper).and_then(|n| n.checked_add(1)),
+        None => None,
+    })
 }
 
 pub(super) fn base_type_encoding_to_scalar(encoding: gimli::DwAte, byte_size: u64) -> ScalarType {

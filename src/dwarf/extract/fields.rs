@@ -37,11 +37,16 @@ pub(super) fn attr_value_to_i64(attr: AttributeValue<EndianSlice<RunTimeEndian>>
 /// Extract a static memory address from `DW_AT_location`.
 /// Supports `Exprloc`, DWARF 2/3 `Block`, and single-entry `LocationListsRef`,
 /// allowing `DW_OP_addr` / `DW_OP_addrx` optionally followed by `DW_OP_plus_uconst`.
+pub(super) struct StaticLocation {
+    pub base: u64,
+    pub address: u64,
+}
+
 pub(super) fn location_address(
     dwarf: &Dwarf<EndianSlice<RunTimeEndian>>,
     unit: &Unit<EndianSlice<RunTimeEndian>>,
     entry: &DebuggingInformationEntry<EndianSlice<RunTimeEndian>>,
-) -> Result<Option<u64>> {
+) -> Result<Option<StaticLocation>> {
     let Some(attr) = entry.attr_value(gimli::DW_AT_location)? else {
         return Ok(None);
     };
@@ -69,7 +74,7 @@ fn evaluate_static_location_expr(
     dwarf: &Dwarf<EndianSlice<RunTimeEndian>>,
     unit: &Unit<EndianSlice<RunTimeEndian>>,
     expr: gimli::Expression<EndianSlice<RunTimeEndian>>,
-) -> Result<Option<u64>> {
+) -> Result<Option<StaticLocation>> {
     let mut ops = expr.operations(unit.encoding());
     let Some(first) = ops.next()? else {
         return Ok(None);
@@ -89,12 +94,17 @@ fn evaluate_static_location_expr(
     };
 
     match ops.next()? {
-        None => Ok(Some(base)),
+        None => Ok(Some(StaticLocation {
+            base,
+            address: base,
+        })),
         Some(gimli::Operation::PlusConstant { value }) => {
             if ops.next()?.is_some() {
                 return Ok(None);
             }
-            Ok(base.checked_add(value))
+            Ok(base
+                .checked_add(value)
+                .map(|address| StaticLocation { base, address }))
         }
         Some(_) => Ok(None),
     }
@@ -162,12 +172,20 @@ fn collect_fields_uncached(
     visited: &mut HashSet<DieKey>,
 ) -> Result<Vec<FieldInfo>> {
     // First pass over the immediate DIE children while borrowing `ctx.unit(def_uho)` immutably.
-    let raw_items = {
+    let (raw_items, bytes) = {
         let Some(unit) = ctx.unit(def_uho) else {
             return Ok(Vec::new());
         };
         let mut tree = unit.entries_tree(Some(def_uo))?;
         let root = tree.root()?;
+        let Some(bytes) = root
+            .entry()
+            .attr_value(gimli::DW_AT_byte_size)?
+            .and_then(attr_value_to_u64)
+            .filter(|&size| size > 0)
+        else {
+            return Ok(Vec::new());
+        };
         let container_tag = root.entry().tag();
         let mut items = Vec::new();
         let mut children = root.children();
@@ -222,7 +240,7 @@ fn collect_fields_uncached(
                 _ => {}
             }
         }
-        items
+        (items, bytes)
     };
 
     let mut fields = Vec::new();
@@ -274,6 +292,13 @@ fn collect_fields_uncached(
         else {
             continue;
         };
+        if !aggregate
+            .size
+            .and_then(|size| offset.checked_add(size))
+            .is_some_and(|end| end <= bytes)
+        {
+            continue;
+        }
         let nested = struct_fields(ctx, def_unit_header_offset, def_unit_offset, visited)?;
         // Keep duplicate names visible to exact lookup so ambiguous paths
         // cannot silently select the wrong address.
@@ -295,6 +320,16 @@ fn collect_fields_uncached(
         }
     }
 
+    // Validate at each level, before an anonymous member is promoted into a larger parent.
+    fields.retain(|field| match field.bitfield {
+        Some((offset, width)) => offset
+            .checked_add(width)
+            .is_some_and(|end| end <= bytes.saturating_mul(8)),
+        None => field
+            .offset
+            .checked_add(field.type_ref.size.unwrap_or(0))
+            .is_some_and(|end| end <= bytes),
+    });
     fields.sort_by_key(|field| (field.offset, field.bitfield.map(|(bo, _)| bo).unwrap_or(0)));
     Ok(fields)
 }

@@ -1,6 +1,7 @@
 mod cus;
 mod fields;
 mod resolve;
+mod storage;
 mod variables;
 
 #[cfg(test)]
@@ -268,7 +269,8 @@ pub(crate) fn load_elf_model_from_bytes(data: &[u8]) -> Result<DwarfModel, Strin
         object::Endianness::Big => RunTimeEndian::Big,
     };
     let dwarf = load_dwarf(&object, endian).map_err(|e| format!("加载 DWARF 失败: {e}"))?;
-    collect_model(&dwarf).map_err(|e| format!("解析 DWARF 数据失败: {e}"))
+    collect_model(&dwarf, &storage::Storage::from_elf(&object))
+        .map_err(|e| format!("解析 DWARF 数据失败: {e}"))
 }
 
 pub type SourceLineRecord = crate::model::ExecutableLineView;
