@@ -5,6 +5,8 @@ use crate::model::VariableAvailability as Availability;
 use crate::probe::worker::variables::refresh_cpp_values;
 use gimli::write::{AttributeValue as Attr, DwarfUnit, EndianVec, Expression, Sections};
 
+mod edge;
+
 const BASE: u32 = TOP - 512;
 const DATA: u32 = BASE + 128;
 
@@ -85,6 +87,34 @@ fn synthetic(version: u16, lang: gimli::DwLang) -> DebugInfo {
     let reference = u.add(root, gimli::DW_TAG_rvalue_reference_type);
     u.get_mut(reference)
         .set(gimli::DW_AT_type, Attr::UnitRef(short));
+    let outer = u.add(root, gimli::DW_TAG_structure_type);
+    let union = u.add(root, gimli::DW_TAG_union_type);
+    let inner = u.add(root, gimli::DW_TAG_structure_type);
+    for aggregate in [outer, union, inner] {
+        u.get_mut(aggregate)
+            .set(gimli::DW_AT_byte_size, Attr::Data1(4));
+    }
+    for (owner, ty, name, offset) in [
+        (outer, union, "", 0),
+        (union, inner, "", 0),
+        (inner, short, "low", 0),
+        (inner, short, "high", 2),
+    ] {
+        let member = u.add(owner, gimli::DW_TAG_member);
+        if !name.is_empty() {
+            u.get_mut(member)
+                .set(gimli::DW_AT_name, Attr::String(name.as_bytes().to_vec()));
+        }
+        u.get_mut(member).set(gimli::DW_AT_type, Attr::UnitRef(ty));
+        u.get_mut(member)
+            .set(gimli::DW_AT_data_member_location, Attr::Udata(offset));
+    }
+    let float = u.add(root, gimli::DW_TAG_base_type);
+    u.get_mut(float)
+        .set(gimli::DW_AT_name, Attr::String(b"float".to_vec()));
+    u.get_mut(float)
+        .set(gimli::DW_AT_encoding, Attr::Encoding(gimli::DW_ATE_float));
+    u.get_mut(float).set(gimli::DW_AT_byte_size, Attr::Data1(4));
     let mut add = |name: &str, ty, loc| {
         let var = u.add(root, gimli::DW_TAG_variable);
         u.get_mut(var)
@@ -98,6 +128,10 @@ fn synthetic(version: u16, lang: gimli::DwLang) -> DebugInfo {
         e.op_reg(gimli::Register(n));
         e
     };
+    let mut location = Expression::new();
+    location.op_fbreg(0);
+    add("aggregate", outer, location);
+    add("nonfinite", float, reg(4));
     add("ptr", pointer, reg(1));
     add("null", pointer, reg(2));
     add("callback", callback, reg(3));
@@ -114,6 +148,11 @@ fn synthetic(version: u16, lang: gimli::DwLang) -> DebugInfo {
     let mut unaligned = reg(0);
     unaligned.op_bit_piece(5, 0);
     add("unaligned", long, unaligned);
+    let closure = u.add(root, gimli::DW_TAG_variable);
+    u.get_mut(closure)
+        .set(gimli::DW_AT_name, Attr::String(b"closure".to_vec()));
+    u.get_mut(closure)
+        .set(gimli::DW_AT_type, Attr::UnitRef(inner));
     let missing = u.add(root, gimli::DW_TAG_variable);
     u.get_mut(missing)
         .set(gimli::DW_AT_name, Attr::String(b"missing".to_vec()));
@@ -133,6 +172,52 @@ fn synthetic(version: u16, lang: gimli::DwLang) -> DebugInfo {
         })
         .unwrap();
     DebugInfo::from_raw(&elf.write().unwrap()).unwrap()
+}
+
+#[test]
+fn anonymous_members_preserve_parent_links_and_unknown_storage_stays_unavailable() {
+    for version in [4, 5] {
+        for lang in [gimli::DW_LANG_C11, gimli::DW_LANG_C_plus_plus_14] {
+            let debug = synthetic(version, lang);
+            let mut mem = dump(MAIN, BASE, 0);
+            for (id, v) in [
+                (0, 0),
+                (1, DATA),
+                (2, 0),
+                (3, 0),
+                (4, f32::INFINITY.to_bits()),
+            ] {
+                mem.registers.insert(RegisterId(id), RegisterValue::U32(v));
+            }
+            words(&mut mem, BASE, &[0x00020001, 0]);
+            words(&mut mem, DATA, &[0]);
+            let vars = inspect(
+                &debug,
+                &mut mem,
+                &mut debug.create_static_scope_cache(),
+                Some(&[BANK]),
+            );
+            check(&vars, "nonfinite", "inf");
+            let child = |parent: i64, name: &str| {
+                vars.iter()
+                    .find(|v| v.parent_reference == parent && v.name == name)
+                    .unwrap()
+            };
+            let union = child(find(&vars, "aggregate").reference, "<anonymous>");
+            let inner = child(union.reference, "<anonymous>");
+            assert!(!union.value.contains("<<unnamed"));
+            let closure = find(&vars, "closure");
+            assert_eq!(closure.availability, Availability::Unavailable);
+            assert!(closure.value.is_empty() && closure.has_children);
+            for (name, value) in [("low", "1"), ("high", "2")] {
+                assert_eq!(child(inner.reference, name).value, value);
+                assert_eq!(
+                    child(closure.reference, name).availability,
+                    Availability::Unavailable
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -323,6 +408,7 @@ fn replay_h723_c_and_cpp_matrix() {
                 ("mcp_test_suite.c", 126),
                 ("mcp_cpp_suite.cpp", 117),
                 ("mcp_extended_c.c", 61),
+                ("mcp_extended_cpp.cpp", 88),
             ] {
                 let pc = exact_line(
                     &index,
@@ -343,7 +429,7 @@ fn replay_h723_c_and_cpp_matrix() {
                 };
                 let at = |gcc, llvm| if clang { llvm } else { gcc };
                 match line {
-                    61 => {} // Zeroed pointer slots must retain their declared types.
+                    61 | 88 => {} // Zeroed pointer slots must retain their declared types.
                     89 => {
                         reg(1, DATA);
                         put(-72, &DATA.to_le_bytes());
@@ -417,6 +503,29 @@ fn replay_h723_c_and_cpp_matrix() {
                 let cache = stack.frames[0].local_variables.as_mut().unwrap();
                 let vars = inspect(&debug, &mut mem, cache, Some(&[BANK]));
                 match line {
+                    88 => {
+                        let lambda = find(&vars, "compute_lambda");
+                        if clang {
+                            assert_eq!(
+                                lambda.availability,
+                                Availability::Unavailable,
+                                "{lambda:?}"
+                            );
+                            assert!(
+                                lambda.has_children && lambda.value.is_empty() && !lambda.writable
+                            );
+                            let captures: Vec<_> = vars
+                                .iter()
+                                .filter(|v| v.parent_reference == lambda.reference)
+                                .collect();
+                            assert!(!captures.is_empty());
+                            assert!(
+                                captures
+                                    .iter()
+                                    .all(|v| v.availability != Availability::Available)
+                            );
+                        }
+                    }
                     61 => {
                         check(&vars, "p_const_const", "NULL");
                         assert_eq!(

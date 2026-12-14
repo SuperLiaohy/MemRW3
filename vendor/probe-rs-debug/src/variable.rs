@@ -98,6 +98,8 @@ pub enum VariableName {
     Artifical,
     /// Anonymous namespace
     AnonymousNamespace,
+    /// A nameless aggregate member in a C or C++ record.
+    AnonymousMember,
     /// A Namespace with a specific name
     Namespace(String),
     /// Variable with a specific name
@@ -120,6 +122,7 @@ impl std::fmt::Display for VariableName {
             VariableName::Namespace(name) => name.fmt(f),
             VariableName::Named(name) => name.fmt(f),
             VariableName::Indexed(index) => write!(f, "__{index}"),
+            VariableName::AnonymousMember => write!(f, "<anonymous>"),
             VariableName::Unknown => write!(f, "<unknown>"),
         }
     }
@@ -294,8 +297,10 @@ pub enum VariableType {
     Base(String),
     /// The variable is a range of bits in a wider (integer) type.
     Bitfield(Bitfield, Box<VariableType>),
-    /// A Rust struct.
+    /// A struct or class.
     Struct(String),
+    /// A union with overlapping member locations.
+    Union(String),
     /// A Rust enum.
     Enum(String),
     /// Namespace refers to the path that qualifies a variable. e.g. "std::string" is the namespace
@@ -359,6 +364,7 @@ impl VariableType {
             VariableType::Base(_) => "base",
             VariableType::Bitfield(..) => "bitfield",
             VariableType::Struct(_) => "struct",
+            VariableType::Union(_) => "union",
             VariableType::Enum(_) => "enum",
             VariableType::Namespace => "namespace",
             VariableType::Pointer(_) => "pointer",
@@ -399,6 +405,7 @@ impl VariableType {
         let type_name = match self {
             VariableType::Base(name)
             | VariableType::Struct(name)
+            | VariableType::Union(name)
             | VariableType::Enum(name)
             | VariableType::Other(name) => Some(name.as_str()),
 
@@ -849,7 +856,9 @@ impl Variable {
         // This may just be that we are early on in the process of `Variable` evaluation
         let unknown = self.type_name.inner() == &VariableType::Unknown;
 
-        if !empty || !valid || unknown {
+        // Unknown permits further type resolution, but is not a value.
+        // Leave explicit constants intact and allow independent child lookup.
+        if !empty || !valid || unknown || self.memory_location == VariableLocation::Unknown {
             return;
         }
 

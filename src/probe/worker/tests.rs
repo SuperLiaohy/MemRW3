@@ -572,6 +572,21 @@ fn c_and_cpp_preserve_qualifiers_on_each_pointer_level() {
         }
         v.type_name = cv(Modifier::Volatile, ptr(cv(Modifier::Volatile, int.clone())));
         assert_eq!(v.type_name(), "volatile int32_t *volatile");
+        v.type_name = cv(
+            Modifier::Volatile,
+            ptr(cv(Modifier::Const, ptr(int.clone()))),
+        );
+        assert_eq!(v.type_name(), "int32_t *const *volatile");
+        v.type_name = cv(
+            Modifier::Const,
+            cv(
+                Modifier::Volatile,
+                ptr(cv(Modifier::Volatile, ptr(constant.clone()))),
+            ),
+        );
+        assert_eq!(v.type_name(), "const int32_t *volatile *const volatile");
+        v.type_name = cv(Modifier::Volatile, ptr(ptr(ptr(int.clone()))));
+        assert_eq!(v.type_name(), "int32_t ***volatile");
         v.type_name = ptr(Ty::Array {
             item_type_name: Box::new(int.clone()),
             count: 4,

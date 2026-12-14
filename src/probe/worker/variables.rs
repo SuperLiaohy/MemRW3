@@ -41,7 +41,7 @@ pub(super) fn flatten_variables(
                 )
             } else if !variable.has_value() && has_children {
                 // Children have individual availability. Do not embed their diagnostics in the parent.
-                (format!("<{type_name}>"), None)
+                (type_name.clone(), None)
             } else {
                 let display = variable.to_string(cache);
                 let editable = writable.then(|| default_editable_value(&display));

@@ -172,7 +172,10 @@ impl UnitInfo {
                 break;
             }
 
-            // Keep the current DIE only if it is an inlined function
+            // A concrete optimizer clone is not an inline instance.
+            if current.tag() != gimli::DW_TAG_inlined_subroutine {
+                continue;
+            }
             let Some(die) = FunctionDie::new(current.clone(), self, debug_info, address)? else {
                 continue;
             };
@@ -606,6 +609,15 @@ impl UnitInfo {
                     {
                         child_variable.name = VariableName::Named("this".into());
                         cache.update_variable(&child_variable)?;
+                    } else if entry.tag() == gimli::DW_TAG_member
+                        && child_variable.name == VariableName::Unknown
+                        && matches!(
+                            child_variable.type_name.inner(),
+                            VariableType::Struct(_) | VariableType::Union(_)
+                        )
+                    {
+                        child_variable.name = VariableName::AnonymousMember;
+                        cache.update_variable(&child_variable)?;
                     } else if entry.tag() == gimli::DW_TAG_inheritance {
                         child_variable.name = VariableName::Named(child_variable.type_name());
                         cache.update_variable(&child_variable)?;
@@ -1025,8 +1037,8 @@ impl UnitInfo {
                     type_name,
                 )?;
             }
-            gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type => {
-                self.extract_struct(
+            gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
+                self.extract_aggregate(
                     type_name,
                     debug_info,
                     node,
@@ -1058,34 +1070,6 @@ impl UnitInfo {
                     frame_info,
                     cache,
                 )?;
-            }
-            gimli::DW_TAG_union_type => {
-                child_variable.type_name =
-                    VariableType::Base(type_name.unwrap_or_else(|| "<unnamed union>".to_string()));
-                self.process_memory_location(
-                    debug_info,
-                    node,
-                    parent_variable,
-                    child_variable,
-                    memory,
-                    frame_info,
-                )?;
-
-                let mut tree = self.unit.entries_tree(Some(node.offset()))?;
-
-                // Recursively process a child types.
-                self.process_tree(
-                    debug_info,
-                    tree.root()?,
-                    child_variable,
-                    memory,
-                    cache,
-                    frame_info,
-                )?;
-                if child_variable.is_valid() && !cache.has_children(child_variable) {
-                    // Empty structs don't have values.
-                    child_variable.set_value(VariableValue::Valid(child_variable.type_name()));
-                }
             }
             gimli::DW_TAG_subroutine_type => {
                 child_variable.type_name = VariableType::Other("function".into());
@@ -1311,7 +1295,7 @@ impl UnitInfo {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn extract_struct(
+    fn extract_aggregate(
         &self,
         type_name: Option<String>,
         debug_info: &DebugInfo,
@@ -1322,8 +1306,20 @@ impl UnitInfo {
         cache: &mut VariableCache,
         frame_info: StackFrameInfo<'_>,
     ) -> Result<(), DebugError> {
-        let type_name = type_name.unwrap_or_else(|| "<unnamed struct>".to_string());
-        child_variable.type_name = VariableType::Struct(type_name.clone());
+        let is_union = node.tag() == gimli::DW_TAG_union_type;
+        let type_name = type_name.unwrap_or_else(|| {
+            if is_union {
+                "<unnamed union>"
+            } else {
+                "<unnamed struct>"
+            }
+            .into()
+        });
+        child_variable.type_name = if is_union {
+            VariableType::Union(type_name.clone())
+        } else {
+            VariableType::Struct(type_name.clone())
+        };
         self.process_memory_location(
             debug_info,
             node,

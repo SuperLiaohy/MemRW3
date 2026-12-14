@@ -25,7 +25,12 @@ impl VariableType {
                 }
                 Self::Pointer(pointee) => {
                     let q = take_qualifiers(&mut qualifiers);
-                    declarator = format!("*{q}{declarator}");
+                    let gap = if !q.is_empty() && declarator.starts_with('*') {
+                        " "
+                    } else {
+                        ""
+                    };
+                    declarator = format!("*{q}{gap}{declarator}");
                     let Some(inner) = pointee else {
                         break "void";
                     };
@@ -45,7 +50,11 @@ impl VariableType {
                     declarator.push_str(&format!(" {{{} bits}}", field.length));
                     ty = inner;
                 }
-                Self::Struct(name) | Self::Base(name) | Self::Enum(name) | Self::Other(name) => {
+                Self::Struct(name)
+                | Self::Union(name)
+                | Self::Base(name)
+                | Self::Enum(name)
+                | Self::Other(name) => {
                     break name.as_str();
                 }
                 Self::Namespace => break "namespace",

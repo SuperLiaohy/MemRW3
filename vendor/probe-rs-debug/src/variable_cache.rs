@@ -423,52 +423,30 @@ impl VariableCache {
         max_recursion_depth: usize,
         frame_info: StackFrameInfo<'_>,
     ) {
-        let mut parent_variable = self.root_variable().clone();
-
-        self.recurse_deferred_variables_internal(
-            debug_info,
-            memory,
-            &mut parent_variable,
-            max_recursion_depth,
-            0,
-            frame_info,
-        )
-    }
-
-    fn recurse_deferred_variables_internal(
-        &mut self,
-        debug_info: &DebugInfo,
-        memory: &mut dyn MemoryInterface,
-        parent_variable: &mut Variable,
-        max_recursion_depth: usize,
-        current_recursion_depth: usize,
-        frame_info: StackFrameInfo<'_>,
-    ) {
-        if current_recursion_depth >= max_recursion_depth {
-            return;
-        }
-
-        if debug_info
-            .cache_deferred_variables(self, memory, parent_variable, frame_info)
-            .is_err()
-        {
-            return;
-        };
-
-        let children: Vec<_> = self
-            .get_children(parent_variable.variable_key)
-            .cloned()
-            .collect();
-
-        for mut child in children {
-            self.recurse_deferred_variables_internal(
-                debug_info,
-                memory,
-                &mut child,
-                max_recursion_depth,
-                current_recursion_depth + 1,
-                frame_info,
-            );
+        // Anonymous records introduce no source-level field. They keep
+        // their own cache entries and references, but do not spend the
+        // named depth budget. Bound the actual traversal independently.
+        const MAX_PHYSICAL_DEPTH: usize = 32;
+        let mut pending = vec![(self.root_variable().clone(), max_recursion_depth, 0)];
+        while let Some((mut parent, remaining, depth)) = pending.pop() {
+            if remaining == 0 || depth >= MAX_PHYSICAL_DEPTH {
+                continue;
+            }
+            if debug_info
+                .cache_deferred_variables(self, memory, &mut parent, frame_info)
+                .is_err()
+            {
+                continue;
+            }
+            let base = pending.len();
+            for child in self.get_children(parent.variable_key) {
+                let cost = usize::from(child.name != VariableName::AnonymousMember);
+                if remaining > cost {
+                    pending.push((child.clone(), remaining - cost, depth + 1));
+                }
+            }
+            // Preserve depth-first read order across sibling records.
+            pending[base..].reverse();
         }
     }
 
