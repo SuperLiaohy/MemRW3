@@ -209,7 +209,6 @@ mod tests {
             path: None,
             generation: 5,
             reset_debug: true,
-            retire_plan: true,
         })
         .unwrap();
         tx.send(halt()).unwrap();

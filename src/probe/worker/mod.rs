@@ -182,7 +182,6 @@ enum ProbeCommand {
         path: Option<PathBuf>,
         generation: u64,
         reset_debug: bool,
-        retire_plan: bool,
     },
     Debug {
         request_id: u64,
@@ -571,11 +570,7 @@ impl ProbeWorker {
                 path,
                 generation,
                 reset_debug,
-                retire_plan,
             } => {
-                if retire_plan {
-                    self.probe.set_acq_plan(AcqPlan::default());
-                }
                 self.handle_set_program(path.as_deref(), generation, reset_debug, None);
             }
             ProbeCommand::Debug {
@@ -868,11 +863,7 @@ impl ProbeWorker {
                 path,
                 generation,
                 reset_debug,
-                retire_plan,
             } => {
-                if retire_plan {
-                    self.probe.set_acq_plan(AcqPlan::default());
-                }
                 self.handle_set_program(path.as_deref(), generation, reset_debug, Some(core));
             }
             ProbeCommand::Debug {
@@ -960,7 +951,6 @@ impl ProbeWorker {
     }
 
     fn begin_image_change(&mut self) -> u64 {
-        self.probe.set_acq_plan(AcqPlan::default());
         debug_assert_eq!(self.debug.mode(), DebugMode::Off);
         self.target_state = TargetState::Unknown;
         let generation = self.program_generation.wrapping_add(1).max(1);
@@ -969,6 +959,7 @@ impl ProbeWorker {
     }
 
     fn clear_program_data(&mut self, generation: u64) {
+        self.probe.set_acq_plan(AcqPlan::default());
         self.last_step_method = None;
         self.verified_digest = None;
         self.deployed_image = None;

@@ -121,7 +121,7 @@ impl ProbeWorkerHandle {
         variable: &PooledVariable,
         value: u64,
     ) -> Result<u64, String> {
-        if variable.unresolved {
+        if !variable.is_resolved() {
             return Err("Unresolved variable".into());
         }
         self.write_value(
@@ -187,13 +187,11 @@ impl ProbeWorkerHandle {
         path: Option<PathBuf>,
         generation: u64,
         reset_debug: bool,
-        retire_plan: bool,
     ) -> Result<(), String> {
         self.send(ProbeCommand::SetProgram {
             path,
             generation,
             reset_debug,
-            retire_plan,
         })
     }
 
@@ -306,7 +304,7 @@ mod tests {
     fn restoring_an_empty_project_clears_debug_acknowledgements() {
         let mut worker = ProbeWorkerHandle::spawn(Arc::default(), Box::new(|| {}));
         worker.debug(42, DebugCommand::Halt).unwrap();
-        worker.set_program(None, 3, true, true).unwrap();
+        worker.set_program(None, 3, true).unwrap();
         worker.shutdown();
         let Some(ProbeEvent::DebugUpdated { snapshot, .. }) = worker.try_event() else {
             panic!("missing debug response")

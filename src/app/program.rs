@@ -8,7 +8,7 @@ use crate::probe::ProbeWorkerHandle;
 use crate::tr;
 
 pub(super) enum ProgramLoad<'a> {
-    Symbols,
+    Symbols(&'a mut VariablePool),
     Trace(&'a mut VariablePool),
     Restore(&'a mut VariablePool),
 }
@@ -40,44 +40,49 @@ impl ProgramState {
         path: &str,
         mode: ProgramLoad<'_>,
     ) -> Result<DwarfModel, String> {
-        let (pool, restore) = match mode {
-            ProgramLoad::Symbols => (None, false),
-            ProgramLoad::Trace(pool) => (Some(pool), false),
-            ProgramLoad::Restore(pool) => (Some(pool), true),
-        };
+        let restore = matches!(mode, ProgramLoad::Restore(_));
         let path = path.trim();
-        let model = if restore
-            && path.is_empty()
-            && pool.as_ref().is_some_and(|p| p.iter().next().is_none())
+        let model = if path.is_empty()
+            && matches!(&mode, ProgramLoad::Restore(pool) if pool.iter().next().is_none())
         {
             DwarfModel::default()
         } else {
             load_elf_model(path)?
         };
-        let updates = pool
-            .as_deref()
-            .map(|pool| resolve_pool(&model, pool))
-            .transpose()?;
-        let generation = self.generation.wrapping_add(1).max(1);
-        worker.set_program(
-            (!path.is_empty()).then(|| path.into()),
-            generation,
-            restore,
-            updates.is_some(),
-        )?;
-
-        if let (Some(pool), Some(updates)) = (pool, updates) {
-            for (variable, target) in pool.iter_mut().zip(updates) {
-                variable.retire_deliveries();
-                variable.unresolved = false;
-                variable.size = target.size;
-                variable.address = target.address;
-                variable.ext_type = target.scalar_type;
+        let (pool, updates) = match mode {
+            ProgramLoad::Symbols(pool) => (pool, None),
+            ProgramLoad::Trace(pool) | ProgramLoad::Restore(pool) => {
+                let targets = resolve_pool(&model, pool)?;
+                (pool, Some(targets))
             }
+        };
+        let generation = self.generation.wrapping_add(1).max(1);
+        worker.set_program((!path.is_empty()).then(|| path.into()), generation, restore)?;
+
+        if let Some(updates) = updates {
+            for (variable, target) in pool.iter_mut().zip(updates) {
+                variable.rebind(Some((target.address, target.scalar_type)));
+            }
+        } else {
+            revalidate_bindings(&model, pool);
         }
         self.path = path.to_owned();
         self.generation = generation;
         Ok(model)
+    }
+}
+
+/// Loading symbols alone must never move an existing watch to another address.
+fn revalidate_bindings(model: &DwarfModel, pool: &mut VariablePool) {
+    for var in pool.iter_mut() {
+        let matches = SymbolPath::parse(&var.name)
+            .map(|path| model.trace_exact(&path))
+            .unwrap_or_default();
+        let keep = var.is_resolved()
+            && matches!(matches.as_slice(), [target]
+            if target.address == var.address && target.scalar_type == var.ext_type
+            && target.size == var.size && target.scalar_type.byte_size() == Some(target.size));
+        var.rebind(keep.then_some((var.address, var.ext_type)));
     }
 }
 
@@ -100,7 +105,7 @@ fn resolve_pool(model: &DwarfModel, pool: &VariablePool) -> Result<Vec<ResolvedT
         let matches = model.trace_exact(&path);
         match matches.as_slice() {
             [target] => {
-                if !target.scalar_type.is_readable() || target.size == 0 || target.size > 8 {
+                if target.scalar_type.byte_size() != Some(target.size) {
                     errors.push(tr!(
                         "\"{}\": 匹配节点不是可读取的标量类型（大小 {} 字节）",
                         "\"{}\": matched node is not a readable scalar type ({} bytes)",
@@ -146,7 +151,15 @@ mod tests {
             path: "previous.elf".into(),
             generation: 7,
         };
-        assert!(program.load(&worker, "", ProgramLoad::Symbols).is_err());
+        assert!(
+            program
+                .load(
+                    &worker,
+                    "",
+                    ProgramLoad::Symbols(&mut VariablePool::default())
+                )
+                .is_err()
+        );
         assert_eq!(program.path(), "previous.elf");
         assert_eq!(program.generation(), 7);
     }
@@ -172,9 +185,8 @@ mod tests {
         assert!(program.path().is_empty());
     }
 
-    #[test]
-    fn partial_trace_does_not_publish_even_the_valid_addresses() {
-        let model = DwarfModel::new(
+    fn counter_model() -> DwarfModel {
+        DwarfModel::new(
             vec![ModelCuInfo {
                 cu_name: "main.c".into(),
                 variables: vec![NodeId(0)],
@@ -190,7 +202,53 @@ mod tests {
                 size: 4,
                 children: Vec::new(),
             }],
-        );
+        )
+    }
+
+    #[test]
+    fn symbol_load_retires_old_deliveries_and_blocks_stale_sampling_and_writes() {
+        use crate::model::SamplingRequest;
+
+        let mut worker = ProbeWorkerHandle::spawn(Default::default(), Box::new(|| {}));
+        let model = counter_model();
+        for (name, address, scalar_type, valid) in [
+            ("counter", 0x2000_0040, ScalarType::U32, true),
+            ("counter", 0x2000_0000, ScalarType::U32, false),
+            ("counter", 0x2000_0040, ScalarType::I32, false),
+            ("missing", 0x2000_0040, ScalarType::U32, false),
+        ] {
+            let mut pool = VariablePool::default();
+            let (id, _) = pool.intern_and_bind(
+                &VariableSpec {
+                    name: name.into(),
+                    address,
+                    scalar_type,
+                    size: 4,
+                },
+                true,
+                SamplingRequest::FULL_SPEED_STREAM,
+            );
+            let old = pool.get(id).unwrap().stream_buffer().unwrap().clone();
+            revalidate_bindings(&model, &mut pool);
+            let var = pool.get(id).unwrap();
+            assert_eq!(var.address, address);
+            assert_eq!(var.is_resolved(), valid);
+            assert_eq!(var.effective_demand().is_some(), valid);
+            if valid {
+                assert!(!std::sync::Arc::ptr_eq(&old, var.stream_buffer().unwrap()));
+            } else {
+                assert!(var.stream_buffer().is_none());
+                assert_eq!(
+                    worker.write_variable(0, var, 42).unwrap_err(),
+                    "Unresolved variable"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_trace_does_not_publish_even_the_valid_addresses() {
+        let model = counter_model();
         let mut pool = VariablePool::default();
         let spec = VariableSpec {
             name: "counter".into(),

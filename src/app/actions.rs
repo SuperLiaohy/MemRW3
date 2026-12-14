@@ -151,17 +151,33 @@ impl ProgramPort for Dispatch<'_> {
             if trace {
                 ProgramLoad::Trace(&mut self.app.session.pool)
             } else {
-                ProgramLoad::Symbols
+                ProgramLoad::Symbols(&mut self.app.session.pool)
             },
         ) {
             Ok(model) => {
                 self.app
                     .variable_tree
                     .set_program(self.app.program.path(), model);
-                if trace {
-                    self.app.updates.reset(&mut self.app.plugins);
-                    self.app.clear_registers();
-                    self.dirty = true;
+                self.app.updates.reset(&mut self.app.plugins);
+                self.app.clear_registers();
+                self.dirty = true;
+                let disabled = self
+                    .app
+                    .session
+                    .pool
+                    .iter()
+                    .filter(|v| !v.is_resolved())
+                    .count();
+                if disabled != 0 {
+                    self.app.show_toast(
+                        ToastLevel::Error,
+                        tr!(
+                            "已加载符号，已禁用 {} 个失效变量。请追踪或重新添加变量。",
+                            "Symbols loaded. Disabled {} invalid watches. Trace or re-add them.",
+                            disabled
+                        ),
+                    );
+                    return;
                 }
                 let message = if trace {
                     tr!(

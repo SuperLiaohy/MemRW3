@@ -189,14 +189,11 @@ impl MemRW3App {
                     let signal = model
                         .as_deref()
                         .and_then(|m| crate::automation::artifact::signal(m, &var.name, ram).ok());
-                    var.unresolved = true;
-                    if let Some(signal) = signal
-                        && signal.scalar_type == var.ext_type
-                        && signal.size == var.size
-                    {
-                        var.address = signal.address;
-                        var.unresolved = false;
-                    } else {
+                    let target = signal
+                        .filter(|s| s.scalar_type == var.ext_type && s.size == var.size)
+                        .map(|s| (s.address, s.scalar_type));
+                    var.rebind(target);
+                    if !var.is_resolved() {
                         missing += 1;
                     }
                 }
@@ -525,6 +522,43 @@ mod tests {
             app.start_acquisition();
             assert!(app.service.recovery());
         }
+    }
+
+    #[test]
+    fn image_change_disables_missing_table_watches_and_retires_late_samples() {
+        use crate::model::{SamplingRequest, ScalarType, VariableSpec};
+
+        let mut app = MemRW3App::new_for_test();
+        let (id, binding) = app.session.pool.intern_and_bind(
+            &VariableSpec {
+                name: "missing".into(),
+                address: 0x2000_0100,
+                scalar_type: ScalarType::I16,
+                size: 2,
+            },
+            true,
+            SamplingRequest::periodic_latest(10.try_into().unwrap()),
+        );
+        let old = app
+            .session
+            .pool
+            .get(id)
+            .unwrap()
+            .latest_subscribers()
+            .next()
+            .unwrap()
+            .1
+            .clone();
+        app.handle_probe_event(ProbeEvent::ImageChanged {
+            generation: app.program.generation() + 1,
+            path: "new.elf".into(),
+            model: Some(Box::default()),
+        });
+        old.store([1; 8], std::time::Instant::now());
+        let var = app.session.pool.get(id).unwrap();
+        assert!(!var.is_resolved());
+        assert!(var.effective_demand().is_none());
+        assert!(var.latest(binding).unwrap().load().is_none());
     }
 
     #[test]

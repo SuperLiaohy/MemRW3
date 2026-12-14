@@ -161,7 +161,7 @@ impl LatestValue {
 pub type StreamBuffer = RingBuffer<(f64, [u8; 8])>;
 
 pub struct PooledVariable {
-    pub unresolved: bool,
+    unresolved: bool,
     pub id: usize,
     pub name: String,
     pub address: u64,
@@ -192,6 +192,25 @@ impl PooledVariable {
             .iter()
             .filter(|b| b.enabled)
             .map(|b| &b.request)
+    }
+
+    pub fn is_resolved(&self) -> bool {
+        !self.unresolved
+    }
+
+    /// Change the binding and retire every delivery handle owned by the previous image.
+    pub fn rebind(&mut self, target: Option<(u64, ScalarType)>) {
+        if let Some((address, ty)) = target
+            && let Some(size) = ty.byte_size()
+        {
+            self.address = address;
+            self.ext_type = ty;
+            self.size = size;
+            self.unresolved = false;
+        } else {
+            self.unresolved = true;
+        }
+        self.retire_deliveries();
     }
 
     pub fn effective_demand(&self) -> Option<SamplingDemand> {
@@ -226,7 +245,7 @@ impl PooledVariable {
     /// Table-only variables need no history allocation. Detaching on downgrade
     /// also isolates the next Chart binding from a still-in-flight old plan.
     fn sync_stream_buffer(&mut self) {
-        if self.stream_demand().is_some() {
+        if self.is_resolved() && self.stream_demand().is_some() {
             self.incoming.get_or_insert_with(Arc::default);
         } else {
             self.incoming = None;
